@@ -69,6 +69,7 @@ def _flow_webhook_secret(flow_id: int) -> Optional[str]:
 import requests
 from sqlalchemy.orm import Session
 
+from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
 
 from gluesync_scheduler.models.models import ChainedJobEvent, ExecutionMode, ScheduledJob, TaskType, query_read_only_of, query_studio_http_payload
@@ -440,13 +441,14 @@ class ChainExecutionService:
                 )
                 if event.execution_mode == ExecutionMode.ASYNC:
                     # Not awaited before the next step, but finished before the chain returns.
-                    pending.append(self._start_async(self._execute_chained_event(event, db)))
+                    pending.append(self._start_async(self._measured_async_step(event, db)))
                     continue
 
                 # Sync: wait for preceding step's callback, then fire the event.
                 # QUERY_STUDIO has no Hub completion webhook — skip wait and use HTTP.
                 preceding = job.task_type if index == 0 else events[index - 1].task_type
                 success = await self._execute_sync_event(event, db, preceding)
+                chronos_metrics.record_chain_step(event.task_type, ExecutionMode.SYNC, success)
                 if not success:
                     err_msg = self._sync_event_failure_message(event)
                     logger.error(err_msg)
@@ -454,6 +456,14 @@ class ChainExecutionService:
                     break
         finally:
             await self._finish_async(pending)
+
+    async def _measured_async_step(self, event: ChainedJobEvent, db: Session) -> bool:
+        success = False
+        try:
+            success = bool(await self._execute_chained_event(event, db))
+            return success
+        finally:
+            chronos_metrics.record_chain_step(event.task_type, ExecutionMode.ASYNC, success)
 
     def _start_async(self, coro) -> "asyncio.Task":
         task = asyncio.create_task(coro)
@@ -521,6 +531,7 @@ class ChainExecutionService:
             self._close_sync_listening_window(sync_event_keys, job.id)
 
         chain_success = len(errors) == 0
+        chronos_metrics.record_chain_run(chain_success)
         self._persist_chain_errors(job, db, errors)
         return {"started": True, "success": chain_success, "errors": errors}
 
@@ -998,6 +1009,7 @@ class ChainExecutionService:
                 timeout = event.webhook_timeout_seconds if event.webhook_timeout_seconds else 3600
                 completed = await self._wait_for_webhook(correlation_key, timeout_seconds=timeout)
                 if not completed:
+                    chronos_metrics.record_chain_sync_wait_timeout()
                     logger.warning(
                         "Timed out waiting for preceding step callback for sync event %d",
                         event.id,

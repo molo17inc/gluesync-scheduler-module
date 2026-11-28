@@ -36,6 +36,7 @@ import requests
 from urllib.parse import quote_plus, urlparse, urljoin
 import uuid
 
+from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
 from gluesync_scheduler.services.group_service import group_service
 
@@ -476,6 +477,7 @@ class CoreHubClient:
                 if response is None or response.status_code not in _UNAVAILABLE_STATUSES:
                     break
                 logger.warning(f"Core Hub answered {response.status_code} to {method} {path}; retrying in {delay:.0f} s")
+                chronos_metrics.record_corehub_retry("unavailable")
                 time.sleep(delay)
                 response = self._do_request(method, url, request_headers, body, params, verify, timeout=timeout)
             if response is None:
@@ -603,6 +605,24 @@ class CoreHubClient:
 
     @staticmethod
     def _do_request(method, url, headers, body, params, verify, timeout=None):
+        """Dispatch a single HTTP call using `requests` and record it in the Chronos metrics."""
+        started = time.monotonic()
+        try:
+            response = CoreHubClient._send(method, url, headers, body, params, verify, timeout=timeout)
+        except requests.exceptions.Timeout:
+            chronos_metrics.record_corehub_request(method, "timeout", time.monotonic() - started)
+            raise
+        except Exception:
+            chronos_metrics.record_corehub_request(method, "error", time.monotonic() - started)
+            raise
+        if response is not None:
+            chronos_metrics.record_corehub_request(
+                method, chronos_metrics.status_class(getattr(response, "status_code", None)), time.monotonic() - started
+            )
+        return response
+
+    @staticmethod
+    def _send(method, url, headers, body, params, verify, timeout=None):
         """Dispatch a single HTTP call using `requests`. Returns None on unsupported method."""
         method = method.upper()
         kwargs = {"headers": headers, "params": params, "verify": verify}
@@ -674,6 +694,7 @@ class CoreHubClient:
 
             retry_headers = ctx["headers"].copy()
             retry_headers['Authorization'] = f'Bearer {new_token}'
+            chronos_metrics.record_corehub_retry("unauthorized")
             retry_response = self._do_request(
                 ctx["method"], ctx["url"], retry_headers, ctx["body"], ctx["params"],
                 ctx["verify"], timeout=ctx.get("timeout"),
