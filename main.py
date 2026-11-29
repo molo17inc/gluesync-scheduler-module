@@ -30,7 +30,8 @@ if __name__ == "__main__":
     # Import and run the app from the reorganized package
     import uvicorn
     import os
-    
+    from gluesync_scheduler.core.tls import uvicorn_ssl_options
+
     # Check if SSL is enabled
     ssl_enabled = os.getenv('SSL_ENABLED', 'False').lower() in ('true', '1', 't')
     if ssl_enabled:
@@ -43,11 +44,10 @@ if __name__ == "__main__":
             host = os.getenv('HOST', '0.0.0.0')
             port = int(os.getenv('PORT', '8000'))
             uvicorn.run(
-                "gluesync_scheduler.core.app:app", 
-                host=host, 
+                "gluesync_scheduler.core.app:app",
+                host=host,
                 port=port,
-                ssl_keyfile=key_file,
-                ssl_certfile=cert_file
+                **uvicorn_ssl_options(cert_file, key_file)
             )
         else:
             # Fall back to HTTP if certificate files are missing
