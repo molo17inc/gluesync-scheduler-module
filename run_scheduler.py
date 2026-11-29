@@ -31,6 +31,7 @@ from shutil import which
 
 from gluesync_scheduler import dr_guard
 from gluesync_scheduler.core.path_resolver import resolve_gluesync_file
+from gluesync_scheduler.core.tls import uvicorn_ssl_options
 
 # Extract certificates from PKCS12 file if available
 def extract_from_pkcs12():
@@ -248,11 +249,10 @@ def main():
                 port = int(os.getenv('PORT', '8000'))
                 debug_enabled = os.getenv('DEBUG', 'False').lower() in ('true', '1', 't')
                 uvicorn.run(
-                    "gluesync_scheduler.core.app:app", 
-                    host=host, 
+                    "gluesync_scheduler.core.app:app",
+                    host=host,
                     port=port,
-                    ssl_keyfile=key_file,
-                    ssl_certfile=cert_file,
+                    **uvicorn_ssl_options(cert_file, key_file),
                     log_level="debug" if debug_enabled else "info"
                 )
                 # If we get here, it's because Uvicorn exited normally
