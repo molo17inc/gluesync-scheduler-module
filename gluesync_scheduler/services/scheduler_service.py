@@ -35,6 +35,7 @@ from apscheduler.jobstores.memory import MemoryJobStore
 from croniter import croniter
 from sqlalchemy.orm import Session
 
+from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.models.models import ScheduledJob, TaskType
 from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone
 
@@ -400,6 +401,7 @@ class SchedulerService:
             try:
                 logger.info(f"Replaying run of job {run.job_id} '{run.job_name}' missed at {run.fire_time.isoformat()}")
                 # _execute_job is blocking (APScheduler runs it in a thread), keep the loop free
+                chronos_metrics.record_missed_run_replayed()
                 await loop.run_in_executor(None, self._execute_job, run.job_id, run.job_name)
             except Exception as e:
                 logger.exception(f"Replay of missed run of job {run.job_id} '{run.job_name}' failed: {e}")

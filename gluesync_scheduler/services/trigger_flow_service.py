@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
+from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.models.models import ExecutionMode, TaskType, TriggerFlow, TriggerFlowEvent, TriggerFlowExecutionLog, require_query_studio_fields, query_read_only_of
 from gluesync_scheduler.models.ai_agent_run import ai_agent_run_orm_kwargs, require_ai_agent_run_fields
 from gluesync_scheduler.models.entity_validation import entity_validation_orm_kwargs, require_entity_validation_fields
@@ -374,7 +375,16 @@ class TriggerFlowService:
             success = False
             self._record_error(flow_id, str(exc))
             self._record_execution_log(flow_id, "failed", source, str(exc), start_time)
+            chronos_metrics.record_trigger_fire(
+                source, chronos_metrics.OUTCOME_ERROR, datetime.now(tz=timezone.utc).timestamp() - start_time
+            )
             return False, str(exc)
+
+        chronos_metrics.record_trigger_fire(
+            source,
+            chronos_metrics.OUTCOME_SUCCESS if success else chronos_metrics.OUTCOME_FAILURE,
+            datetime.now(tz=timezone.utc).timestamp() - start_time,
+        )
 
         if success:
             flow = self.db.query(TriggerFlow).filter(TriggerFlow.id == flow_id).first()

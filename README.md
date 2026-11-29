@@ -849,6 +849,38 @@ This project is dual-licensed under the following licenses:
 
 You must choose one of these licenses to use this software. Using this software implies acceptance of one of these licenses.
 
+## Metrics (Prometheus)
+
+`GET /metrics` serves Prometheus metrics. Like `/health` it sits at the root of the app, needs no authentication and is never published by the reverse proxy (which only routes `/chronos/` and `/api/`): Prometheus scrapes it on the internal network at `gluesync-chronos:1717`, with the scheme set by `SSL_ENABLED`. The Grafana dashboard **Chronos** in the `molo17/grafana` image reads these series.
+
+Event metrics start at zero when Chronos starts; read them with `rate()` / `increase()`:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `chronos_job_runs_total` | `task_type`, `trigger` (`schedule`, `manual`), `outcome` (`success`, `failure`, `error`) | Schedule runs. `failure`: Core Hub refused or answered an error; `error`: Chronos raised before getting an answer. Missed runs replayed at start-up count as `schedule`. |
+| `chronos_job_run_duration_seconds` | `task_type`, `outcome` | Histogram of the run, from start to Core Hub's answer. Chained events are not included. |
+| `chronos_missed_runs_replayed_total` | – | Runs that fell due while Chronos was down and were replayed at start-up. |
+| `chronos_chain_runs_total` | `outcome` | Chains executed after a successful parent run. |
+| `chronos_chain_steps_total` | `task_type`, `mode` (`sync`, `async`), `outcome` | Chained events. |
+| `chronos_chain_sync_wait_timeouts_total` | – | Sync steps that gave up waiting for the previous step's completion callback (`webhook_timeout_seconds`). |
+| `chronos_trigger_flow_fires_total`, `chronos_trigger_flow_duration_seconds` | `source`, `outcome` | Trigger flows fired and how long they took. |
+| `chronos_corehub_requests_total` | `method`, `status` (`2xx`, `4xx`, `5xx`, `timeout`, `error`) | HTTP requests to Core Hub; retries count as separate requests. |
+| `chronos_corehub_request_duration_seconds` | `method` | Core Hub response time seen by Chronos. |
+| `chronos_corehub_retries_total` | `reason` (`unavailable`, `unauthorized`) | Requests sent again after a 502/503, or after a 401 and a token refresh. |
+
+State metrics are computed at scrape time from the scheduler and the database, so they survive a restart:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `chronos_scheduler_running` | – | 1 while the scheduler loop runs. 0 means nothing will fire. |
+| `chronos_scheduler_registered_jobs` | – | Cron triggers registered (enabled schedules). |
+| `chronos_corehub_connected` | – | 1 while the SDK session to Core Hub is up. |
+| `chronos_schedule_enabled` | `schedule_id`, `schedule_name`, `task_type`, `pipeline_id` | One series per schedule: 1 enabled, 0 disabled. |
+| `chronos_schedule_last_run_timestamp_seconds`, `chronos_schedule_last_success_timestamp_seconds`, `chronos_schedule_next_run_timestamp_seconds` | same | Unix times. No next run for disabled schedules. |
+| `chronos_schedule_last_run_failed` | same | 1 when the latest outcome on record (the run or one of its chained events) is a failure. |
+| `chronos_trigger_flow_enabled`, `chronos_trigger_flow_last_fired_timestamp_seconds`, `chronos_trigger_flow_last_fire_failed` | `flow_id`, `flow_name`, `platform_event` (`http` for HTTP-only flows) | Same, per trigger flow. |
+| `chronos_build_info`, `chronos_start_time_seconds` | `version` | Version and process start time. |
+
 ## CoreHub Integration
 
 This module now integrates directly with the Gluesync CoreHub using the official `gluesync_sdk`. The SDK provides:

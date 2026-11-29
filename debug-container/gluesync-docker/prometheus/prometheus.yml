@@ -14,3 +14,12 @@ scrape_configs:
     static_configs:
       - targets:
           - gluesync-core-hub:1717
+  - job_name: gluesync-chronos
+    # Chronos /metrics (root level, unauthenticated, never published by the proxy).
+    # Scheme follows the service's SSL_ENABLED.
+    scheme: http
+    tls_config:
+      insecure_skip_verify: true
+    static_configs:
+      - targets:
+          - gluesync-chronos:1717

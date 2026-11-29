@@ -34,6 +34,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
+from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.models.models import ScheduledJob, TaskType, Setting, ChainedJobEvent, ExecutionMode, require_query_studio_fields, query_read_only_of, query_studio_http_payload, QUERY_STUDIO_AGENT_ID, QUERY_STUDIO_SQL, QUERY_STUDIO_SAVED_ID
 from gluesync_scheduler.models.ai_agent_run import (
     ai_agent_run_http_payload,
@@ -1164,6 +1165,7 @@ class JobService:
             if not job.group_ids or job.group_ids == 'null' or job.group_ids == '[]':
                 error_msg = f"Job {job_id} is configured as {job.task_type} but has no group_ids. Raw value: {repr(job.group_ids)}"
                 logger.error(error_msg)
+                chronos_metrics.record_job_run(job.task_type, manual, chronos_metrics.OUTCOME_FAILURE, 0.0)
                 return {
                     "success": False,
                     "message": error_msg,
@@ -1182,7 +1184,19 @@ class JobService:
             
             # Execute the job logic
             started = time.time()
-            success, message, _ = self._execute_job_logic(job, manual=manual, fired_at=now)
+            try:
+                success, message, _ = self._execute_job_logic(job, manual=manual, fired_at=now)
+            except Exception:
+                chronos_metrics.record_job_run(
+                    job.task_type, manual, chronos_metrics.OUTCOME_ERROR, time.time() - started
+                )
+                raise
+            chronos_metrics.record_job_run(
+                job.task_type,
+                manual,
+                chronos_metrics.OUTCOME_SUCCESS if success else chronos_metrics.OUTCOME_FAILURE,
+                time.time() - started,
+            )
             if not success:
                 message = _with_core_hub_reason(message, job.pipeline_id, started)
             
