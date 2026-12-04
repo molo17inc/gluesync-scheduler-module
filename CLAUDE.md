@@ -1,5 +1,7 @@
 # Chronos (gluesync-scheduler-module)
 
+The coding rules, the review rules, the self-review before a merge request and the quality gates are in [`AGENTS.md`](AGENTS.md). This file keeps the release procedure.
+
 ## Releasing
 
 A Chronos release is not finished until its changelog is in the docs. Every release goes through these steps, in order; stop at the first red step.

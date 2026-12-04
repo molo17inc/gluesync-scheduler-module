@@ -79,13 +79,7 @@ The test scripts are organized as follows:
 
 ## CI/CD Integration
 
-These tests are integrated into the GitLab CI/CD pipeline. The pipeline is configured to run the tests automatically on merge requests and when changes are pushed to the main branch.
-
-The CI/CD pipeline includes the following stages:
-
-1. **Unit Tests**: Runs the CoreHub integration tests.
-2. **API Tests**: Tests the REST API endpoints.
-3. **Cron Job Tests**: Tests the creation and execution of cron jobs.
+What the `test` job runs (including the test files it leaves out) is in [Quality gates](../AGENTS.md#quality-gates).
 
 ## Test Environment
 
@@ -93,11 +87,4 @@ The tests use a SQLite database for testing, which is created and destroyed duri
 
 ## Adding New Tests
 
-When adding new tests, please follow these guidelines:
-
-1. Place the test file in the `tests/` directory.
-2. Use the appropriate test category (cron job, CoreHub integration, or API).
-3. Follow the existing test structure and naming conventions.
-4. Ensure that tests clean up after themselves to avoid affecting other tests.
-5. Add appropriate assertions to verify the expected behavior.
-6. Update this README if necessary.
+The rules for tests (no real service or network, time passed in, a fix with the test that reproduces it, new files inside the CI selection) are in [AGENTS.md](../AGENTS.md#review-rules).
