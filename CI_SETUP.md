@@ -30,24 +30,7 @@ The following CI/CD variables need to be set in the GitLab project settings:
 
 ## Pipeline Stages
 
-The CI/CD pipeline consists of the following stages:
-
-1. **Test**: Runs the unit tests, API tests, and cron job tests.
-2. **Deploy**: Builds and deploys the Docker image to the registry.
-
-## Test Stage
-
-The test stage runs the following jobs:
-
-- **unit_tests**: Runs the CoreHub integration tests.
-- **api_tests**: Tests the REST API endpoints.
-- **cron_job_tests**: Tests the creation and execution of cron jobs.
-
-Each test job produces a coverage report and JUnit XML report for test results.
-
-## Deploy Stage
-
-The deploy stage builds the Docker image and pushes it to the registry. This stage only runs when a tag is pushed to the repository.
+The jobs, when they run and what they fail on are listed in [Quality gates](AGENTS.md#quality-gates). The deploy jobs run only on tags; the release steps are in [CLAUDE.md](CLAUDE.md).
 
 ## Running Tests Locally
 

@@ -1017,23 +1017,11 @@ To run tests in a Docker environment that simulates the CI environment:
 
 ### CI/CD Pipeline
 
-The module uses GitLab CI/CD for continuous integration and deployment. The pipeline includes:
-
-- **Test Stage**: Runs the entrypoint run-as tests (`sh tests/entrypoint/test-run-as.sh`, no container needed) and all tests with coverage reporting
-- **Deploy Stage**: Builds and deploys the Docker image (only on tags)
-
-See [CI_SETUP.md](CI_SETUP.md) for details on setting up the GitLab CI/CD variables.
+The jobs, what each one runs and what it fails on are listed in [Quality gates](AGENTS.md#quality-gates). See [CI_SETUP.md](CI_SETUP.md) for the GitLab CI/CD variables.
 
 ## Contributing
 
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-1. Fork the project
-2. Create your feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add some amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-6. Make sure all tests pass in the CI pipeline
+How code is written, reviewed and proposed here (coding rules, review rules, the self-review before a merge request, opening a merge request) is in [AGENTS.md](AGENTS.md).
 
 ## Authors
 
