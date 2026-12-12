@@ -233,8 +233,6 @@ class RunEventReporter:
         elif outcome == OUTCOME_ANSWERED:
             logger.warning("Core Hub refused run event %s of run %s (HTTP %s): %s",
                            event, run_id, _answered_status(result), message)
-        elif outcome == "exception":
-            logger.warning("Run event %s of run %s not sent: %s", event, run_id, message)
         else:
             logger.warning("Run event %s of run %s not sent: %s", event, run_id, message)
 

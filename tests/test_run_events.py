@@ -194,9 +194,6 @@ def test_core_hub_call_carries_the_run_headers(hub_client):
         assert "X-Gluesync-Initiator-Type" not in sent
 
 
-HUB_REPLY = {"Content-Type": "application/json"}
-
-
 def hub_response(status_code, text="", headers=None, data=None):
     return SimpleNamespace(status_code=status_code, text=text, headers=headers or {}, json=lambda: data)
 
@@ -1052,7 +1049,7 @@ def test_async_action_failure_fails_the_flow_and_the_chain():
     job = SimpleNamespace(task_type="snapshot")
     errors = []
 
-    async def failed_step(event, db):
+    async def failed_step(*_args):
         return False
 
     with patch.object(service, "_measured_async_step", side_effect=failed_step):
