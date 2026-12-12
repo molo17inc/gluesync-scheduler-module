@@ -1,4 +1,373 @@
-[... earlier output omitted: 370 lines, 15454 characters dropped from the start ...]
+#!/usr/bin/env python3
+"""
+ * This file is part of Gluesync Scheduler Module (aka Chronos).
+ *
+ * Gluesync Scheduler Module (aka Chronos) is dual-licensed under the following licenses:
+ *
+ * 1. GNU General Public License (GPL) Version 3
+ *    You may use, modify, and distribute this software under the terms of the GPL v3.
+ *    See the LICENSE-GPL file or <http://www.gnu.org/licenses/gpl-3.0.html> for details.
+ *    This option is available at no cost, but any derivative works must also be licensed under GPL v3.
+ *
+ * 2. MOLO17 Commercial License
+ *    Alternatively, you may use this software under the MOLO17 Commercial License,
+ *    which includes a warranty and permits proprietary use. Contact MOLO17 at info@molo17.com
+ *    for licensing terms and conditions.
+ *
+ * You must choose one of these licenses to use this software. Using this software implies
+ * acceptance of one of these licenses. See the accompanying LICENSE files or contact
+ * MOLO17 for more information.
+ *
+ * Copyright (C) 2025 MOLO17. All rights reserved.
+"""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import threading
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Set
+
+# Prefix used for all one-shot webhooks created by Chronos.
+_CHRONOS_WEBHOOK_PREFIX = "chronos-sync-"
+# Prefix used for platform event trigger flow webhooks.
+_CHRONOS_PLATFORM_WEBHOOK_PREFIX = "chronos-platform-"
+# Header carrying the per-flow secret on platform-event callbacks (see platform_webhook_secret).
+PLATFORM_WEBHOOK_SECRET_HEADER = "X-Chronos-Webhook-Secret"
+
+
+def platform_webhook_secret(flow_id: int, secret_token: str) -> str:
+    """The secret Core Hub sends back on a platform-event callback for one trigger flow.
+
+    Derived from the flow's own secret token, so rotating the token changes it (the webhook is
+    re-registered then) and the token itself never leaves Chronos.
+    """
+    return hmac.new(
+        secret_token.encode("utf-8"),
+        f"chronos-platform-event:{flow_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _flow_webhook_secret(flow_id: int) -> Optional[str]:
+    from gluesync_scheduler.db.database import SessionLocal
+    from gluesync_scheduler.models.models import TriggerFlow
+    db = SessionLocal()
+    try:
+        flow = db.query(TriggerFlow).filter(TriggerFlow.id == flow_id).first()
+        if flow is None or not flow.secret_token:
+            return None
+        return platform_webhook_secret(flow.id, flow.secret_token)
+    finally:
+        db.close()
+
+import requests
+from sqlalchemy.orm import Session
+
+from gluesync_scheduler.core import metrics as chronos_metrics
+from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
+
+from gluesync_scheduler.models.models import ChainedJobEvent, ExecutionMode, ScheduledJob, TaskType, query_read_only_of, query_studio_http_payload
+from gluesync_scheduler.models.ai_agent_run import (
+    ai_agent_run_http_payload,
+    build_run_input,
+    chronos_correlation_id,
+    interpolate_idempotency_key,
+    loop_guard_error,
+    parse_json_object,
+    pipeline_path_id,
+    source_run_or_fire_id,
+)
+from gluesync_scheduler.models.entity_validation import (
+    entity_validation_http_payload,
+    validation_http_timeout_seconds,
+)
+from gluesync_scheduler.models.visualize_refresh import visualize_internal_payload
+from gluesync_scheduler.models.corehub_backup import chain_event_payload as corehub_backup_chain_payload
+
+
+# ---------------------------------------------------------------------------
+# Shared execution unit — projection target for both ChainedJobEvent and
+# TriggerFlowEvent so the execution engine stays DRY.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ExecutableEvent:
+    """Minimal representation of a single action understood by the execution engine."""
+    id: int
+    position: int
+    task_type: TaskType
+    pipeline_id: str
+    entity_ids: Optional[str]        # raw JSON string, same as DB column
+    group_ids: Optional[str]
+    with_snapshot: bool
+    snapshot_write_method: str
+    execution_mode: ExecutionMode
+    agent_id: Optional[str] = None
+    query_sql: Optional[str] = None
+    saved_query_id: Optional[str] = None
+    query_read_only: bool = True
+    agent_alias: Optional[str] = None
+    agent_version: Optional[int] = None
+    agent_input: Optional[Any] = None
+    prompt_template: Optional[str] = None
+    payload_allow_list: Optional[Any] = None
+    idempotency_key: Optional[str] = None
+    allow_ai_run_loop: bool = False
+    validation_reconcile: bool = False
+    viz_id: Optional[str] = None
+    visualize_parameters: Optional[Any] = None
+    audit_older_than_days: Optional[int] = None
+    schedule_id: Optional[int] = None
+    resolved_input: Optional[dict] = None
+    resolved_idempotency_key: Optional[str] = None
+    correlation_id: Optional[str] = None
+    event_payload: Optional[dict] = None
+
+    @staticmethod
+    def from_chained(event: "ChainedJobEvent") -> "ExecutableEvent":
+        """Project a chained or trigger-flow event onto the shared execution unit."""
+        return ExecutableEvent(
+            id=event.id,
+            position=event.position,
+            task_type=event.task_type,
+            pipeline_id=event.pipeline_id,
+            entity_ids=event.entity_ids,
+            group_ids=event.group_ids,
+            with_snapshot=event.with_snapshot,
+            snapshot_write_method=event.snapshot_write_method,
+            execution_mode=event.execution_mode,
+            agent_id=getattr(event, "agent_id", None),
+            query_sql=getattr(event, "query_sql", None),
+            saved_query_id=getattr(event, "saved_query_id", None),
+            query_read_only=query_read_only_of(event),
+            agent_alias=getattr(event, "agent_alias", None),
+            agent_version=getattr(event, "agent_version", None),
+            agent_input=getattr(event, "agent_input", None),
+            prompt_template=getattr(event, "prompt_template", None),
+            payload_allow_list=getattr(event, "payload_allow_list", None),
+            idempotency_key=getattr(event, "idempotency_key", None),
+            allow_ai_run_loop=bool(getattr(event, "allow_ai_run_loop", False)),
+            validation_reconcile=bool(getattr(event, "validation_reconcile", False)),
+            viz_id=getattr(event, "viz_id", None),
+            visualize_parameters=getattr(event, "visualize_parameters", None),
+            audit_older_than_days=getattr(event, "audit_older_than_days", None),
+            schedule_id=getattr(event, "parent_job_id", None),
+        )
+
+    @staticmethod
+    def from_trigger(event) -> "ExecutableEvent":
+        """Project a trigger-flow event; same attribute names as chained events."""
+        return ExecutableEvent.from_chained(event)
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Helpers to resolve runtime URLs
+# ---------------------------------------------------------------------------
+
+# Template expanded by CoreHub at webhook delivery time via WebhookUrlResolver.
+# Must NOT be replaced with a concrete localhost URL — CoreHub resolves the
+# connected Chronos module address (scheme/host/port) from the SDK session.
+_CHRONOS_ADDRESS_TEMPLATE = "{{chronos_address}}"
+
+
+def _get_chronos_callback_base() -> str:
+    """Best-effort concrete base URL for *human-facing* Chronos links.
+
+    Used only for display defaults (e.g. TriggerFlow fire URL shown in APIs).
+    The UI is expected to override those with the browser origin
+    (``window.location.origin + '/chronos'``).
+
+    Do **not** use this for CoreHub→Chronos webhook callbacks. Those must use
+    ``{{chronos_address}}`` so CoreHub resolves the live module address.
+    """
+    url = os.getenv("CHRONOS_CALLBACK_URL", "").rstrip("/")
+    if url:
+        return url
+    port = int(os.getenv("PORT", "1717"))
+    host = os.getenv("SCHEDULER_INTERNAL_HOST", "localhost")
+    ssl_enabled = os.getenv("SSL_ENABLED", "False").lower() in ("true", "1", "t")
+    proto = "https" if ssl_enabled else "http"
+    return f"{proto}://{host}:{port}"
+
+
+def _corehub_chronos_webhook_url(path: str) -> str:
+    """Build a CoreHub webhook URL that targets Chronos via address template.
+
+    ``path`` should start with ``/`` (e.g. ``/api/webhooks/notify``).
+    CoreHub expands ``{{chronos_address}}`` at delivery time.
+    """
+    if not path.startswith("/"):
+        path = f"/{path}"
+    return f"{_CHRONOS_ADDRESS_TEMPLATE}{path}"
+
+
+def _get_corehub_base() -> str:
+    """Return the corehub base URL (without trailing slash)."""
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+    client = CoreHubClient()
+    url = client._get_current_corehub_url()   # uses existing discovery logic
+    return url.rstrip("/") if url else ""
+
+
+def _get_corehub_auth_headers() -> dict:
+    """Return headers with the Bearer token for CoreHub API authentication."""
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+    client = CoreHubClient()
+    token, _ = client._get_current_token()
+    from gluesync_scheduler.core.run_context import initiator_headers
+    headers = {"Content-Type": "application/json", **initiator_headers()}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _get_corehub_ssl_verify() -> bool:
+    """Return whether SSL certificate verification should be enabled."""
+    ssl_enabled = os.getenv("SSL_ENABLED", "False").lower() in ("true", "1", "t")
+    ssl_skip_verify = os.getenv("SSL_SKIP_VERIFY", "False").lower() in ("true", "1", "t")
+    return not ssl_skip_verify if ssl_enabled else True
+
+
+# HTTP statuses CoreHub returns for a successful webhook-list PUT.
+_WEBHOOK_PUT_OK = (200, 201, 202, 204)
+
+
+async def _get_webhook_list(
+    config_endpoint: str, auth_headers: dict, ssl_verify: bool
+) -> requests.Response:
+    """GET the CoreHub webhook list in a worker thread."""
+    return await asyncio.to_thread(
+        requests.get, config_endpoint, headers=auth_headers, timeout=10, verify=ssl_verify,
+    )
+
+
+async def _put_webhook_list(
+    config_endpoint: str, webhooks: list, auth_headers: dict, ssl_verify: bool
+) -> requests.Response:
+    """PUT the full CoreHub webhook list in a worker thread."""
+    return await asyncio.to_thread(
+        requests.put,
+        config_endpoint,
+        json=webhooks,
+        headers=auth_headers,
+        timeout=10,
+        verify=ssl_verify,
+    )
+
+
+def _json_list(response: requests.Response) -> Optional[list]:
+    """Return the response body when it is a JSON list, else None."""
+    try:
+        data = response.json()
+    except Exception:
+        return None
+    return data if isinstance(data, list) else None
+
+
+def _run_coroutine_blocking(coro_factory, thread_error: str) -> None:
+    """Run ``coro_factory()`` to completion from sync code.
+
+    Uses ``asyncio.run``; when an event loop is already running in this
+    thread, runs a fresh coroutine in a helper thread (waiting up to 30 s).
+    Exceptions other than that ``RuntimeError`` propagate to the caller.
+    """
+    coro = coro_factory()
+    try:
+        asyncio.run(coro)
+    except RuntimeError:
+        # Event loop already running — fall back to thread.
+        # Close the coroutine created above to avoid a
+        # "coroutine was never awaited" RuntimeWarning, then recreate it
+        # inside the thread.
+        coro.close()
+
+        def _run():
+            try:
+                asyncio.run(coro_factory())
+            except Exception as exc:
+                logger.exception("%s: %s", thread_error, exc)
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        t.join(timeout=30)
+
+
+def _task_type_to_webhook_events(task_type: TaskType) -> list:
+    """Map a TaskType to the WebhookEventType enum names that signal
+    completion of the operation.
+
+    The values must match the enum names in WebhookEventType.kt
+    (not the cloudEventType string).
+    """
+    mapping = {
+        TaskType.ENTITY_START: ["ENTITY_CDC_STARTED"],
+        TaskType.ENTITY_STOP: ["ENTITY_CDC_STOPPED"],
+        TaskType.ENTITY_SNAPSHOT: ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
+        TaskType.ENTITY_REDO: ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
+        TaskType.PIPELINE_START: ["ENTITY_CDC_STARTED"],
+        TaskType.PIPELINE_STOP: ["ENTITY_CDC_STOPPED"],
+        TaskType.PIPELINE_SNAPSHOT: ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
+        TaskType.PIPELINE_REDO: ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
+        TaskType.GROUP_START: ["GROUP_CDC_STARTED"],
+        TaskType.GROUP_STOP: ["GROUP_CDC_STOPPED"],
+        TaskType.GROUP_SNAPSHOT: ["GROUP_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
+        TaskType.GROUP_REDO: ["GROUP_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
+        TaskType.PIPELINE_ENTER_MAINTENANCE: ["PIPELINE_ENTER_MAINTENANCE"],
+        TaskType.PIPELINE_EXIT_MAINTENANCE: ["PIPELINE_EXIT_MAINTENANCE"],
+        TaskType.QUERY_STUDIO: [],
+        TaskType.AI_AGENT_RUN: [],
+        # The validate route already blocks until the run is terminal, so the
+        # HTTP response is the completion signal (no Hub webhook needed).
+        TaskType.ENTITY_VALIDATE: [],
+        # The brain-reindex route blocks until CoreHub reports READY or FAILED.
+        TaskType.BRAIN_REINDEX: [],
+        TaskType.VISUALIZE_REFRESH: [],
+        # The corehub-backup route returns once Core Hub has answered.
+        TaskType.CORE_HUB_BACKUP: [],
+        # The audit routes return once Core Hub has answered: the HTTP answer
+        # is the completion signal, no webhook is awaited.
+        TaskType.PIPELINE_AUDIT_START: [],
+        TaskType.PIPELINE_AUDIT_STOP: [],
+        TaskType.PIPELINE_AUDIT_GROUP_START: [],
+        TaskType.PIPELINE_AUDIT_GROUP_STOP: [],
+        TaskType.PIPELINE_AUDIT_PURGE: [],
+    }
+    return mapping.get(task_type, ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_CDC_STARTED", "ENTITY_CDC_STOPPED"])
+
+
+# ---------------------------------------------------------------------------
+# Service
+# ---------------------------------------------------------------------------
+
+class ChainExecutionService:
+    """Executes chained events sequentially after a parent job completes.
+
+    Async mode  → fire-and-forget; the next event starts immediately after
+                  the previous one has been *triggered* (not waited on).
+    Sync mode   → wait for the preceding step's completion webhook callback
+                  from the corehub, then fire the event.  The webhook is
+                  persistent (registered at job create/update time) and listens
+                  for the **preceding** step's completion event(s).
+    """
+
+    # Class-level registry so the webhook router can signal a waiting coroutine.
+    # Uses threading.Event because the chain runs in a separate thread with its
+    # own event loop, while notify_webhook_received is called from the main
+    # FastAPI event loop. asyncio.Event does NOT work across event loops.
+    _pending: Dict[str, threading.Event] = {}
+
+    # Pre-arrival buffer: callbacks that arrive before _wait_for_webhook is
+    # called are stored here so the waiter can consume them immediately.
+    # Only populated when the key is in _active_listeners.
+    _pre_arrival: Dict[str, bool] = {}
+
     # Active listening window: correlation keys for which a chain is currently
     # executing and expecting a callback.  Callbacks for keys NOT in this set
     # are rejected by notify_webhook_received so that stale events (e.g. a

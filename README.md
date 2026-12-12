@@ -1,4 +1,61 @@
-[... earlier output omitted: 58 lines, 2872 characters dropped from the start ...]
+# Gluesync Chronos module (Chronos)
+
+A scheduling module for Gluesync pipelines, allowing automated execution of pipeline operations based on cron schedules. (aka Chronos)
+
+![Version](https://img.shields.io/badge/version-1.0.0-blue)
+![License](https://img.shields.io/badge/license-Dual-green)
+
+A backend service that provides a set of REST APIs for scheduling and managing cron jobs to automate Gluesync tasks, including starting/stopping entities and pipelines, as well as running snapshots.
+
+## Versioning
+
+The project follows [Semantic Versioning](https://semver.org/) (SemVer) for version numbering. The version is automatically managed during the CI/CD build process and is included in the application's output at startup.
+
+### How Versioning Works
+
+1. **Build Process**:
+   - The version is extracted from the Git tag during the CI/CD build process
+   - A `VERSION` file is created with the version string
+   - The file is included in the Docker image at `/app/VERSION`
+
+2. **Runtime**:
+   - The application reads the version from the `VERSION` file at startup
+   - If the file doesn't exist, it defaults to `0.0.0-dev`
+   - The version is displayed in the application logs at startup
+
+3. **Version Display**:
+
+   ```text
+   ================================================================================
+   Gluesync Chronos module v1.2.3
+   ================================================================================
+   ```
+
+### Version File Location
+
+- **Linux Containers**: `/app/VERSION`
+- **Windows Containers**: `C:\app\VERSION`
+
+## Features
+
+- **Comprehensive REST API**: Full CRUD operations for scheduled jobs
+- **Flexible Job Scheduling**: Choose between user-friendly schedule format or standard cron expressions
+- **In-Memory Job Scheduling**: Uses APScheduler for reliable job execution in containerized environments
+- **Configurable Settings**: Store and retrieve application settings via API, including timezone configuration
+- **Multiple Task Types**:
+  - Start/stop entities
+  - Start/stop entire pipelines
+  - Start/stop entity groups
+  - Schedule snapshots for entities, pipelines, or groups
+  - Run a Query Studio SQL query (`query_studio`) on schedule, platform event, or webhook
+  - Validate entities with the CoreHub Validator (`entity_validate`), optionally reconciling the target
+  - Rebuild the Enterprise brain schema graph (`brain_reindex`)
+  - Back up Core Hub to Gluesync Connect (`corehub_backup`)
+  - Start or stop the transactions audit of a pipeline or of groups (`pipeline_audit_start`, `pipeline_audit_stop`, `pipeline_audit_group_start`, `pipeline_audit_group_stop`)
+  - Purge old transactions audit rows (`pipeline_audit_purge`)
+  - More task types can be easily added
+- **Job Management**: View, create, update, disable/enable, and delete scheduled jobs
+- **Containerized Deployment**: Docker support for easy deployment
 - **CoreHub Integration**: Direct SDK integration with Gluesync CoreHub for secure authentication and communication
 
 ## Prerequisites

@@ -1,4 +1,726 @@
-[... earlier output omitted: 723 lines, 29601 characters dropped from the start ...]
+#!/usr/bin/env python3
+"""
+ * This file is part of Gluesync Scheduler Module (aka Chronos).
+ *
+ * Gluesync Scheduler Module (aka Chronos) is dual-licensed under the following licenses:
+ *
+ * 1. GNU General Public License (GPL) Version 3
+ *    You may use, modify, and distribute this software under the terms of the GPL v3.
+ *    See the LICENSE-GPL file or <http://www.gnu.org/licenses/gpl-3.0.html> for details.
+ *    This option is available at no cost, but any derivative works must also be licensed under GPL v3.
+ *
+ * 2. MOLO17 Commercial License
+ *    Alternatively, you may use this software under the MOLO17 Commercial License,
+ *    which includes a warranty and permits proprietary use. Contact MOLO17 at info@molo17.com
+ *    for licensing terms and conditions.
+ *
+ * You must choose one of these licenses to use this software. Using this software implies
+ * acceptance of one of these licenses. See the accompanying LICENSE files or contact
+ * MOLO17 for more information.
+ *
+ * Copyright (C) 2025 MOLO17. All rights reserved.
+"""
+
+import json
+import time
+import logging
+import os
+import requests
+import uuid
+from datetime import datetime, timezone, tzinfo
+from typing import Dict, List, Optional, Tuple, Any, Union
+
+from fastapi import HTTPException, status
+from sqlalchemy import and_, or_
+from sqlalchemy.orm import Session
+
+from gluesync_scheduler.core import metrics as chronos_metrics
+from gluesync_scheduler.models.models import ScheduledJob, TaskType, Setting, ChainedJobEvent, ExecutionMode, require_query_studio_fields, query_read_only_of, query_studio_http_payload, QUERY_STUDIO_AGENT_ID, QUERY_STUDIO_SQL, QUERY_STUDIO_SAVED_ID
+from gluesync_scheduler.models.ai_agent_run import (
+    ai_agent_run_http_payload,
+    ai_agent_run_orm_kwargs,
+    pipeline_path_id,
+    require_ai_agent_run_fields,
+)
+from gluesync_scheduler.models.entity_validation import (
+    entity_validation_http_payload,
+    entity_validation_orm_kwargs,
+    require_entity_validation_fields,
+    validation_http_timeout_seconds,
+)
+from gluesync_scheduler.models.visualize_refresh import (
+    require_visualize_refresh_fields,
+    visualize_internal_payload,
+    visualize_refresh_orm_kwargs,
+)
+from gluesync_scheduler.models.corehub_backup import corehub_backup_internal_payload
+from gluesync_scheduler.models.transactions_audit import (
+    audit_purge_internal_payload,
+    audit_purge_orm_kwargs,
+    purge_http_timeout_seconds,
+)
+from gluesync_scheduler.models.schemas import JobCreate, JobUpdate, Job, ScheduleConfig, ChainedEventResponse
+from gluesync_scheduler.services.scheduler_service import scheduler_service
+from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
+from gluesync_scheduler.core import run_context
+from gluesync_scheduler.services import run_events
+from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone, next_cron_fire
+
+logger = logging.getLogger(__name__)
+
+_DOW_MAP = {
+    "sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3,
+    "thursday": 4, "friday": 5, "saturday": 6,
+}
+_REVERSE_DOW_MAP = {str(v): k for k, v in _DOW_MAP.items()}
+_ISO_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
+_GROUP_TASK_TYPES = [
+    TaskType.GROUP_START, TaskType.GROUP_STOP, TaskType.GROUP_SNAPSHOT, TaskType.GROUP_REDO,
+]
+# Audit group tasks carry group_ids but run through the internal audit route (one Core Hub
+# call per group), not through the entity-by-entity group operation of _GROUP_TASK_TYPES.
+_AUDIT_GROUP_TASK_TYPES = [TaskType.PIPELINE_AUDIT_GROUP_START, TaskType.PIPELINE_AUDIT_GROUP_STOP]
+_SNAPSHOT_FLAG_TASKS = [
+    TaskType.PIPELINE_START,
+    TaskType.ENTITY_START,
+    TaskType.PIPELINE_REDO,
+    TaskType.ENTITY_REDO,
+    TaskType.GROUP_REDO,
+]
+_SNAPSHOT_WRITE_METHOD_TASKS = [
+    TaskType.PIPELINE_SNAPSHOT,
+    TaskType.ENTITY_SNAPSHOT,
+    TaskType.PIPELINE_REDO,
+    TaskType.ENTITY_REDO,
+    TaskType.GROUP_REDO,
+]
+
+
+def _with_core_hub_reason(message: Optional[str], pipeline_id: Optional[str], since: float) -> Optional[str]:
+    """Add the reason Core Hub gave for refusing a command during this run, when there is one."""
+    from gluesync_scheduler.core.play_pause import recent_core_hub_error
+    reason = recent_core_hub_error(pipeline_id, since)
+    if not reason or (message and reason.split(": ", 1)[-1] in message):
+        return message
+    return f"{message} ({reason})" if message else reason
+
+
+def _day_to_str(day) -> str:
+    return day.lower() if isinstance(day, str) else day.value.lower()
+
+
+def _days_of_week_to_cron_values(days_of_week) -> list:
+    """Convert day names/enums to cron DOW numbers as strings."""
+    if not days_of_week:
+        return ["*"]
+    dow_values = []
+    for day in days_of_week:
+        day_str = _day_to_str(day)
+        if day_str in _DOW_MAP:
+            dow_values.append(str(_DOW_MAP[day_str]))
+    return dow_values
+
+
+def _build_cron_from_schedule_parts(minute, hour, days_of_week) -> str:
+    if minute is None or hour is None:
+        raise ValueError("Schedule must include both hour and minute")
+    dow_string = ",".join(_days_of_week_to_cron_values(days_of_week))
+    return f"{minute} {hour} * * {dow_string}"
+
+
+def _parse_json_list_field(raw_value, field_name: str, warn: bool = True) -> list:
+    if not raw_value:
+        return []
+    try:
+        return json.loads(raw_value)
+    except json.JSONDecodeError as e:
+        if warn:
+            logger.warning(f"Could not parse {field_name} JSON: {raw_value}, error: {e}")
+        return []
+
+
+def _response_detail(response) -> Optional[str]:
+    """Extract FastAPI's `detail` (or a plain `message`) from an error body."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    detail = body.get("detail") or body.get("message")
+    if isinstance(detail, str) and detail.strip():
+        return detail.strip()
+    return None
+
+
+def _chained_event_orm(parent_job_id: int, pos: int, ce) -> ChainedJobEvent:
+    return ChainedJobEvent(
+        parent_job_id=parent_job_id,
+        position=pos,
+        task_type=ce.task_type,
+        pipeline_id=ce.pipeline_id,
+        entity_ids=json.dumps(ce.entity_ids) if ce.entity_ids else None,
+        group_ids=json.dumps(ce.group_ids) if ce.group_ids else None,
+        with_snapshot=ce.with_snapshot,
+        snapshot_write_method=ce.snapshot_write_method,
+        agent_id=ce.agent_id,
+        query_sql=ce.query_sql,
+        saved_query_id=ce.saved_query_id,
+        query_read_only=query_read_only_of(ce),
+        execution_mode=ExecutionMode(ce.execution_mode.value),
+        webhook_timeout_seconds=ce.webhook_timeout_seconds,
+        **ai_agent_run_orm_kwargs(ce),
+        **entity_validation_orm_kwargs(ce),
+        **visualize_refresh_orm_kwargs(ce),
+        **audit_purge_orm_kwargs(ce),
+    )
+
+
+def _validate_query_studio_chain(task_type, agent_id, query_sql, saved_query_id, chained_events) -> None:
+    require_query_studio_fields(task_type, agent_id, query_sql, saved_query_id)
+    if chained_events:
+        for ce in chained_events:
+            require_query_studio_fields(ce.task_type, ce.agent_id, ce.query_sql, ce.saved_query_id)
+
+
+def _validate_ai_agent_run_chain(job_data) -> None:
+    require_ai_agent_run_fields(
+        job_data.task_type,
+        getattr(job_data, "agent_alias", None),
+        getattr(job_data, "prompt_template", None),
+        getattr(job_data, "payload_allow_list", None),
+        getattr(job_data, "agent_input", None),
+        getattr(job_data, "idempotency_key", None),
+    )
+    if job_data.chained_events:
+        for ce in job_data.chained_events:
+            require_ai_agent_run_fields(
+                ce.task_type,
+                getattr(ce, "agent_alias", None),
+                getattr(ce, "prompt_template", None),
+                getattr(ce, "payload_allow_list", None),
+                getattr(ce, "agent_input", None),
+                getattr(ce, "idempotency_key", None),
+            )
+
+
+def _validate_entity_validation_chain(task_type, entity_ids, chained_events) -> None:
+    require_entity_validation_fields(task_type, entity_ids)
+    if chained_events:
+        for ce in chained_events:
+            require_entity_validation_fields(ce.task_type, ce.entity_ids)
+
+
+_SINGLE_TASK_ACTIONS = {
+    TaskType.GROUP_REDO: "redo-group",
+    TaskType.PIPELINE_ENTER_MAINTENANCE: "enter-maintenance",
+    TaskType.PIPELINE_EXIT_MAINTENANCE: "exit-maintenance",
+    TaskType.QUERY_STUDIO: "query-studio",
+    TaskType.AI_AGENT_RUN: "ai-agent-run",
+    TaskType.ENTITY_VALIDATE: "validate",
+    TaskType.BRAIN_REINDEX: "brain-reindex",
+    TaskType.VISUALIZE_REFRESH: "visualize-refresh",
+    TaskType.CORE_HUB_BACKUP: "corehub-backup",
+    TaskType.PIPELINE_AUDIT_START: "audit-start",
+    TaskType.PIPELINE_AUDIT_STOP: "audit-stop",
+    TaskType.PIPELINE_AUDIT_GROUP_START: "audit-group-start",
+    TaskType.PIPELINE_AUDIT_GROUP_STOP: "audit-group-stop",
+    TaskType.PIPELINE_AUDIT_PURGE: "audit-purge",
+}
+
+
+def _task_type_to_action(task_type) -> Optional[str]:
+    if task_type in [TaskType.PIPELINE_START, TaskType.ENTITY_START, TaskType.GROUP_START]:
+        return "play"
+    if task_type in [TaskType.PIPELINE_STOP, TaskType.ENTITY_STOP, TaskType.GROUP_STOP]:
+        return "pause"
+    if task_type in [TaskType.PIPELINE_SNAPSHOT, TaskType.ENTITY_SNAPSHOT]:
+        return "one-time-snapshot"
+    if task_type in [TaskType.GROUP_SNAPSHOT]:
+        return "one-time-snapshot-group"
+    if task_type in [TaskType.PIPELINE_REDO, TaskType.ENTITY_REDO]:
+        return "redo"
+    return _SINGLE_TASK_ACTIONS.get(task_type)
+
+
+
+def _store_optional_json(update_data: dict, key: str) -> None:
+    """JSON-encode a present field. Empty values are stored as None."""
+    if key not in update_data:
+        return
+    value = update_data[key]
+    update_data[key] = json.dumps(value) if value else None
+
+
+class JobService:
+    """Service for managing scheduled jobs"""
+
+    def __init__(self, db: Session):
+        self.db = db
+        # Use the singleton scheduler service instance
+        self.scheduler_service = scheduler_service
+    
+    def _get_configured_timezone(self) -> str:
+        """Get the current configured timezone from database or environment.
+        
+        Returns:
+            The timezone string (e.g., 'Asia/Taipei', 'UTC')
+        """
+        # First try to get from database
+        timezone_setting = self.db.query(Setting).filter(Setting.key == "timezone").first()
+        if timezone_setting and timezone_setting.value:
+            timezone_name = timezone_setting.value
+            logger.info(f"Retrieved timezone from database: {timezone_name}")
+        else:
+            # Fall back to environment variable
+            timezone_name = get_env_timezone('UTC')
+            logger.info(f"Retrieved timezone from environment: {timezone_name}")
+        
+        # Validate the timezone
+        try:
+            get_zone(timezone_name)
+            return timezone_name
+        except Exception as e:
+            logger.error(f"Invalid timezone configured: {timezone_name}. Error: {str(e)}")
+            logger.warning("Falling back to UTC timezone")
+            return 'UTC'
+        
+    def _extract_days_from_cron(self, cron_expression: str) -> List[str]:
+        """Extract days of week from cron expression and convert to day names
+        
+        Args:
+            cron_expression: Cron expression to parse
+            
+        Returns:
+            List of day names (e.g., ['monday', 'wednesday', 'friday'])
+        """
+        if not cron_expression:
+            return []  # Empty array if no cron expression
+            
+        try:
+            # Parse the cron expression
+            # Format: minute hour day_of_month month day_of_week
+            parts = cron_expression.split()
+            if len(parts) != 5:
+                logger.warning(f"Invalid cron expression format: {cron_expression}")
+                return []
+                
+            day_of_week_part = parts[4]  # 5th part is day of week
+            
+            # Convert cron dow format (0-6) to day names
+            day_names = {
+                "0": "sunday", "1": "monday", "2": "tuesday", "3": "wednesday",
+                "4": "thursday", "5": "friday", "6": "saturday"
+            }
+            
+            # Handle different formats of day_of_week_part
+            if day_of_week_part == "*":
+                # All days
+                return list(day_names.values())
+            else:
+                # Specific days
+                days = []
+                for day in day_of_week_part.split(','):
+                    # Handle ranges like 1-5
+                    if '-' in day:
+                        start, end = day.split('-')
+                        for d in range(int(start), int(end) + 1):
+                            if str(d) in day_names:
+                                days.append(day_names[str(d)])
+                    # Single day
+                    elif day in day_names:
+                        days.append(day_names[day])
+                return days
+        except Exception as e:
+            logger.error(f"Error parsing cron expression: {e}")
+            return []  # Return empty array on error
+
+    def _apply_timezone_to_job(self, job_model: Job, db_job: ScheduledJob) -> Job:
+        """
+        Apply timezone information to job dates
+        
+        Args:
+            job_model: The Pydantic model to update
+            db_job: The database job with timezone information
+            
+        Returns:
+            Updated job model with proper timezone info
+        """
+        # Add schedule days
+        job_model.schedule_days = self._extract_days_from_cron(db_job.cron_expression)
+        
+        # If we have timezone information and dates, ensure they're properly formatted
+        if hasattr(db_job, 'timezone_name') and db_job.timezone_name:
+            # Get the timezone
+            try:
+                tz = get_zone(db_job.timezone_name)
+                
+                # Process next_run/start_time if it exists
+                if job_model.next_run and isinstance(job_model.next_run, str):
+                    # Parse the datetime string
+                    try:
+                        # If it already has timezone info, just ensure it's in the right format
+                        if '+' in job_model.next_run or 'Z' in job_model.next_run:
+                            dt = datetime.fromisoformat(job_model.next_run.replace('Z', '+00:00'))
+                            # Convert to the configured timezone
+                            dt = dt.astimezone(tz)
+                            # Format with timezone info
+                            job_model.next_run = dt.strftime(_ISO_DATETIME_FORMAT)
+                    except Exception as e:
+                        logger.warning(f"Error processing next_run timezone: {e}")
+                        
+                # Same for start_time
+                if job_model.start_time and isinstance(job_model.start_time, str):
+                    try:
+                        if '+' in job_model.start_time or 'Z' in job_model.start_time:
+                            dt = datetime.fromisoformat(job_model.start_time.replace('Z', '+00:00'))
+                            dt = dt.astimezone(tz)
+                            job_model.start_time = dt.strftime(_ISO_DATETIME_FORMAT)
+                    except Exception as e:
+                        logger.warning(f"Error processing start_time timezone: {e}")
+            except Exception as e:
+                logger.warning(f"Error applying timezone to job: {e}")
+                
+        return job_model
+    
+    def get_jobs(
+        self, 
+        skip: int = 0, 
+        limit: int = 100, 
+        task_type: Optional[TaskType] = None,
+        enabled: Optional[bool] = None
+    ) -> Tuple[List[Job], int]:
+        """
+        Get a list of jobs with optional filtering
+        
+        Args:
+            skip: Number of records to skip (for pagination)
+            limit: Maximum number of records to return
+            task_type: Filter by task type
+            enabled: Filter by enabled status
+            
+        Returns:
+            Tuple of (list of jobs, total count)
+        """
+        query = self.db.query(ScheduledJob)
+        
+        # Apply filters if provided
+        filters = []
+        if task_type is not None:
+            filters.append(ScheduledJob.task_type == task_type)
+        if enabled is not None:
+            filters.append(ScheduledJob.enabled == enabled)
+            
+        if filters:
+            query = query.filter(and_(*filters))
+            
+        # Get total count before pagination
+        total = query.count()
+        
+        # Apply pagination
+        jobs = query.offset(skip).limit(limit).all()
+
+        events_by_job = self._load_chained_events_by_job(jobs)
+
+        # Resolve the configured timezone once per request (avoids per-job lookups)
+        tz_name = self._get_configured_timezone()
+        try:
+            tz = get_zone(tz_name)
+        except Exception:
+            tz = timezone.utc
+        now = datetime.now(tz)
+
+        # Request-scoped caches keyed by cron expression (many jobs share expressions)
+        schedule_days_cache: Dict[str, List[str]] = {}
+        next_run_cache: Dict[Tuple[str, bool], Optional[datetime]] = {}
+
+        # Convert to Pydantic models with timezone handling
+        job_responses = []
+        backfilled = False
+        for job in jobs:
+            job_model = Job.from_orm(job)
+
+            cron = job.cron_expression
+            # schedule_days: compute once per unique cron expression
+            if cron not in schedule_days_cache:
+                schedule_days_cache[cron] = self._extract_days_from_cron(cron)
+            job_model.schedule_days = schedule_days_cache[cron]
+
+            if self._backfill_next_run(job, job_model, tz, now, next_run_cache):
+                backfilled = True
+
+            job_model.chained_events = _rows_to_chained_responses(events_by_job.get(job.id, []))
+            job_responses.append(job_model)
+
+        # Persist any lazily backfilled next_run values in a single commit
+        if backfilled:
+            try:
+                self.db.commit()
+            except Exception as e:
+                logger.warning(f"Failed to backfill next_run values: {e}")
+                self.db.rollback()
+
+        return job_responses, total
+
+    def _load_chained_events_by_job(self, jobs: List[ScheduledJob]) -> Dict[int, list]:
+        """Batch-load chained events for all jobs in a single query (avoids N+1)."""
+        job_ids = [job.id for job in jobs]
+        if not job_ids:
+            return {}
+        all_events = (
+            self.db.query(ChainedJobEvent)
+            .filter(ChainedJobEvent.parent_job_id.in_(job_ids))
+            .order_by(ChainedJobEvent.parent_job_id, ChainedJobEvent.position)
+            .all()
+        )
+        events_by_job: Dict[int, list] = {}
+        for row in all_events:
+            events_by_job.setdefault(row.parent_job_id, []).append(row)
+        return events_by_job
+
+    def _backfill_next_run(
+        self,
+        job: ScheduledJob,
+        job_model: Job,
+        tz: tzinfo,
+        now: datetime,
+        next_run_cache: Dict[Tuple[str, bool], Optional[datetime]],
+    ) -> bool:
+        """
+        Prefer the persisted DB next_run; only compute (and backfill) legacy rows where it
+        was never stored. Returns True when the job row was modified.
+        """
+        cron = job.cron_expression
+        if job.next_run is not None or not cron:
+            return False
+        cache_key = (cron, job.day_or is not False)
+        if cache_key not in next_run_cache:
+            next_run_cache[cache_key] = self._compute_next_run(cron, tz, now, cache_key[1])
+        computed = next_run_cache[cache_key]
+        if computed is None:
+            return False
+        job_model.next_run = computed
+        job.next_run = computed  # backfill so future reads are cheap
+        return True
+
+    def _compute_next_run(
+        self,
+        cron_expression: str,
+        tz: tzinfo,
+        now: datetime,
+        day_or: bool = True,
+    ) -> Optional[datetime]:
+        """Compute the next run datetime for a cron expression in the given timezone."""
+        try:
+            return next_cron_fire(cron_expression, now, tz, day_or=day_or)
+        except Exception as e:
+            logger.warning(f"Failed to compute next_run for '{cron_expression}': {e}")
+            return None
+
+    def get_job_by_id(self, job_id: int) -> Job:
+        """
+        Get a job by its ID
+        """
+        job = self.db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
+        if not job:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Job with ID {job_id} not found"
+            )
+        job_model = Job.from_orm(job)
+        job_model = self._apply_timezone_to_job(job_model, job)
+        job_model.chained_events = _load_chained_events(self.db, job_id)
+        return job_model
+
+    def get_job(self, job_id: int) -> Job:
+        """
+        Alias for get_job_by_id for compatibility with API router
+        
+        Args:
+            job_id: The job ID to retrieve
+            
+        Returns:
+            The job if found
+            
+        Raises:
+            HTTPException: If job not found
+        """
+        return self.get_job_by_id(job_id)
+
+    def _ensure_cron_expression_from_schedule(self, job_data: JobCreate) -> None:
+        """Ensure job_data.cron_expression is set, converting from schedule if needed."""
+        if job_data.cron_expression:
+            return
+        if not job_data.schedule:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A cron expression or schedule is required for job creation"
+            )
+        try:
+            logger.info(f"Schedule data received: {job_data.schedule}")
+            schedule_dict = job_data.schedule.dict()
+            minute = schedule_dict.get('minute')
+            hour = schedule_dict.get('hour')
+            days_of_week = schedule_dict.get('days_of_week', [])
+            logger.info(f"Schedule components: hour={hour}, minute={minute}, days={days_of_week}")
+            cron_expression = _build_cron_from_schedule_parts(minute, hour, days_of_week)
+            job_data.cron_expression = cron_expression
+            logger.info(f"Generated cron expression from schedule: {job_data.cron_expression}")
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.exception("Failed to convert schedule to cron expression")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Failed to convert schedule to cron expression: {str(e)}"
+            )
+
+    def _calculate_next_run_times(self, cron_expression: str, day_or: bool = True, timezone_name: Optional[str] = None):
+        """Return (next_run_time_str, next_run_dt) or (None, None) on failure."""
+        if not cron_expression:
+            return None, None
+        try:
+            current_timezone = timezone_name or self._get_configured_timezone()
+            tz = get_zone(current_timezone)
+            logger.info(f"Using timezone for calculation: {current_timezone}")
+            next_run_datetime = next_cron_fire(cron_expression, datetime.now(tz), tz, day_or=day_or)
+            next_run_time = next_run_datetime.strftime(_ISO_DATETIME_FORMAT)
+            logger.info(f"Calculated next run time: {next_run_time} in timezone {current_timezone}")
+            return next_run_time, next_run_datetime
+        except Exception:
+            logger.exception("Error calculating next run time")
+            return None, None
+
+    def _validate_group_task_type(self, task_type, group_ids) -> None:
+        if task_type not in _GROUP_TASK_TYPES and task_type not in _AUDIT_GROUP_TASK_TYPES:
+            return
+        if not group_ids or len(group_ids) == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Task type {task_type} requires group_ids to be provided"
+            )
+        logger.info(f"Creating group job with {len(group_ids)} groups: {group_ids}")
+
+    def _persist_new_chained_events(self, db_job: ScheduledJob, chained_events) -> None:
+        if not chained_events:
+            return
+        for pos, ce in enumerate(chained_events):
+            self.db.add(_chained_event_orm(db_job.id, pos, ce))
+        self.db.commit()
+        created_events = (
+            self.db.query(ChainedJobEvent)
+            .filter(ChainedJobEvent.parent_job_id == db_job.id)
+            .order_by(ChainedJobEvent.position)
+            .all()
+        )
+        from gluesync_scheduler.services.chain_execution_service import chain_execution_service
+        chain_execution_service.sync_register_webhooks_for_events(created_events, db_job.task_type)
+
+    def _schedule_new_job(self, db_job: ScheduledJob) -> None:
+        """Schedule a freshly stored job; delete the row again if scheduling fails."""
+        try:
+            job_id = self.scheduler_service.create_job(db_job)
+        except Exception as sched_error:
+            # Do not leave an enabled row that was never scheduled behind.
+            self.db.delete(db_job)
+            self.db.commit()
+            if isinstance(sched_error.__cause__, ValueError):
+                raise ValueError(str(sched_error.__cause__)) from sched_error
+            raise
+        db_job.command = f"Scheduled job ID: {job_id}"
+        self.db.commit()
+        self.db.refresh(db_job)
+
+    def create_job(self, job_data: JobCreate) -> Job:
+        """
+        Create a new scheduled job
+        
+        Args:
+            job_data: The job data to create
+            
+        Returns:
+            The created job
+            
+        Raises:
+            HTTPException: If there's an error creating the job
+        """
+        try:
+            self._ensure_cron_expression_from_schedule(job_data)
+            job_timezone = job_data.timezone_name or self._get_configured_timezone()
+            next_run_time, next_run_dt = self._calculate_next_run_times(
+                job_data.cron_expression, job_data.day_or, job_timezone,
+            )
+            if next_run_dt is None:
+                # Rejected before anything is stored (sandbox finding failed-create-leaves-job-row).
+                raise ValueError(f"Invalid cron expression: '{job_data.cron_expression}'")
+            is_cron_expression = bool(job_data.cron_expression and not job_data.schedule)
+
+            self._validate_group_task_type(job_data.task_type, job_data.group_ids)
+            _validate_query_studio_chain(
+                job_data.task_type, job_data.agent_id, job_data.query_sql,
+                job_data.saved_query_id, job_data.chained_events,
+            )
+            _validate_ai_agent_run_chain(job_data)
+            _validate_entity_validation_chain(job_data.task_type, job_data.entity_ids, job_data.chained_events)
+            require_visualize_refresh_fields(job_data.task_type, job_data.viz_id)
+            if job_data.chained_events:
+                for ce in job_data.chained_events:
+                    require_visualize_refresh_fields(ce.task_type, ce.viz_id)
+
+            db_job = ScheduledJob(
+                name=job_data.name,
+                description=job_data.description,
+                task_type=job_data.task_type,
+                cron_expression=job_data.cron_expression,
+                pipeline_id=job_data.pipeline_id,
+                entity_ids=json.dumps(job_data.entity_ids) if job_data.entity_ids else None,
+                group_ids=json.dumps(job_data.group_ids) if job_data.group_ids else None,
+                with_snapshot=job_data.with_snapshot,
+                snapshot_write_method=job_data.snapshot_write_method,
+                agent_id=job_data.agent_id,
+                query_sql=job_data.query_sql,
+                saved_query_id=job_data.saved_query_id,
+                query_read_only=query_read_only_of(job_data),
+                enabled=job_data.enabled,
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+                command="pending",
+                start_time=next_run_time,
+                next_run=next_run_dt,
+                timezone_name=job_timezone,
+                is_cron_expression=is_cron_expression,
+                day_or=job_data.day_or,
+                **ai_agent_run_orm_kwargs(job_data),
+                **entity_validation_orm_kwargs(job_data),
+                **visualize_refresh_orm_kwargs(job_data),
+                **audit_purge_orm_kwargs(job_data),
+            )
+
+            db_job.cron_job_identifier = f"gluesync_job_{uuid.uuid4().hex[:8]}"
+            self.db.add(db_job)
+            self.db.commit()
+            self.db.refresh(db_job)
+
+            if db_job.enabled:
+                self._schedule_new_job(db_job)
+
+            self._persist_new_chained_events(db_job, job_data.chained_events)
+
+            result = Job.from_orm(db_job)
+            result.chained_events = _load_chained_events(self.db, db_job.id)
+            return result
+
+        except HTTPException:
+            self.db.rollback()
+            raise
+        except ValueError as e:
+            self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(e)
+            )
+        except Exception as e:
+            self.db.rollback()
             logger.exception("Error creating job")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
