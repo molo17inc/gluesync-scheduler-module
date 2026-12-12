@@ -352,7 +352,9 @@ def test_replay_runs_as_the_catch_up_run_of_the_missed_fire(module, monkeypatch)
     monkeypatch.setattr(service, "_execute_job", lambda job_id, name: seen.append(run_context.current()))
     fire = datetime(2026, 6, 10, 12, 30, tzinfo=UTC)
     asyncio.run(service.run_missed([module.MissedRun(fire, 3, "job-3")]))
-    assert seen[0].schedule_id == "3" and seen[0].catch_up_due_at == fire and seen[0].run_id
+    assert seen[0].schedule_id == "3"
+    assert seen[0].catch_up_due_at == fire
+    assert seen[0].run_id
 
 
 def test_fire_missed_while_running_is_reported(module, monkeypatch):

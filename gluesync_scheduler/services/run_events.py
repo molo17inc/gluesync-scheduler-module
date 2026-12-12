@@ -64,17 +64,21 @@ def iso_utc(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _id_list(raw) -> Tuple[str, ...]:
+def _id_items(raw) -> List[str]:
     if raw is None or raw == "":
-        return ()
+        return []
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
         except ValueError:
-            return (raw,)
+            return [raw]
     if not isinstance(raw, (list, tuple)):
-        return ()
-    return tuple(str(item) for item in raw if item is not None and str(item) != "")
+        return []
+    return [str(item) for item in raw if item is not None and str(item) != ""]
+
+
+def _id_list(raw) -> Tuple[str, ...]:
+    return tuple(_id_items(raw))
 
 
 def _task_type_text(task_type) -> str:

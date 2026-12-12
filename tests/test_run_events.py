@@ -107,10 +107,13 @@ def test_japanese_trigger_name_is_percent_encoded_and_survives():
     ctx = RunContext(run_id="r", kind="event", trigger="webhook", trigger_id="12", trigger_name=JAPANESE)
     headers = run_context.initiator_headers(ctx)
     encoded = headers["X-Gluesync-Chronos-Trigger-Name"]
-    assert encoded.isascii() and "%E5%A4%9C" in encoded
+    assert encoded.isascii()
+    assert "%E5%A4%9C" in encoded
     assert "X-Gluesync-Chronos-Schedule-Id" not in headers
     back = run_context.context_from_headers(headers)
-    assert back.trigger_name == JAPANESE and back.kind == "event" and back.trigger_id == "12"
+    assert back.trigger_name == JAPANESE
+    assert back.kind == "event"
+    assert back.trigger_id == "12"
 
 
 def test_no_headers_outside_a_run_and_no_empty_values():
@@ -133,14 +136,17 @@ def test_incomplete_or_foreign_headers_are_not_adopted(headers):
 
 def test_as_chain_keeps_the_run():
     chained = schedule_ctx(catch_up_due_at=datetime(2026, 1, 1, tzinfo=UTC)).as_chain()
-    assert chained.trigger == "chain" and chained.run_id == "run-1" and chained.catch_up_due_at is None
+    assert chained.trigger == "chain"
+    assert chained.run_id == "run-1"
+    assert chained.catch_up_due_at is None
 
 
 def test_internal_headers_carry_the_run():
     from gluesync_scheduler.core.internal_auth import INTERNAL_TOKEN_HEADER, internal_headers
     with run_context.use(schedule_ctx()):
         headers = internal_headers()
-    assert headers["X-Gluesync-Chronos-Run-Id"] == "run-1" and INTERNAL_TOKEN_HEADER in headers
+    assert headers["X-Gluesync-Chronos-Run-Id"] == "run-1"
+    assert INTERNAL_TOKEN_HEADER in headers
     assert "X-Gluesync-Chronos-Run-Id" not in internal_headers()
 
 
@@ -160,9 +166,11 @@ def test_internal_route_adopts_the_run_only_with_the_internal_token():
         return run_context.current()
 
     ctx = asyncio.run(adopted({**run_headers, INTERNAL_TOKEN_HEADER: internal_token()}))
-    assert ctx.run_id == "run-1" and ctx.schedule_name == JAPANESE
+    assert ctx.run_id == "run-1"
+    assert ctx.schedule_name == JAPANESE
+    adoption = adopted(run_headers)
     with pytest.raises(HTTPException):
-        asyncio.run(adopted(run_headers))
+        asyncio.run(adoption)
 
 
 def test_core_hub_call_carries_the_run_headers(hub_client):
@@ -195,7 +203,8 @@ def test_quiet_status_is_returned_without_the_error_log(caplog, hub_client):
         with caplog.at_level(logging.ERROR):
             result = client.fetch_core_hub(run_reporter.RUN_EVENTS_PATH, method="POST", body={}, raw=True,
                                            retry_unavailable=False, quiet_statuses=(404,))
-    assert result["status_code"] == 404 and result["status"] == "error"
+    assert result["status_code"] == 404
+    assert result["status"] == "error"
     assert "Request failed" not in caplog.text
 
 
@@ -211,7 +220,8 @@ def test_pipeline_manager_executor_keeps_the_run():
             return await manager.pause_pipeline("p1")
 
     assert asyncio.run(run()) is True
-    assert seen and seen[0].run_id == "run-1"
+    assert seen
+    assert seen[0].run_id == "run-1"
 
 
 def test_chain_webhook_registration_carries_the_run():
@@ -298,7 +308,8 @@ def test_timeout_or_refusal_never_backs_off_nor_raises(enabled, caplog):
             reporter.report(body())
         reporter.flush()
     assert not reporter.backing_off()
-    assert "HTTP 504" in caplog.text and "run.taskType is required" in caplog.text
+    assert "HTTP 504" in caplog.text
+    assert "run.taskType is required" in caplog.text
     assert "Core Hub URL unknown" in caplog.text
     reporter.shutdown()
 
@@ -319,7 +330,8 @@ def test_queue_is_bounded(enabled, monkeypatch):
     gate = threading.Event()
     reporter = RunEventReporter(post=lambda b, t: gate.wait(5))
     monkeypatch.setattr(run_reporter, "MAX_PENDING_EVENTS", 2)
-    assert reporter.report(body()) and reporter.report(body())
+    assert reporter.report(body())
+    assert reporter.report(body())
     assert reporter.report(body()) is False
     gate.set()
     assert reporter.flush()
@@ -350,7 +362,9 @@ def test_default_post_targets_the_run_events_path(hub_client):
         run_reporter._post_to_core_hub(body(), 3.0)
     args, kwargs = fetch.call_args
     assert args[0] == "/api/modules/chronos/run-events"
-    assert kwargs["method"] == "POST" and kwargs["timeout"] == 3.0 and kwargs["retry_unavailable"] is False
+    assert kwargs["method"] == "POST"
+    assert kwargs["timeout"] == 3.0
+    assert kwargs["retry_unavailable"] is False
     assert kwargs["quiet_statuses"] == (404, 405, 501)
 
 
@@ -373,8 +387,10 @@ def test_event_run_body_uses_the_trigger_name_and_omits_absent_keys():
     ctx = RunContext(run_id="r", kind="event", trigger="platform_event", trigger_id="12", trigger_name=JAPANESE,
                      task_type="entity_start", caused_by_event_id="ce-1")
     out = run_events.build_event("completed", ctx, {"outcome": "success", "durationMs": 10, "error": None})
-    assert out["run"]["name"] == JAPANESE and "scheduleId" not in out["run"]
-    assert "pipelineId" not in out["run"]["target"] and "error" not in out
+    assert out["run"]["name"] == JAPANESE
+    assert "scheduleId" not in out["run"]
+    assert "pipelineId" not in out["run"]["target"]
+    assert "error" not in out
     assert out["causedByEventId"] == "ce-1"
 
 
@@ -383,13 +399,18 @@ def test_failed_run_reports_core_hub_status_and_may_still_apply(recorder):
                                "Core Hub did not answer POST /x within 300 s (timed out); the command may still be applied by Core Hub",
                                "Core Hub answered 504: timeout")
     out = recorder.bodies[0]
-    assert out["event"] == "failed" and out["outcome"] == "failure" and out["durationMs"] == 1200
-    assert out["mayStillApply"] is True and out["coreHubStatus"] == 504
+    assert out["event"] == "failed"
+    assert out["outcome"] == "failure"
+    assert out["durationMs"] == 1200
+    assert out["mayStillApply"] is True
+    assert out["coreHubStatus"] == 504
     run_events.report_finished(schedule_ctx(), False, 5, "Core Hub answered HTTP 406: maintenance")
-    assert recorder.bodies[1]["coreHubStatus"] == 406 and recorder.bodies[1]["mayStillApply"] is False
+    assert recorder.bodies[1]["coreHubStatus"] == 406
+    assert recorder.bodies[1]["mayStillApply"] is False
     assert "coreHubReason" not in recorder.bodies[1]
     run_events.report_finished(schedule_ctx(), True, 7)
-    assert recorder.bodies[2]["event"] == "completed" and "error" not in recorder.bodies[2]
+    assert recorder.bodies[2]["event"] == "completed"
+    assert "error" not in recorder.bodies[2]
 
 
 def test_missed_body_skipped_and_caught_up(recorder):
@@ -398,9 +419,12 @@ def test_missed_body_skipped_and_caught_up(recorder):
     run_events.report_missed(schedule_ctx(), due, None, False, now=now)
     run_events.report_missed(schedule_ctx(), due.replace(tzinfo=None), now.replace(tzinfo=None), True, now=now)
     skipped, caught = recorder.bodies
-    assert skipped["ranAt"] is None and skipped["catchUp"] is False and skipped["lateBySeconds"] == 10800
+    assert skipped["ranAt"] is None
+    assert skipped["catchUp"] is False
+    assert skipped["lateBySeconds"] == 10800
     assert skipped["dueAt"] == "2026-12-12T02:00:00.000Z"
-    assert caught["ranAt"] == "2026-12-12T05:00:00.000Z" and caught["catchUp"] is True
+    assert caught["ranAt"] == "2026-12-12T05:00:00.000Z"
+    assert caught["catchUp"] is True
 
 
 def test_report_skipped_runs_uses_the_job_rows(recorder):
@@ -423,7 +447,9 @@ def test_report_missed_fire_reads_the_job(recorder, session_factory):
     run_events.report_missed_fire(9999, datetime(2026, 12, 12, 1, 0, tzinfo=UTC))
     assert len(recorder.bodies) == 1
     out = recorder.bodies[0]
-    assert out["event"] == "missed" and out["ranAt"] is None and out["run"]["name"] == "hourly"
+    assert out["event"] == "missed"
+    assert out["ranAt"] is None
+    assert out["run"]["name"] == "hourly"
 
 
 def test_id_lists_accept_json_lists_and_plain_values():
@@ -439,10 +465,14 @@ def test_flow_context_joins_task_types_and_keeps_the_event_id():
     events = [SimpleNamespace(task_type=TaskType.ENTITY_STOP, pipeline_id="p1", entity_ids='["e1"]', group_ids=None),
               SimpleNamespace(task_type=TaskType.ENTITY_START, pipeline_id="p1", entity_ids='["e1"]', group_ids=None)]
     ctx = run_events.context_for_flow(flow, "platform_event", events, {"id": "ce-9", "type": "gluesync.entity.cdc.stopped"})
-    assert ctx.task_type == "entity_stop,entity_start" and ctx.entity_ids == ("e1",)
-    assert ctx.trigger == "platform_event" and ctx.caused_by_event_id == "ce-9" and ctx.kind == "event"
+    assert ctx.task_type == "entity_stop,entity_start"
+    assert ctx.entity_ids == ("e1",)
+    assert ctx.trigger == "platform_event"
+    assert ctx.caused_by_event_id == "ce-9"
+    assert ctx.kind == "event"
     webhook = run_events.context_for_flow(flow, "webhook", events, {"id": "ce-9"})
-    assert webhook.trigger == "webhook" and webhook.caused_by_event_id is None
+    assert webhook.trigger == "webhook"
+    assert webhook.caused_by_event_id is None
 
 
 def test_job_run_reuses_the_catch_up_run_id():
@@ -451,10 +481,13 @@ def test_job_run_reuses_the_catch_up_run_id():
     placeholder = run_events.catch_up_placeholder(4, due)
     with run_context.use(placeholder):
         ctx = run_events.context_for_job_run(job, False)
-    assert ctx.run_id == placeholder.run_id and ctx.catch_up_due_at == due and ctx.schedule_name == "n"
+    assert ctx.run_id == placeholder.run_id
+    assert ctx.catch_up_due_at == due
+    assert ctx.schedule_name == "n"
     with run_context.use(run_events.catch_up_placeholder(5, due)):
         other = run_events.context_for_job_run(job, True)
-    assert other.run_id != placeholder.run_id and other.trigger == "manual"
+    assert other.run_id != placeholder.run_id
+    assert other.trigger == "manual"
 
 
 # ---------------------------------------------------------------------------
@@ -538,7 +571,8 @@ def test_chronos_event_never_fires_a_flow(recorder, session_factory):
                                                         event_payload={"type": "gluesync.chronos.run.completed"}))
         ok2, _ = asyncio.run(TriggerFlowService(db).fire(flow.id, source="platform_event", event_payload={
             "type": "gluesync.entity.cdc.started", "initiator": {"kind": "chronos", "via": {"triggerId": str(flow.id)}}}))
-    assert ok and ok2
+    assert ok
+    assert ok2
     execute.assert_not_called()
     assert recorder.bodies == []
     db.close()
@@ -552,9 +586,11 @@ def test_webhook_fire_failure_and_exception_are_reported(recorder, session_facto
         asyncio.run(TriggerFlowService(db).fire(flow.id, source="webhook"))
     with patch("gluesync_scheduler.services.trigger_flow_service.chain_execution_service.execute_trigger_flow", AsyncMock(side_effect=RuntimeError("boom"))):
         ok, err = asyncio.run(TriggerFlowService(db).fire(flow.id, source="webhook"))
-    assert not ok and err == "boom"
+    assert not ok
+    assert err == "boom"
     assert recorder.events() == ["started", "failed", "started", "failed"]
-    assert recorder.bodies[1]["run"]["trigger"] == "webhook" and "Chain stopped early" in recorder.bodies[1]["error"]
+    assert recorder.bodies[1]["run"]["trigger"] == "webhook"
+    assert "Chain stopped early" in recorder.bodies[1]["error"]
     assert recorder.bodies[3]["error"] == "boom"
     db.close()
 
@@ -594,7 +630,8 @@ def test_scheduled_job_run_is_reported_and_its_chain_carries_the_run(recorder, s
     assert seen[0]["X-Gluesync-Chronos-Schedule-Id"] == str(job.id)
     assert recorder.events() == ["started", "completed"]
     assert recorder.bodies[0]["run"]["name"] == JAPANESE
-    assert chain_ctx[0].trigger == "chain" and chain_ctx[0].run_id == seen[0]["X-Gluesync-Chronos-Run-Id"]
+    assert chain_ctx[0].trigger == "chain"
+    assert chain_ctx[0].run_id == seen[0]["X-Gluesync-Chronos-Run-Id"]
     db.close()
 
 
@@ -606,7 +643,8 @@ def test_manual_run_failure_and_catch_up_are_reported(recorder, session_factory)
     with patch.object(JobService, "_execute_job_logic", return_value=(False, "Core Hub answered HTTP 406: in maintenance", {})):
         JobService(db).run_job(job.id, manual=True)
     assert recorder.events() == ["started", "failed"]
-    assert recorder.bodies[0]["run"]["trigger"] == "manual" and recorder.bodies[1]["coreHubStatus"] == 406
+    assert recorder.bodies[0]["run"]["trigger"] == "manual"
+    assert recorder.bodies[1]["coreHubStatus"] == 406
 
     recorder.bodies.clear()
     placeholder = run_events.catch_up_placeholder(job.id, datetime.now(UTC) - timedelta(minutes=10))
@@ -616,11 +654,14 @@ def test_manual_run_failure_and_catch_up_are_reported(recorder, session_factory)
             JobService(db).run_job(job.id)
     assert recorder.events() == ["missed", "started", "completed"]
     assert {b["run"]["runId"] for b in recorder.bodies} == {placeholder.run_id}
-    assert recorder.bodies[0]["catchUp"] is True and recorder.bodies[0]["lateBySeconds"] >= 600
+    assert recorder.bodies[0]["catchUp"] is True
+    assert recorder.bodies[0]["lateBySeconds"] >= 600
 
     recorder.bodies.clear()
     with patch.object(JobService, "_run_loaded_job", side_effect=HTTPException(status_code=500, detail="db gone")):
+        service = JobService(db)
         with pytest.raises(HTTPException):
-            JobService(db).run_job(job.id)
-    assert recorder.events() == ["started", "failed"] and recorder.bodies[1]["error"] == "db gone"
+            service.run_job(job.id)
+    assert recorder.events() == ["started", "failed"]
+    assert recorder.bodies[1]["error"] == "db gone"
     db.close()
