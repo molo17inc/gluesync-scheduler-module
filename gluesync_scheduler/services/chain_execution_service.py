@@ -225,7 +225,8 @@ def _get_corehub_auth_headers() -> dict:
     from gluesync_scheduler.core.play_pause import CoreHubClient
     client = CoreHubClient()
     token, _ = client._get_current_token()
-    headers = {"Content-Type": "application/json"}
+    from gluesync_scheduler.core.run_context import initiator_headers
+    headers = {"Content-Type": "application/json", **initiator_headers()}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers

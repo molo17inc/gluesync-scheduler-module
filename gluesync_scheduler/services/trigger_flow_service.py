@@ -32,6 +32,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from gluesync_scheduler.core import metrics as chronos_metrics
+from gluesync_scheduler.core import run_context
+from gluesync_scheduler.services import run_events
 from gluesync_scheduler.models.models import ExecutionMode, TaskType, TriggerFlow, TriggerFlowEvent, TriggerFlowExecutionLog, require_query_studio_fields, query_read_only_of
 from gluesync_scheduler.models.ai_agent_run import ai_agent_run_orm_kwargs, require_ai_agent_run_fields
 from gluesync_scheduler.models.entity_validation import entity_validation_orm_kwargs, require_entity_validation_fields
@@ -346,6 +348,13 @@ class TriggerFlowService:
             .all()
         )
 
+        if source == "platform_event":
+            # Loop guard (GS-1495): Chronos's own events, and events this flow caused, never fire it
+            skip_reason = run_events.platform_event_skip_reason(flow_id, event_payload)
+            if skip_reason:
+                logger.info("TriggerFlow %d not fired: %s", flow_id, skip_reason)
+                return True, ""
+
         routing = flow.routing or ROUTING_BROADCAST
         if source == "platform_event":
             events = filter_events_for_routing(
@@ -363,14 +372,19 @@ class TriggerFlowService:
         self.db.commit()
 
         start_time = now.timestamp()
+        run = run_events.context_for_flow(flow, source, events, event_payload)
+        timer = run_events.RunTimer()
+        run_events.report_started(run)
         try:
-            success = await chain_execution_service.execute_trigger_flow(
-                flow_id,
-                events,
-                source=source,
-                event_payload=event_payload,
-            )
+            with run_context.use(run):
+                success = await chain_execution_service.execute_trigger_flow(
+                    flow_id,
+                    events,
+                    source=source,
+                    event_payload=event_payload,
+                )
         except Exception as exc:
+            run_events.report_finished(run, False, timer.elapsed_ms(), str(exc))
             logger.exception("TriggerFlow %d raised an unhandled exception: %s", flow_id, exc)
             success = False
             self._record_error(flow_id, str(exc))
@@ -380,6 +394,12 @@ class TriggerFlowService:
             )
             return False, str(exc)
 
+        failure_message = None if success else "Chain stopped early — one or more sync events failed or timed out"
+        reason = None
+        if not success:
+            from gluesync_scheduler.core.play_pause import recent_core_hub_error
+            reason = recent_core_hub_error(run.pipeline_id, timer.wall)
+        run_events.report_finished(run, success, timer.elapsed_ms(), failure_message, reason)
         chronos_metrics.record_trigger_fire(
             source,
             chronos_metrics.OUTCOME_SUCCESS if success else chronos_metrics.OUTCOME_FAILURE,

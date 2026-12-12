@@ -26,9 +26,10 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, validator
 
 from gluesync_scheduler.models.models import TaskType
+from gluesync_scheduler.services.run_events import is_chronos_platform_event
 from gluesync_scheduler.models.schemas import (
     AuditPurgeFieldsMixin,
     AuditPurgeValidatorMixin,
@@ -133,6 +134,15 @@ class TriggerEventResponse(TriggerEventBase):
 # TriggerFlow schemas
 # ---------------------------------------------------------------------------
 
+def _reject_chronos_platform_event(value: Optional[str]) -> Optional[str]:
+    """Loop guard (GS-1495): a Chronos run event cannot fire a trigger flow."""
+    if value and is_chronos_platform_event(value):
+        raise ValueError(
+            f"platform_event '{value}' is a Chronos event (gluesync.chronos.*) and cannot fire a trigger flow"
+        )
+    return value
+
+
 class TriggerFlowBase(BaseModel):
     name: str = Field(..., description="Human-readable name for this trigger flow", example="post-deploy-resync")
     description: Optional[str] = Field(None, description="Optional description", example="Fired after each production deploy")
@@ -181,6 +191,11 @@ class TriggerFlowCreate(TriggerFlowBase):
     )
 
 
+    @field_validator("platform_event")
+    @classmethod
+    def platform_event_not_chronos(cls, v):
+        return _reject_chronos_platform_event(v)
+
     @validator("routing", always=True)
     def default_routing(cls, v, values):
         if v is not None:
@@ -202,6 +217,11 @@ class TriggerFlowUpdate(BaseModel):
         None,
         description="Replace all events with this list (pass empty list to clear — at least 1 required on create)",
     )
+
+    @field_validator("platform_event")
+    @classmethod
+    def platform_event_not_chronos(cls, v):
+        return _reject_chronos_platform_event(v)
 
 
 class TriggerFlowResponse(TriggerFlowBase):

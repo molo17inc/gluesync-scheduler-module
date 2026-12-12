@@ -67,6 +67,8 @@ from gluesync_scheduler.models.transactions_audit import (
 from gluesync_scheduler.models.schemas import JobCreate, JobUpdate, Job, ScheduleConfig, ChainedEventResponse
 from gluesync_scheduler.services.scheduler_service import scheduler_service
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
+from gluesync_scheduler.core import run_context
+from gluesync_scheduler.services import run_events
 from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone, next_cron_fire
 
 logger = logging.getLogger(__name__)
@@ -1154,6 +1156,31 @@ class JobService:
                 detail=f"Job with ID {job_id} not found"
             )
         
+        ctx = run_events.context_for_job_run(job, manual)
+        with run_context.use(ctx):
+            return self._run_reported_job(job, job_id, manual, ctx)
+
+    def _run_reported_job(self, job: ScheduledJob, job_id: int, manual: bool, ctx) -> dict:
+        """Run the job as run ctx, reporting it to Core Hub (GS-1495); reporting never changes the result."""
+        timer = run_events.RunTimer()
+        if ctx.catch_up_due_at is not None:
+            run_events.report_missed(ctx, ctx.catch_up_due_at, datetime.now(timezone.utc), True)
+        run_events.report_started(ctx)
+        try:
+            result = self._run_loaded_job(job, job_id, manual)
+        except HTTPException as e:
+            run_events.report_finished(ctx, False, timer.elapsed_ms(), str(e.detail))
+            raise
+        success = bool(result.get("success"))
+        reason = None
+        if not success:
+            from gluesync_scheduler.core.play_pause import recent_core_hub_error
+            reason = recent_core_hub_error(job.pipeline_id, timer.wall)
+        run_events.report_finished(ctx, success, timer.elapsed_ms(), result.get("message"), reason)
+        return result
+
+    def _run_loaded_job(self, job: ScheduledJob, job_id: int, manual: bool) -> dict:
+        """Run a job read from the database and record its outcome on it."""
         # Log complete job details from database for debugging
         logger.info(f"=== JOB EXECUTION DEBUG FOR JOB {job_id} ===")
         logger.info(f"Job name: {job.name}")
@@ -1237,7 +1264,13 @@ class JobService:
                     finally:
                         chain_db.close()
 
-                t = threading.Thread(target=_run_chain, args=(job_id,), daemon=True)
+                # The chained events are part of the same run, fired by its chain (GS-1495)
+                parent_run = run_context.current()
+                t = threading.Thread(
+                    target=run_context.run_with,
+                    args=(parent_run.as_chain() if parent_run else None, _run_chain, job_id),
+                    daemon=True,
+                )
                 t.start()
 
             # Return an extremely minimal response structure to avoid any possible recursion

@@ -186,6 +186,9 @@ Configure the application using environment variables:
 | `CHRONOS_RUN_AS`                        | Container user: `root` or `gluesync` (uid/gid 1017). Unset = automatic, see [Container user](#container-user). Not read by the app, only by `entrypoint.sh`. | automatic |
 | `TZ`                                    | Preferred timezone environment variable for job scheduling. If set, it takes precedence over `TIMEZONE`.                                                                                             | `UTC`                      |
 | `TIMEZONE`                              | Deprecated timezone environment variable for job scheduling. Used only as fallback when `TZ` is not set.                                                                                             | `UTC`                      |
+| `CHRONOS_RUN_EVENTS_ENABLED`            | Report runs to Core Hub as run events (`gluesync.chronos.run.*`). See [Run events and initiator](#run-events-and-initiator-core-hub-234-gs-1495). | `true` |
+| `CHRONOS_RUN_EVENTS_TIMEOUT`            | Seconds Chronos waits for Core Hub to accept one run event | `5` |
+| `CHRONOS_RUN_EVENTS_RETRY_AFTER`        | Seconds before Chronos tries again a Core Hub without the run-events endpoint (404, 405, 501) | `600` |
 
 ### Container user
 
@@ -852,6 +855,31 @@ For example, to run a job every Saturday and Sunday at 8:30 AM:
 ```
 
 The system will automatically convert this to the correct cron expression (`30 8 * * 0,6`).
+
+## Run events and initiator (Core Hub 2.3.4+, GS-1495)
+
+Core Hub can tell a Chronos action from a manual one, and say which schedule or trigger ran it.
+
+- **Initiator headers.** Every Core Hub command Chronos sends during a run (schedule, Fire now, a trigger flow fired by its URL or by a platform event, and the chained events that follow) carries:
+
+  | Header | Value |
+  |---|---|
+  | `X-Gluesync-Initiator-Type` | `chronos` |
+  | `X-Gluesync-Chronos-Trigger-Kind` | `schedule`, `manual`, `webhook`, `platform_event` or `chain` |
+  | `X-Gluesync-Chronos-Schedule-Id`, `X-Gluesync-Chronos-Schedule-Name` | the schedule (job) that ran |
+  | `X-Gluesync-Chronos-Trigger-Id`, `X-Gluesync-Chronos-Trigger-Name` | the trigger flow that ran |
+  | `X-Gluesync-Chronos-Run-Id` | the run (a UUID) |
+
+  The names are percent-encoded UTF-8 (RFC 3986), so non-ASCII names (Japanese, for instance) survive. A header with no value is left out. Core Hub reads them only from the module (`EXTERNAL_MODULE`) and puts them in the `initiator` of its events; an older Core Hub ignores them.
+- **Run events.** Chronos posts each run's `started`, `completed`, `failed` and `missed` to `POST <Core Hub>/api/modules/chronos/run-events` with the module JWT; Core Hub sends them to webhooks and email as `gluesync.chronos.run.*`. Delivery runs on a background thread with a short timeout: it never fails or delays a run. A Core Hub without the endpoint (404, 405 or 501) is logged once at INFO and not asked again for `CHRONOS_RUN_EVENTS_RETRY_AFTER` seconds.
+- **Missed.** A missed fire replayed at start-up (within the one-hour catch-up window) is reported `missed` with `catchUp: true`, then `started` and `completed` or `failed` under the same run id. A miss older than the window, or a fire APScheduler skipped over an hour late while Chronos ran, is reported `missed` with `catchUp: false` and `ranAt: null`.
+- **Loop guard.** A trigger flow cannot use a Chronos event (`gluesync.chronos.*`, or Core Hub's `CHRONOS_*` name) as its platform event: create and update answer 422. A platform event that still arrives is ignored when it is a Chronos event, or when its `initiator.via.triggerId` is the flow itself.
+
+| Variable | Description | Default |
+|---|---|---|
+| `CHRONOS_RUN_EVENTS_ENABLED` | Report runs to Core Hub as run events. The initiator headers are sent either way | `true` |
+| `CHRONOS_RUN_EVENTS_TIMEOUT` | Seconds Chronos waits for Core Hub to accept one run event | `5` |
+| `CHRONOS_RUN_EVENTS_RETRY_AFTER` | Seconds before Chronos tries again a Core Hub that answered the run-events endpoint with 404, 405 or 501 | `600` |
 
 ## License
 
