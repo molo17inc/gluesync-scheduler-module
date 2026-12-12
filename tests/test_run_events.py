@@ -916,14 +916,15 @@ def test_cross_flow_ping_pong_stops_after_three_hops(recorder, session_factory, 
 
     with patch("gluesync_scheduler.services.trigger_flow_service.chain_execution_service.execute_trigger_flow",
                side_effect=fake_flow), caplog.at_level(logging.WARNING):
-        asyncio.run(TriggerFlowService(db).fire(flow_a.id, source="platform_event", event_payload=event_of(None, "e0")))
-        for hop in range(1, 6):
-            flow = flow_b if hop % 2 else flow_a
+        asyncio.run(TriggerFlowService(db).fire(flow_a.id, source="platform_event", event_payload=event_of(None, "e1")))
+        for hop in range(2, 5):
+            flow = flow_b if hop % 2 == 0 else flow_a
             previous_run = fired[-1][1]
             asyncio.run(TriggerFlowService(db).fire(flow.id, source="platform_event",
                                                     event_payload=event_of(previous_run, f"e{hop}")))
-    assert len(fired) == 4  # the first run plus hops 1, 2 and 3; hop 4 is refused
+    assert len(fired) == 3  # hops 1, 2 and 3 run; hop 4 is refused, as Core Hub does at causation depth 4
     assert "hop 4" in caplog.text
+    assert "hop 3" not in caplog.text
     db.close()
 
 
@@ -937,7 +938,8 @@ def test_unrelated_event_still_fires_and_unknown_runs_count_as_one_hop(recorder,
                                                 event_payload={"id": "x1", "type": "gluesync.pipeline.stopped"}))
     execute.assert_awaited_once()
     assert run_events.causation_depth({"initiator": {"via": {"runId": "never-seen"}}}) == 1
-    assert run_events.causation_depth(None) == 0
+    assert run_events.causation_depth(None) == 1
+    assert run_events.causation_depth({"id": "x2", "type": "gluesync.pipeline.stopped"}) == 1
     run_events.remember_run_depth("old", 3, now=0.0)
     assert run_events.causation_depth({"initiator": {"via": {"runId": "old"}}}, now=4000.0) == 1
     db.close()
@@ -1055,3 +1057,14 @@ def test_async_action_failure_fails_the_flow_and_the_chain():
     with patch.object(service, "_measured_async_step", side_effect=failed_step):
         asyncio.run(service._run_chained_events(job, [cdc], None, errors))
     assert errors == ["An async event failed or timed out"]
+
+
+@pytest.mark.parametrize("parent_depth, skipped", [(None, False), (1, False), (2, False), (3, True)])
+def test_depth_numbering_matches_core_hub(parent_depth, skipped):
+    payload = {"type": "gluesync.pipeline.stopped"}
+    if parent_depth is not None:
+        run_events.remember_run_depth(f"parent-{parent_depth}", parent_depth)
+        payload["initiator"] = {"kind": "chronos", "via": {"runId": f"parent-{parent_depth}"}}
+    expected_depth = 1 if parent_depth is None else parent_depth + 1
+    assert run_events.causation_depth(payload) == expected_depth
+    assert (run_events.causation_depth_skip_reason(payload) is not None) is skipped

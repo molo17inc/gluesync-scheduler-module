@@ -150,12 +150,16 @@ def _known_run_depth(run_id: str, now: float) -> int:
 
 
 def causation_depth(payload: Optional[Dict[str, Any]], now: Optional[float] = None) -> int:
-    """Depth of the run this event would start: 0 without a Chronos initiator, else its run's depth + 1."""
+    """Depth of the platform-event run this event would start, numbered like Core Hub's causation depth.
+
+    1 when no known Chronos run caused the event, else that run's depth + 1: run N of a chain has depth N,
+    so with the cap of 3 Chronos and Core Hub both stop at hop 4.
+    """
     if not isinstance(payload, dict):
-        return 0
+        return 1
     run_id = _initiator_via(payload).get("runId")
     if not run_id:
-        return 0
+        return 1
     return _known_run_depth(str(run_id), time.monotonic() if now is None else now) + 1
 
 
