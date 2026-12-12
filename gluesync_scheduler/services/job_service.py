@@ -1227,46 +1227,14 @@ class JobService:
             if not success:
                 message = _with_core_hub_reason(message, job.pipeline_id, started)
             
-            # Update job status based on execution result
-            if success:
-                job.last_successful_run = now
-                job.last_error_message = None
-                job.last_run_error_time = None
-                logger.info(f"Job {job_id} executed successfully: {message}")
-            else:
-                job.last_error_message = message
-                job.last_run_error_time = now
-                logger.error(f"Job {job_id} execution failed: {message}")
+            self._apply_job_outcome(job, job_id, success, message, now)
             
             # Save the updated job status
             self.db.commit()
 
             # Fire chained events in the background (non-blocking)
             if success:
-                import threading
-                import asyncio as _asyncio
-                from gluesync_scheduler.services.chain_execution_service import chain_execution_service
-                from gluesync_scheduler.db.database import SessionLocal
-
-                def _run_chain(parent_job_id: int):
-                    chain_db = SessionLocal()
-                    try:
-                        parent = chain_db.query(ScheduledJob).filter(
-                            ScheduledJob.id == parent_job_id
-                        ).first()
-                        if parent:
-                            _asyncio.run(chain_execution_service.execute_chain(parent, chain_db))
-                    finally:
-                        chain_db.close()
-
-                # The chained events are part of the same run, fired by its chain (GS-1495)
-                parent_run = run_context.current()
-                t = threading.Thread(
-                    target=run_context.run_with,
-                    args=(parent_run.as_chain() if parent_run else None, _run_chain, job_id),
-                    daemon=True,
-                )
-                t.start()
+                self._start_chain_thread(job_id)
 
             # Return an extremely minimal response structure to avoid any possible recursion
             # Only use primitive types (strings, numbers, booleans)
@@ -1286,6 +1254,45 @@ class JobService:
                 detail=f"Error running job: {str(e)}"
             )
     
+    def _apply_job_outcome(self, job: ScheduledJob, job_id: int, success: bool, message: str, now: datetime) -> None:
+        """Record the outcome of a run on the job (not yet committed)."""
+        if success:
+            job.last_successful_run = now
+            job.last_error_message = None
+            job.last_run_error_time = None
+            logger.info(f"Job {job_id} executed successfully: {message}")
+        else:
+            job.last_error_message = message
+            job.last_run_error_time = now
+            logger.error(f"Job {job_id} execution failed: {message}")
+
+    @staticmethod
+    def _start_chain_thread(job_id: int) -> None:
+        """Fire the chained events of job_id in the background, as part of the same run (GS-1495)."""
+        import threading
+        import asyncio as _asyncio
+        from gluesync_scheduler.services.chain_execution_service import chain_execution_service
+        from gluesync_scheduler.db.database import SessionLocal
+
+        def _run_chain(parent_job_id: int):
+            chain_db = SessionLocal()
+            try:
+                parent = chain_db.query(ScheduledJob).filter(
+                    ScheduledJob.id == parent_job_id
+                ).first()
+                if parent:
+                    _asyncio.run(chain_execution_service.execute_chain(parent, chain_db))
+            finally:
+                chain_db.close()
+
+        parent_run = run_context.current()
+        t = threading.Thread(
+            target=run_context.run_with,
+            args=(parent_run.as_chain() if parent_run else None, _run_chain, job_id),
+            daemon=True,
+        )
+        t.start()
+
     def _safe_response(self, response_text: str) -> dict:
         """
         Safely handle API response to avoid recursion issues
