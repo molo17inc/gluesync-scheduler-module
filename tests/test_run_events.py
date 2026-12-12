@@ -486,6 +486,7 @@ def test_reasons_are_short_and_redacted(recorder):
     assert secret_jwt not in out["error"]
     assert "Bearer [redacted]" in out["error"]
     assert out["coreHubReason"] == "api_key=[redacted] refused"
+    assert run_events.short_reason("password: hunter2 ok") == "password: [redacted] ok"
     assert run_events.short_reason(None) is None
 
 
@@ -801,6 +802,7 @@ def test_cross_flow_ping_pong_stops_after_three_hops(recorder, session_factory, 
     fired = []
 
     async def fake_flow(flow_id, events, source="manual", event_payload=None):
+        await asyncio.sleep(0)
         fired.append((flow_id, run_context.current().run_id))
         return True
 
@@ -848,7 +850,7 @@ def test_two_hundred_without_a_run_events_reply_is_an_older_hub(enabled, result,
     reporter = RunEventReporter(post=lambda b, t: result)
     reporter.report(body())
     reporter.flush()
-    assert reporter.backing_off() is (not accepted)
+    assert reporter.backing_off() == (not accepted)
     reporter.shutdown()
 
 
