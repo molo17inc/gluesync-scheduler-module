@@ -1,1 +1,309 @@
-IyBUaGlzIGZpbGUgaXMgcGFydCBvZiBHbHVlc3luYyBDaHJvbm9zIG1vZHVsZSAoYWthIENocm9ub3MpLgojIEdsdWVzeW5jIENocm9ub3MgbW9kdWxlIChha2EgQ2hyb25vcykgaXMgZHVhbC1saWNlbnNlZCB1bmRlciB0aGUgR05VIEdlbmVyYWwgUHVibGljIExpY2Vuc2UgdjMKIyBhbmQgdGhlIE1PTE8xNyBDb21tZXJjaWFsIExpY2Vuc2UuIFNlZSB0aGUgYWNjb21wYW55aW5nIExJQ0VOU0UgZmlsZXMgb3IgY29udGFjdCBpbmZvQG1vbG8xNy5jb20uCiMgQ29weXJpZ2h0IChDKSAyMDI2IE1PTE8xNy4gQWxsIHJpZ2h0cyByZXNlcnZlZC4KCiIiIgpDaHJvbm9zIHJ1biBldmVudHMgYW5kIHRoZSBsb29wIGd1YXJkIChHUy0xNDk1KS4KCkJ1aWxkcyB0aGUgcnVuIG9mIGEgc2NoZWR1bGUgb3IgYSB0cmlnZ2VyIGZsb3csIHJlcG9ydHMgaXRzIGxpZmVjeWNsZSB0byBDb3JlIEh1YiB0aHJvdWdoCmNvcmUvcnVuX3JlcG9ydGVyLnB5IGFuZCBrZWVwcyBDaHJvbm9zJ3Mgb3duIGV2ZW50cyAoZ2x1ZXN5bmMuY2hyb25vcy4qKSBmcm9tIGZpcmluZyB0cmlnZ2VyIGZsb3dzLgoKV2hhdCBjb3VudHMgYXMgbWlzc2VkOiBhIHNjaGVkdWxlIGZpcmUgdGltZSB0aGF0IHBhc3NlZCB3aXRob3V0IHRoZSBqb2IgcnVubmluZy4KLSBTdGFydHVwIGNhdGNoLXVwIChDaHJvbm9zIHdhcyBkb3duLCBvciBhIGRpc2FzdGVyLXJlY292ZXJ5IHN0YW5kYnkgdG9vayBvdmVyKTogdGhlIGxhdGVzdCBtaXNzZWQgZmlyZQogIG9mIGVhY2ggam9iIHdpdGhpbiBNSVNGSVJFX0dSQUNFX1NFQ09ORFMgKGFueSBhZ2UgZm9yIHBpcGVsaW5lX2V4aXRfbWFpbnRlbmFuY2UpIGlzIHJlcGxheWVkIG9uY2U7CiAgaXQgaXMgcmVwb3J0ZWQgbWlzc2VkIHdpdGggY2F0Y2hVcCB0cnVlIGFuZCByYW5BdCB0aGUgcmVwbGF5IHRpbWUsIHRoZW4gc3RhcnRlZCBhbmQgY29tcGxldGVkIG9yCiAgZmFpbGVkIHVuZGVyIHRoZSBzYW1lIHJ1bklkLgotIEEgbWlzc2VkIGZpcmUgb2xkZXIgdGhhbiB0aGF0IHdpbmRvdyBpcyBza2lwcGVkOiBtaXNzZWQgd2l0aCBjYXRjaFVwIGZhbHNlIGFuZCByYW5BdCBudWxsLgotIFdoaWxlIENocm9ub3MgcnVucywgYSBmaXJlIHRoYXQgQVBTY2hlZHVsZXIgY291bGQgbm90IHN0YXJ0IHdpdGhpbiBNSVNGSVJFX0dSQUNFX1NFQ09ORFMgKGFuIGV2ZW50CiAgbG9vcCBvciBob3N0IHN0YWxsZWQgZm9yIG92ZXIgYW4gaG91cikgaXMgc2tpcHBlZCB0aGUgc2FtZSB3YXkuClNldmVyYWwgbWlzc2VkIGZpcmVzIG9mIG9uZSBqb2IgY29hbGVzY2UgaW50byBpdHMgbGF0ZXN0IG9uZSwgc28gYSBsb25nIG91dGFnZSBnaXZlcyBvbmUgZXZlbnQgcGVyIGpvYi4KIiIiCgppbXBvcnQganNvbgppbXBvcnQgbG9nZ2luZwppbXBvcnQgcmUKaW1wb3J0IHRpbWUKZnJvbSBkYXRldGltZSBpbXBvcnQgZGF0ZXRpbWUsIHRpbWV6b25lCmZyb20gdHlwaW5nIGltcG9ydCBBbnksIERpY3QsIEl0ZXJhYmxlLCBMaXN0LCBPcHRpb25hbCwgVHVwbGUKCmZyb20gZ2x1ZXN5bmNfc2NoZWR1bGVyLmNvcmUgaW1wb3J0IHJ1bl9jb250ZXh0CmZyb20gZ2x1ZXN5bmNfc2NoZWR1bGVyLmNvcmUucnVuX2NvbnRleHQgaW1wb3J0IFJ1bkNvbnRleHQKZnJvbSBnbHVlc3luY19zY2hlZHVsZXIuY29yZS5ydW5fcmVwb3J0ZXIgaW1wb3J0IHJlcG9ydGVyCgpsb2dnZXIgPSBsb2dnaW5nLmdldExvZ2dlcihfX25hbWVfXykKCkVWRU5UX1NUQVJURUQgPSAic3RhcnRlZCIKRVZFTlRfQ09NUExFVEVEID0gImNvbXBsZXRlZCIKRVZFTlRfRkFJTEVEID0gImZhaWxlZCIKRVZFTlRfTUlTU0VEID0gIm1pc3NlZCIKCk9VVENPTUVfU1VDQ0VTUyA9ICJzdWNjZXNzIgpPVVRDT01FX0ZBSUxVUkUgPSAiZmFpbHVyZSIKCkNIUk9OT1NfRVZFTlRfVFlQRV9QUkVGSVggPSAiZ2x1ZXN5bmMuY2hyb25vcy4iCiMgQ29yZSBIdWIncyBlbnVtIG5hbWUgb2YgdGhlIHNhbWUgdHlwZXMgKE5vdGlmaWNhdGlvbkV2ZW50VHlwZSksIGFzIHBsYXRmb3JtX2V2ZW50IHN0b3JlcyB0aGVtCkNIUk9OT1NfRVZFTlRfTkFNRV9QUkVGSVggPSAiQ0hST05PU18iCgpfTUFYX0VSUk9SX0xFTkdUSCA9IDEwMDAKX0NPUkVfSFVCX1NUQVRVUyA9IHJlLmNvbXBpbGUociIoPzpDb3JlIEh1YiBhbnN3ZXJlZHxIVFRQKVxzKyg/OkhUVFBccyspPyhcZHszfSkiKQpfTUFZX1NUSUxMX0FQUExZID0gIm1heSBzdGlsbCBiZSBhcHBsaWVkIgoKIyBUcmlnZ2VyIGZsb3cgc291cmNlcyAoVHJpZ2dlckZsb3dTZXJ2aWNlLmZpcmUpIHRvIHRoZSB0cmlnZ2VyIGtpbmQgb2YgdGhlIGNvbnRyYWN0Cl9TT1VSQ0VfVE9fVFJJR0dFUiA9IHsKICAgICJtYW51YWwiOiBydW5fY29udGV4dC5UUklHR0VSX01BTlVBTCwKICAgICJ3ZWJob29rIjogcnVuX2NvbnRleHQuVFJJR0dFUl9XRUJIT09LLAogICAgImh0dHAiOiBydW5fY29udGV4dC5UUklHR0VSX1dFQkhPT0ssCiAgICAicGxhdGZvcm1fZXZlbnQiOiBydW5fY29udGV4dC5UUklHR0VSX1BMQVRGT1JNX0VWRU5ULAp9CgoKZGVmIGlzb191dGModmFsdWU6IGRhdGV0aW1lKSAtPiBzdHI6CiAgICBpZiB2YWx1ZS50emluZm8gaXMgTm9uZToKICAgICAgICB2YWx1ZSA9IHZhbHVlLnJlcGxhY2UodHppbmZvPXRpbWV6b25lLnV0YykKICAgIHJldHVybiB2YWx1ZS5hc3RpbWV6b25lKHRpbWV6b25lLnV0YykuaXNvZm9ybWF0KHRpbWVzcGVjPSJtaWxsaXNlY29uZHMiKS5yZXBsYWNlKCIrMDA6MDAiLCAiWiIpCgoKZGVmIF9pZF9saXN0KHJhdykgLT4gVHVwbGVbc3RyLCAuLi5dOgogICAgaWYgcmF3IGlzIE5vbmUgb3IgcmF3ID09ICIiOgogICAgICAgIHJldHVybiAoKQogICAgaWYgaXNpbnN0YW5jZShyYXcsIHN0cik6CiAgICAgICAgdHJ5OgogICAgICAgICAgICByYXcgPSBqc29uLmxvYWRzKHJhdykKICAgICAgICBleGNlcHQgVmFsdWVFcnJvcjoKICAgICAgICAgICAgcmV0dXJuIChyYXcsKQogICAgaWYgbm90IGlzaW5zdGFuY2UocmF3LCAobGlzdCwgdHVwbGUpKToKICAgICAgICByZXR1cm4gKCkKICAgIHJldHVybiB0dXBsZShzdHIoaXRlbSkgZm9yIGl0ZW0gaW4gcmF3IGlmIGl0ZW0gaXMgbm90IE5vbmUgYW5kIHN0cihpdGVtKSAhPSAiIikKCgpkZWYgX3Rhc2tfdHlwZV90ZXh0KHRhc2tfdHlwZSkgLT4gc3RyOgogICAgcmV0dXJuIHN0cihnZXRhdHRyKHRhc2tfdHlwZSwgInZhbHVlIiwgdGFza190eXBlKSBvciAiIikKCgojIC0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLQojIExvb3AgZ3VhcmQKIyAtLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0KCmRlZiBpc19jaHJvbm9zX3BsYXRmb3JtX2V2ZW50KGV2ZW50X3R5cGU6IE9wdGlvbmFsW3N0cl0pIC0+IGJvb2w6CiAgICAiIiJUcnVlIGZvciBhIENocm9ub3MgZXZlbnQgdHlwZSwgYXMgYSBDbG91ZEV2ZW50cyB0eXBlIG9yIGFzIENvcmUgSHViJ3MgZW51bSBuYW1lLiIiIgogICAgdGV4dCA9IHN0cihldmVudF90eXBlIG9yICIiKS5zdHJpcCgpCiAgICByZXR1cm4gKAogICAgICAgIHRleHQubG93ZXIoKS5zdGFydHN3aXRoKENIUk9OT1NfRVZFTlRfVFlQRV9QUkVGSVgpCiAgICAgICAgb3IgdGV4dC5sb3dlcigpID09IENIUk9OT1NfRVZFTlRfVFlQRV9QUkVGSVgucnN0cmlwKCIuIikKICAgICAgICBvciB0ZXh0LnVwcGVyKCkuc3RhcnRzd2l0aChDSFJPTk9TX0VWRU5UX05BTUVfUFJFRklYKQogICAgKQoKCmRlZiBfaW5pdGlhdG9yX3ZpYShwYXlsb2FkOiBEaWN0W3N0ciwgQW55XSkgLT4gRGljdFtzdHIsIEFueV06CiAgICBkYXRhID0gcGF5bG9hZC5nZXQoImRhdGEiKSBpZiBpc2luc3RhbmNlKHBheWxvYWQuZ2V0KCJkYXRhIiksIGRpY3QpIGVsc2Uge30KICAgIGluaXRpYXRvciA9IHBheWxvYWQuZ2V0KCJpbml0aWF0b3IiKSBvciBkYXRhLmdldCgiaW5pdGlhdG9yIikKICAgIGlmIG5vdCBpc2luc3RhbmNlKGluaXRpYXRvciwgZGljdCk6CiAgICAgICAgcmV0dXJuIHt9CiAgICB2aWEgPSBpbml0aWF0b3IuZ2V0KCJ2aWEiKQogICAgcmV0dXJuIHZpYSBpZiBpc2luc3RhbmNlKHZpYSwgZGljdCkgZWxzZSB7fQoKCmRlZiBwbGF0Zm9ybV9ldmVudF9za2lwX3JlYXNvbihmbG93X2lkOiBpbnQsIHBheWxvYWQ6IE9wdGlvbmFsW0RpY3Rbc3RyLCBBbnldXSkgLT4gT3B0aW9uYWxbc3RyXToKICAgICIiIldoeSBhIHBsYXRmb3JtIGV2ZW50IG11c3Qgbm90IGZpcmUgZmxvd19pZCAoYSBDaHJvbm9zIGV2ZW50LCBvciBvbmUgdGhpcyBmbG93IGNhdXNlZCksIGVsc2UgTm9uZS4iIiIKICAgIGlmIG5vdCBpc2luc3RhbmNlKHBheWxvYWQsIGRpY3QpOgogICAgICAgIHJldHVybiBOb25lCiAgICBldmVudF90eXBlID0gcGF5bG9hZC5nZXQoInR5cGUiKSBvciBwYXlsb2FkLmdldCgiZXZlbnRUeXBlIikKICAgIGlmIGlzX2Nocm9ub3NfcGxhdGZvcm1fZXZlbnQoZXZlbnRfdHlwZSk6CiAgICAgICAgcmV0dXJuIGYiZXZlbnQge2V2ZW50X3R5cGV9IGlzIGEgQ2hyb25vcyBldmVudCBhbmQgbmV2ZXIgZmlyZXMgYSB0cmlnZ2VyIGZsb3ciCiAgICB0cmlnZ2VyX2lkID0gX2luaXRpYXRvcl92aWEocGF5bG9hZCkuZ2V0KCJ0cmlnZ2VySWQiKQogICAgaWYgdHJpZ2dlcl9pZCBpcyBub3QgTm9uZSBhbmQgc3RyKHRyaWdnZXJfaWQpID09IHN0cihmbG93X2lkKToKICAgICAgICByZXR1cm4gZiJldmVudCB7ZXZlbnRfdHlwZX0gd2FzIGNhdXNlZCBieSB0cmlnZ2VyIGZsb3cge2Zsb3dfaWR9IGl0c2VsZiIKICAgIHJldHVybiBOb25lCgoKZGVmIGNhdXNlZF9ieV9ldmVudF9pZChwYXlsb2FkOiBPcHRpb25hbFtEaWN0W3N0ciwgQW55XV0pIC0+IE9wdGlvbmFsW3N0cl06CiAgICAiIiJUaGUgQ2xvdWRFdmVudHMgaWQgb2YgdGhlIHBsYXRmb3JtIGV2ZW50IHRoYXQgZmlyZWQgYSBmbG93LiIiIgogICAgaWYgbm90IGlzaW5zdGFuY2UocGF5bG9hZCwgZGljdCk6CiAgICAgICAgcmV0dXJuIE5vbmUKICAgIGV2ZW50X2lkID0gcGF5bG9hZC5nZXQoImlkIikKICAgIHJldHVybiBzdHIoZXZlbnRfaWQpIGlmIGV2ZW50X2lkIG5vdCBpbiAoTm9uZSwgIiIpIGVsc2UgTm9uZQoKCiMgLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tCiMgUnVucwojIC0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLQoKZGVmIGNvbnRleHRfZm9yX2pvYihqb2IsIG1hbnVhbDogYm9vbCA9IEZhbHNlLCBydW5faWQ6IE9wdGlvbmFsW3N0cl0gPSBOb25lLAogICAgICAgICAgICAgICAgICAgIGNhdGNoX3VwX2R1ZV9hdDogT3B0aW9uYWxbZGF0ZXRpbWVdID0gTm9uZSkgLT4gUnVuQ29udGV4dDoKICAgIHJldHVybiBSdW5Db250ZXh0KAogICAgICAgIHJ1bl9pZD1ydW5faWQgb3IgcnVuX2NvbnRleHQubmV3X3J1bl9pZCgpLAogICAgICAgIGtpbmQ9cnVuX2NvbnRleHQuS0lORF9TQ0hFRFVMRSwKICAgICAgICB0cmlnZ2VyPXJ1bl9jb250ZXh0LlRSSUdHRVJfTUFOVUFMIGlmIG1hbnVhbCBlbHNlIHJ1bl9jb250ZXh0LlRSSUdHRVJfU0NIRURVTEUsCiAgICAgICAgc2NoZWR1bGVfaWQ9c3RyKGpvYi5pZCksCiAgICAgICAgc2NoZWR1bGVfbmFtZT1nZXRhdHRyKGpvYiwgIm5hbWUiLCBOb25lKSwKICAgICAgICB0YXNrX3R5cGU9X3Rhc2tfdHlwZV90ZXh0KGdldGF0dHIoam9iLCAidGFza190eXBlIiwgTm9uZSkpLAogICAgICAgIHBpcGVsaW5lX2lkPWdldGF0dHIoam9iLCAicGlwZWxpbmVfaWQiLCBOb25lKSBvciBOb25lLAogICAgICAgIGdyb3VwX2lkcz1faWRfbGlzdChnZXRhdHRyKGpvYiwgImdyb3VwX2lkcyIsIE5vbmUpKSwKICAgICAgICBlbnRpdHlfaWRzPV9pZF9saXN0KGdldGF0dHIoam9iLCAiZW50aXR5X2lkcyIsIE5vbmUpKSwKICAgICAgICBjYXRjaF91cF9kdWVfYXQ9Y2F0Y2hfdXBfZHVlX2F0LAogICAgKQoKCmRlZiBjb250ZXh0X2Zvcl9qb2JfcnVuKGpvYiwgbWFudWFsOiBib29sKSAtPiBSdW5Db250ZXh0OgogICAgIiIiVGhlIHJ1biBvZiBqb2I6IHRoZSBjYXRjaC11cCBydW4gYWxyZWFkeSBzZXQgZm9yIGl0IChzYW1lIHJ1bklkKSwgZWxzZSBhIG5ldyBvbmUuIiIiCiAgICBwZW5kaW5nID0gcnVuX2NvbnRleHQuY3VycmVudCgpCiAgICBpZiBwZW5kaW5nIGlzIG5vdCBOb25lIGFuZCBwZW5kaW5nLnNjaGVkdWxlX2lkID09IHN0cihqb2IuaWQpIGFuZCBwZW5kaW5nLmtpbmQgPT0gcnVuX2NvbnRleHQuS0lORF9TQ0hFRFVMRToKICAgICAgICByZXR1cm4gY29udGV4dF9mb3Jfam9iKGpvYiwgbWFudWFsLCBydW5faWQ9cGVuZGluZy5ydW5faWQsIGNhdGNoX3VwX2R1ZV9hdD1wZW5kaW5nLmNhdGNoX3VwX2R1ZV9hdCkKICAgIHJldHVybiBjb250ZXh0X2Zvcl9qb2Ioam9iLCBtYW51YWwpCgoKZGVmIGNhdGNoX3VwX3BsYWNlaG9sZGVyKGpvYl9pZDogaW50LCBkdWVfYXQ6IGRhdGV0aW1lKSAtPiBSdW5Db250ZXh0OgogICAgIiIiU2V0IGJ5IHRoZSBzdGFydHVwIGNhdGNoLXVwIGJlZm9yZSBpdCBydW5zIHRoZSBqb2I7IHJ1bl9qb2IgY29tcGxldGVzIGl0IGZyb20gdGhlIGpvYiByb3cuIiIiCiAgICByZXR1cm4gUnVuQ29udGV4dCgKICAgICAgICBydW5faWQ9cnVuX2NvbnRleHQubmV3X3J1bl9pZCgpLAogICAgICAgIGtpbmQ9cnVuX2NvbnRleHQuS0lORF9TQ0hFRFVMRSwKICAgICAgICB0cmlnZ2VyPXJ1bl9jb250ZXh0LlRSSUdHRVJfU0NIRURVTEUsCiAgICAgICAgc2NoZWR1bGVfaWQ9c3RyKGpvYl9pZCksCiAgICAgICAgY2F0Y2hfdXBfZHVlX2F0PWR1ZV9hdCwKICAgICkKCgpkZWYgY29udGV4dF9mb3JfZmxvdyhmbG93LCBzb3VyY2U6IHN0ciwgZXZlbnRzOiBJdGVyYWJsZVtBbnldLAogICAgICAgICAgICAgICAgICAgICBldmVudF9wYXlsb2FkOiBPcHRpb25hbFtEaWN0W3N0ciwgQW55XV0gPSBOb25lKSAtPiBSdW5Db250ZXh0OgogICAgZXZlbnRzID0gbGlzdChldmVudHMpCiAgICB0YXNrX3R5cGVzOiBMaXN0W3N0cl0gPSBbXQogICAgZ3JvdXBfaWRzOiBMaXN0W3N0cl0gPSBbXQogICAgZW50aXR5X2lkczogTGlzdFtzdHJdID0gW10KICAgIGZvciBldmVudCBpbiBldmVudHM6CiAgICAgICAgdGV4dCA9IF90YXNrX3R5cGVfdGV4dChnZXRhdHRyKGV2ZW50LCAidGFza190eXBlIiwgTm9uZSkpCiAgICAgICAgaWYgdGV4dCBhbmQgdGV4dCBub3QgaW4gdGFza190eXBlczoKICAgICAgICAgICAgdGFza190eXBlcy5hcHBlbmQodGV4dCkKICAgICAgICBncm91cF9pZHMuZXh0ZW5kKGcgZm9yIGcgaW4gX2lkX2xpc3QoZ2V0YXR0cihldmVudCwgImdyb3VwX2lkcyIsIE5vbmUpKSBpZiBnIG5vdCBpbiBncm91cF9pZHMpCiAgICAgICAgZW50aXR5X2lkcy5leHRlbmQoZSBmb3IgZSBpbiBfaWRfbGlzdChnZXRhdHRyKGV2ZW50LCAiZW50aXR5X2lkcyIsIE5vbmUpKSBpZiBlIG5vdCBpbiBlbnRpdHlfaWRzKQogICAgcGlwZWxpbmVfaWQgPSBuZXh0KChnZXRhdHRyKGUsICJwaXBlbGluZV9pZCIsIE5vbmUpIGZvciBlIGluIGV2ZW50cyBpZiBnZXRhdHRyKGUsICJwaXBlbGluZV9pZCIsIE5vbmUpKSwgTm9uZSkKICAgIHRyaWdnZXIgPSBfU09VUkNFX1RPX1RSSUdHRVIuZ2V0KHNvdXJjZSwgcnVuX2NvbnRleHQuVFJJR0dFUl9XRUJIT09LKQogICAgcmV0dXJuIFJ1bkNvbnRleHQoCiAgICAgICAgcnVuX2lkPXJ1bl9jb250ZXh0Lm5ld19ydW5faWQoKSwKICAgICAgICBraW5kPXJ1bl9jb250ZXh0LktJTkRfRVZFTlQsCiAgICAgICAgdHJpZ2dlcj10cmlnZ2VyLAogICAgICAgIHRyaWdnZXJfaWQ9c3RyKGZsb3cuaWQpLAogICAgICAgIHRyaWdnZXJfbmFtZT1nZXRhdHRyKGZsb3csICJuYW1lIiwgTm9uZSksCiAgICAgICAgIyBBIGZsb3cgcnVucyBpdHMgYWN0aW9ucyBpbiBvcmRlcjogdGhlIHRhc2sgdHlwZXMsIGNvbW1hLXNlcGFyYXRlZCwgaW4gdGhhdCBvcmRlcgogICAgICAgIHRhc2tfdHlwZT0iLCIuam9pbih0YXNrX3R5cGVzKSwKICAgICAgICBwaXBlbGluZV9pZD1waXBlbGluZV9pZCwKICAgICAgICBncm91cF9pZHM9dHVwbGUoZ3JvdXBfaWRzKSwKICAgICAgICBlbnRpdHlfaWRzPXR1cGxlKGVudGl0eV9pZHMpLAogICAgICAgIGNhdXNlZF9ieV9ldmVudF9pZD1jYXVzZWRfYnlfZXZlbnRfaWQoZXZlbnRfcGF5bG9hZCkgaWYgdHJpZ2dlciA9PSBydW5fY29udGV4dC5UUklHR0VSX1BMQVRGT1JNX0VWRU5UIGVsc2UgTm9uZSwKICAgICkKCgpkZWYgcnVuX2JvZHkoY3R4OiBSdW5Db250ZXh0KSAtPiBEaWN0W3N0ciwgQW55XToKICAgIHRhcmdldDogRGljdFtzdHIsIEFueV0gPSB7Imdyb3VwSWRzIjogbGlzdChjdHguZ3JvdXBfaWRzKSwgImVudGl0eUlkcyI6IGxpc3QoY3R4LmVudGl0eV9pZHMpfQogICAgaWYgY3R4LnBpcGVsaW5lX2lkOgogICAgICAgIHRhcmdldCA9IHsicGlwZWxpbmVJZCI6IHN0cihjdHgucGlwZWxpbmVfaWQpLCAqKnRhcmdldH0KICAgIHJ1bjogRGljdFtzdHIsIEFueV0gPSB7InJ1bklkIjogY3R4LnJ1bl9pZCwgImtpbmQiOiBjdHgua2luZH0KICAgIGlmIGN0eC5zY2hlZHVsZV9pZDoKICAgICAgICBydW5bInNjaGVkdWxlSWQiXSA9IGN0eC5zY2hlZHVsZV9pZAogICAgaWYgY3R4LnRyaWdnZXJfaWQ6CiAgICAgICAgcnVuWyJ0cmlnZ2VySWQiXSA9IGN0eC50cmlnZ2VyX2lkCiAgICBydW4udXBkYXRlKHsibmFtZSI6IGN0eC5uYW1lLCAidHJpZ2dlciI6IGN0eC50cmlnZ2VyLCAidGFza1R5cGUiOiBjdHgudGFza190eXBlLCAidGFyZ2V0IjogdGFyZ2V0fSkKICAgIHJldHVybiBydW4KCgpkZWYgYnVpbGRfZXZlbnQoZXZlbnQ6IHN0ciwgY3R4OiBSdW5Db250ZXh0LCBmaWVsZHM6IE9wdGlvbmFsW0RpY3Rbc3RyLCBBbnldXSA9IE5vbmUsCiAgICAgICAgICAgICAgICBvY2N1cnJlZF9hdDogT3B0aW9uYWxbZGF0ZXRpbWVdID0gTm9uZSkgLT4gRGljdFtzdHIsIEFueV06CiAgICAiIiJUaGUgcnVuLWV2ZW50cyBib2R5OiBhYnNlbnQgb3B0aW9uYWwga2V5cyBhcmUgbGVmdCBvdXQ7IG9ubHkgYSBtaXNzZWQgcnVuJ3MgcmFuQXQgbWF5IGJlIG51bGwuIiIiCiAgICBib2R5OiBEaWN0W3N0ciwgQW55XSA9IHsiZXZlbnQiOiBldmVudCwgInJ1biI6IHJ1bl9ib2R5KGN0eCl9CiAgICBpZiBjdHguY2F1c2VkX2J5X2V2ZW50X2lkOgogICAgICAgIGJvZHlbImNhdXNlZEJ5RXZlbnRJZCJdID0gY3R4LmNhdXNlZF9ieV9ldmVudF9pZAogICAgZm9yIGtleSwgdmFsdWUgaW4gKGZpZWxkcyBvciB7fSkuaXRlbXMoKToKICAgICAgICBpZiB2YWx1ZSBpcyBub3QgTm9uZSBvciAoZXZlbnQgPT0gRVZFTlRfTUlTU0VEIGFuZCBrZXkgPT0gInJhbkF0Iik6CiAgICAgICAgICAgIGJvZHlba2V5XSA9IHZhbHVlCiAgICBib2R5WyJvY2N1cnJlZEF0Il0gPSBpc29fdXRjKG9jY3VycmVkX2F0IG9yIGRhdGV0aW1lLm5vdyh0aW1lem9uZS51dGMpKQogICAgcmV0dXJuIGJvZHkKCgpkZWYgcmVwb3J0X3N0YXJ0ZWQoY3R4OiBSdW5Db250ZXh0KSAtPiBOb25lOgogICAgcmVwb3J0ZXIucmVwb3J0KGJ1aWxkX2V2ZW50KEVWRU5UX1NUQVJURUQsIGN0eCkpCgoKZGVmIF9mYWlsdXJlX2ZpZWxkcyhtZXNzYWdlOiBPcHRpb25hbFtzdHJdLCBjb3JlX2h1Yl9yZWFzb246IE9wdGlvbmFsW3N0cl0pIC0+IERpY3Rbc3RyLCBBbnldOgogICAgdGV4dCA9IHN0cihtZXNzYWdlIG9yICJSdW4gZmFpbGVkIikKICAgIGZpZWxkczogRGljdFtzdHIsIEFueV0gPSB7CiAgICAgICAgImVycm9yIjogdGV4dFs6X01BWF9FUlJPUl9MRU5HVEhdLAogICAgICAgICJjb3JlSHViUmVhc29uIjogY29yZV9odWJfcmVhc29uWzpfTUFYX0VSUk9SX0xFTkdUSF0gaWYgY29yZV9odWJfcmVhc29uIGVsc2UgTm9uZSwKICAgICAgICAibWF5U3RpbGxBcHBseSI6IF9NQVlfU1RJTExfQVBQTFkgaW4gdGV4dC5sb3dlcigpLAogICAgfQogICAgc3RhdHVzID0gX0NPUkVfSFVCX1NUQVRVUy5zZWFyY2goY29yZV9odWJfcmVhc29uIG9yICIiKSBvciBfQ09SRV9IVUJfU1RBVFVTLnNlYXJjaCh0ZXh0KQogICAgaWYgc3RhdHVzOgogICAgICAgIGZpZWxkc1siY29yZUh1YlN0YXR1cyJdID0gaW50KHN0YXR1cy5ncm91cCgxKSkKICAgIHJldHVybiBmaWVsZHMKCgpkZWYgcmVwb3J0X2ZpbmlzaGVkKGN0eDogUnVuQ29udGV4dCwgc3VjY2VzczogYm9vbCwgZHVyYXRpb25fbXM6IGludCwgbWVzc2FnZTogT3B0aW9uYWxbc3RyXSA9IE5vbmUsCiAgICAgICAgICAgICAgICAgICAgY29yZV9odWJfcmVhc29uOiBPcHRpb25hbFtzdHJdID0gTm9uZSkgLT4gTm9uZToKICAgIGZpZWxkczogRGljdFtzdHIsIEFueV0gPSB7CiAgICAgICAgIm91dGNvbWUiOiBPVVRDT01FX1NVQ0NFU1MgaWYgc3VjY2VzcyBlbHNlIE9VVENPTUVfRkFJTFVSRSwKICAgICAgICAiZHVyYXRpb25NcyI6IG1heChpbnQoZHVyYXRpb25fbXMpLCAwKSwKICAgIH0KICAgIGlmIG5vdCBzdWNjZXNzOgogICAgICAgIGZpZWxkcy51cGRhdGUoX2ZhaWx1cmVfZmllbGRzKG1lc3NhZ2UsIGNvcmVfaHViX3JlYXNvbikpCiAgICByZXBvcnRlci5yZXBvcnQoYnVpbGRfZXZlbnQoRVZFTlRfQ09NUExFVEVEIGlmIHN1Y2Nlc3MgZWxzZSBFVkVOVF9GQUlMRUQsIGN0eCwgZmllbGRzKSkKCgpkZWYgcmVwb3J0X21pc3NlZChjdHg6IFJ1bkNvbnRleHQsIGR1ZV9hdDogZGF0ZXRpbWUsIHJhbl9hdDogT3B0aW9uYWxbZGF0ZXRpbWVdLCBjYXRjaF91cDogYm9vbCwKICAgICAgICAgICAgICAgICAgbm93OiBPcHRpb25hbFtkYXRldGltZV0gPSBOb25lKSAtPiBOb25lOgogICAgbm93ID0gbm93IG9yIGRhdGV0aW1lLm5vdyh0aW1lem9uZS51dGMpCiAgICBsYXRlX2Zyb20gPSByYW5fYXQgb3Igbm93CiAgICBkdWVfdXRjID0gZHVlX2F0IGlmIGR1ZV9hdC50emluZm8gZWxzZSBkdWVfYXQucmVwbGFjZSh0emluZm89dGltZXpvbmUudXRjKQogICAgbGF0ZV91dGMgPSBsYXRlX2Zyb20gaWYgbGF0ZV9mcm9tLnR6aW5mbyBlbHNlIGxhdGVfZnJvbS5yZXBsYWNlKHR6aW5mbz10aW1lem9uZS51dGMpCiAgICBmaWVsZHMgPSB7CiAgICAgICAgImR1ZUF0IjogaXNvX3V0YyhkdWVfYXQpLAogICAgICAgICJyYW5BdCI6IGlzb191dGMocmFuX2F0KSBpZiByYW5fYXQgZWxzZSBOb25lLAogICAgICAgICJsYXRlQnlTZWNvbmRzIjogbWF4KGludCgobGF0ZV91dGMgLSBkdWVfdXRjKS50b3RhbF9zZWNvbmRzKCkpLCAwKSwKICAgICAgICAiY2F0Y2hVcCI6IGNhdGNoX3VwLAogICAgfQogICAgcmVwb3J0ZXIucmVwb3J0KGJ1aWxkX2V2ZW50KEVWRU5UX01JU1NFRCwgY3R4LCBmaWVsZHMsIG9jY3VycmVkX2F0PW5vdykpCgoKZGVmIHJlcG9ydF9za2lwcGVkX3J1bnMoam9iczogSXRlcmFibGVbQW55XSwgc2tpcHBlZDogSXRlcmFibGVbQW55XSwgbm93OiBPcHRpb25hbFtkYXRldGltZV0gPSBOb25lKSAtPiBOb25lOgogICAgIiIiTWlzc2VkIChjYXRjaFVwIGZhbHNlLCByYW5BdCBudWxsKSBmb3IgZWFjaCBzdGFydHVwIG1pc3MgYmV5b25kIHRoZSBjYXRjaC11cCB3aW5kb3cuIiIiCiAgICBieV9pZCA9IHtqb2IuaWQ6IGpvYiBmb3Igam9iIGluIGpvYnN9CiAgICBmb3IgcnVuIGluIHNraXBwZWQ6CiAgICAgICAgam9iID0gYnlfaWQuZ2V0KHJ1bi5qb2JfaWQpCiAgICAgICAgaWYgam9iIGlzIG5vdCBOb25lOgogICAgICAgICAgICByZXBvcnRfbWlzc2VkKGNvbnRleHRfZm9yX2pvYihqb2IpLCBydW4uZmlyZV90aW1lLCBOb25lLCBGYWxzZSwgbm93PW5vdykKCgpkZWYgcmVwb3J0X21pc3NlZF9maXJlKGpvYl9pZDogaW50LCBkdWVfYXQ6IGRhdGV0aW1lKSAtPiBOb25lOgogICAgIiIiTWlzc2VkIGZvciBhIGZpcmUgQVBTY2hlZHVsZXIgc2tpcHBlZCB3aGlsZSBDaHJvbm9zIHJhbjsgdGhlIGpvYiBpcyByZWFkIG9uIHRoZSBkZWxpdmVyeSB0aHJlYWQuIiIiCgogICAgZGVmIF9idWlsZCgpOgogICAgICAgIGZyb20gZ2x1ZXN5bmNfc2NoZWR1bGVyLmRiLmRhdGFiYXNlIGltcG9ydCBTZXNzaW9uTG9jYWwKICAgICAgICBmcm9tIGdsdWVzeW5jX3NjaGVkdWxlci5tb2RlbHMubW9kZWxzIGltcG9ydCBTY2hlZHVsZWRKb2IKCiAgICAgICAgZGIgPSBTZXNzaW9uTG9jYWwoKQogICAgICAgIHRyeToKICAgICAgICAgICAgam9iID0gZGIucXVlcnkoU2NoZWR1bGVkSm9iKS5maWx0ZXIoU2NoZWR1bGVkSm9iLmlkID09IGpvYl9pZCkuZmlyc3QoKQogICAgICAgICAgICBpZiBqb2IgaXMgTm9uZToKICAgICAgICAgICAgICAgIHJldHVybiBOb25lCiAgICAgICAgICAgIGN0eCA9IGNvbnRleHRfZm9yX2pvYihqb2IpCiAgICAgICAgZmluYWxseToKICAgICAgICAgICAgZGIuY2xvc2UoKQogICAgICAgIG5vdyA9IGRhdGV0aW1lLm5vdyh0aW1lem9uZS51dGMpCiAgICAgICAgZHVlX3V0YyA9IGR1ZV9hdCBpZiBkdWVfYXQudHppbmZvIGVsc2UgZHVlX2F0LnJlcGxhY2UodHppbmZvPXRpbWV6b25lLnV0YykKICAgICAgICByZXR1cm4gYnVpbGRfZXZlbnQoRVZFTlRfTUlTU0VELCBjdHgsIHsKICAgICAgICAgICAgImR1ZUF0IjogaXNvX3V0YyhkdWVfdXRjKSwKICAgICAgICAgICAgInJhbkF0IjogTm9uZSwKICAgICAgICAgICAgImxhdGVCeVNlY29uZHMiOiBtYXgoaW50KChub3cgLSBkdWVfdXRjKS50b3RhbF9zZWNvbmRzKCkpLCAwKSwKICAgICAgICAgICAgImNhdGNoVXAiOiBGYWxzZSwKICAgICAgICB9LCBvY2N1cnJlZF9hdD1ub3cpCgogICAgcmVwb3J0ZXIucmVwb3J0KF9idWlsZCkKCgpjbGFzcyBSdW5UaW1lcjoKICAgICIiIldhbGwgYW5kIG1vbm90b25pYyBzdGFydCBvZiBhIHJ1bjogZHVyYXRpb25NcywgYW5kIHRoZSAnc2luY2UnIG9mIHJlY2VudF9jb3JlX2h1Yl9lcnJvci4iIiIKCiAgICBkZWYgX19pbml0X18oc2VsZik6CiAgICAgICAgc2VsZi53YWxsID0gdGltZS50aW1lKCkKICAgICAgICBzZWxmLl9zdGFydCA9IHRpbWUubW9ub3RvbmljKCkKCiAgICBkZWYgZWxhcHNlZF9tcyhzZWxmKSAtPiBpbnQ6CiAgICAgICAgcmV0dXJuIGludCgodGltZS5tb25vdG9uaWMoKSAtIHNlbGYuX3N0YXJ0KSAqIDEwMDApCg==
+# This file is part of Gluesync Chronos module (aka Chronos).
+# Gluesync Chronos module (aka Chronos) is dual-licensed under the GNU General Public License v3
+# and the MOLO17 Commercial License. See the accompanying LICENSE files or contact info@molo17.com.
+# Copyright (C) 2026 MOLO17. All rights reserved.
+
+"""
+Chronos run events and the loop guard (GS-1495).
+
+Builds the run of a schedule or a trigger flow, reports its lifecycle to Core Hub through
+core/run_reporter.py and keeps Chronos's own events (gluesync.chronos.*) from firing trigger flows.
+
+What counts as missed: a schedule fire time that passed without the job running.
+- Startup catch-up (Chronos was down, or a disaster-recovery standby took over): the latest missed fire
+  of each job within MISFIRE_GRACE_SECONDS (any age for pipeline_exit_maintenance) is replayed once;
+  it is reported missed with catchUp true and ranAt the replay time, then started and completed or
+  failed under the same runId.
+- A missed fire older than that window is skipped: missed with catchUp false and ranAt null.
+- While Chronos runs, a fire that APScheduler could not start within MISFIRE_GRACE_SECONDS (an event
+  loop or host stalled for over an hour) is skipped the same way.
+Several missed fires of one job coalesce into its latest one, so a long outage gives one event per job.
+"""
+
+import json
+import logging
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from gluesync_scheduler.core import run_context
+from gluesync_scheduler.core.run_context import RunContext
+from gluesync_scheduler.core.run_reporter import reporter
+
+logger = logging.getLogger(__name__)
+
+EVENT_STARTED = "started"
+EVENT_COMPLETED = "completed"
+EVENT_FAILED = "failed"
+EVENT_MISSED = "missed"
+
+OUTCOME_SUCCESS = "success"
+OUTCOME_FAILURE = "failure"
+
+CHRONOS_EVENT_TYPE_PREFIX = "gluesync.chronos."
+# Core Hub's enum name of the same types (NotificationEventType), as platform_event stores them
+CHRONOS_EVENT_NAME_PREFIX = "CHRONOS_"
+
+_MAX_ERROR_LENGTH = 1000
+_CORE_HUB_STATUS = re.compile(r"(?:Core Hub answered|HTTP)\s+(?:HTTP\s+)?(\d{3})")
+_MAY_STILL_APPLY = "may still be applied"
+
+# Trigger flow sources (TriggerFlowService.fire) to the trigger kind of the contract
+_SOURCE_TO_TRIGGER = {
+    "manual": run_context.TRIGGER_MANUAL,
+    "webhook": run_context.TRIGGER_WEBHOOK,
+    "http": run_context.TRIGGER_WEBHOOK,
+    "platform_event": run_context.TRIGGER_PLATFORM_EVENT,
+}
+
+
+def iso_utc(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _id_list(raw) -> Tuple[str, ...]:
+    if raw is None or raw == "":
+        return ()
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return (raw,)
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(str(item) for item in raw if item is not None and str(item) != "")
+
+
+def _task_type_text(task_type) -> str:
+    return str(getattr(task_type, "value", task_type) or "")
+
+
+# ---------------------------------------------------------------------------
+# Loop guard
+# ---------------------------------------------------------------------------
+
+def is_chronos_platform_event(event_type: Optional[str]) -> bool:
+    """True for a Chronos event type, as a CloudEvents type or as Core Hub's enum name."""
+    text = str(event_type or "").strip()
+    return (
+        text.lower().startswith(CHRONOS_EVENT_TYPE_PREFIX)
+        or text.lower() == CHRONOS_EVENT_TYPE_PREFIX.rstrip(".")
+        or text.upper().startswith(CHRONOS_EVENT_NAME_PREFIX)
+    )
+
+
+def _initiator_via(payload: Dict[str, Any]) -> Dict[str, Any]:
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    initiator = payload.get("initiator") or data.get("initiator")
+    if not isinstance(initiator, dict):
+        return {}
+    via = initiator.get("via")
+    return via if isinstance(via, dict) else {}
+
+
+def platform_event_skip_reason(flow_id: int, payload: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Why a platform event must not fire flow_id (a Chronos event, or one this flow caused), else None."""
+    if not isinstance(payload, dict):
+        return None
+    event_type = payload.get("type") or payload.get("eventType")
+    if is_chronos_platform_event(event_type):
+        return f"event {event_type} is a Chronos event and never fires a trigger flow"
+    trigger_id = _initiator_via(payload).get("triggerId")
+    if trigger_id is not None and str(trigger_id) == str(flow_id):
+        return f"event {event_type} was caused by trigger flow {flow_id} itself"
+    return None
+
+
+def caused_by_event_id(payload: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The CloudEvents id of the platform event that fired a flow."""
+    if not isinstance(payload, dict):
+        return None
+    event_id = payload.get("id")
+    return str(event_id) if event_id not in (None, "") else None
+
+
+# ---------------------------------------------------------------------------
+# Runs
+# ---------------------------------------------------------------------------
+
+def context_for_job(job, manual: bool = False, run_id: Optional[str] = None,
+                    catch_up_due_at: Optional[datetime] = None) -> RunContext:
+    return RunContext(
+        run_id=run_id or run_context.new_run_id(),
+        kind=run_context.KIND_SCHEDULE,
+        trigger=run_context.TRIGGER_MANUAL if manual else run_context.TRIGGER_SCHEDULE,
+        schedule_id=str(job.id),
+        schedule_name=getattr(job, "name", None),
+        task_type=_task_type_text(getattr(job, "task_type", None)),
+        pipeline_id=getattr(job, "pipeline_id", None) or None,
+        group_ids=_id_list(getattr(job, "group_ids", None)),
+        entity_ids=_id_list(getattr(job, "entity_ids", None)),
+        catch_up_due_at=catch_up_due_at,
+    )
+
+
+def context_for_job_run(job, manual: bool) -> RunContext:
+    """The run of job: the catch-up run already set for it (same runId), else a new one."""
+    pending = run_context.current()
+    if pending is not None and pending.schedule_id == str(job.id) and pending.kind == run_context.KIND_SCHEDULE:
+        return context_for_job(job, manual, run_id=pending.run_id, catch_up_due_at=pending.catch_up_due_at)
+    return context_for_job(job, manual)
+
+
+def catch_up_placeholder(job_id: int, due_at: datetime) -> RunContext:
+    """Set by the startup catch-up before it runs the job; run_job completes it from the job row."""
+    return RunContext(
+        run_id=run_context.new_run_id(),
+        kind=run_context.KIND_SCHEDULE,
+        trigger=run_context.TRIGGER_SCHEDULE,
+        schedule_id=str(job_id),
+        catch_up_due_at=due_at,
+    )
+
+
+def context_for_flow(flow, source: str, events: Iterable[Any],
+                     event_payload: Optional[Dict[str, Any]] = None) -> RunContext:
+    events = list(events)
+    task_types: List[str] = []
+    group_ids: List[str] = []
+    entity_ids: List[str] = []
+    for event in events:
+        text = _task_type_text(getattr(event, "task_type", None))
+        if text and text not in task_types:
+            task_types.append(text)
+        group_ids.extend(g for g in _id_list(getattr(event, "group_ids", None)) if g not in group_ids)
+        entity_ids.extend(e for e in _id_list(getattr(event, "entity_ids", None)) if e not in entity_ids)
+    pipeline_id = next((getattr(e, "pipeline_id", None) for e in events if getattr(e, "pipeline_id", None)), None)
+    trigger = _SOURCE_TO_TRIGGER.get(source, run_context.TRIGGER_WEBHOOK)
+    return RunContext(
+        run_id=run_context.new_run_id(),
+        kind=run_context.KIND_EVENT,
+        trigger=trigger,
+        trigger_id=str(flow.id),
+        trigger_name=getattr(flow, "name", None),
+        # A flow runs its actions in order: the task types, comma-separated, in that order
+        task_type=",".join(task_types),
+        pipeline_id=pipeline_id,
+        group_ids=tuple(group_ids),
+        entity_ids=tuple(entity_ids),
+        caused_by_event_id=caused_by_event_id(event_payload) if trigger == run_context.TRIGGER_PLATFORM_EVENT else None,
+    )
+
+
+def run_body(ctx: RunContext) -> Dict[str, Any]:
+    target: Dict[str, Any] = {"groupIds": list(ctx.group_ids), "entityIds": list(ctx.entity_ids)}
+    if ctx.pipeline_id:
+        target = {"pipelineId": str(ctx.pipeline_id), **target}
+    run: Dict[str, Any] = {"runId": ctx.run_id, "kind": ctx.kind}
+    if ctx.schedule_id:
+        run["scheduleId"] = ctx.schedule_id
+    if ctx.trigger_id:
+        run["triggerId"] = ctx.trigger_id
+    run.update({"name": ctx.name, "trigger": ctx.trigger, "taskType": ctx.task_type, "target": target})
+    return run
+
+
+def build_event(event: str, ctx: RunContext, fields: Optional[Dict[str, Any]] = None,
+                occurred_at: Optional[datetime] = None) -> Dict[str, Any]:
+    """The run-events body: absent optional keys are left out; only a missed run's ranAt may be null."""
+    body: Dict[str, Any] = {"event": event, "run": run_body(ctx)}
+    if ctx.caused_by_event_id:
+        body["causedByEventId"] = ctx.caused_by_event_id
+    for key, value in (fields or {}).items():
+        if value is not None or (event == EVENT_MISSED and key == "ranAt"):
+            body[key] = value
+    body["occurredAt"] = iso_utc(occurred_at or datetime.now(timezone.utc))
+    return body
+
+
+def report_started(ctx: RunContext) -> None:
+    reporter.report(build_event(EVENT_STARTED, ctx))
+
+
+def _failure_fields(message: Optional[str], core_hub_reason: Optional[str]) -> Dict[str, Any]:
+    text = str(message or "Run failed")
+    fields: Dict[str, Any] = {
+        "error": text[:_MAX_ERROR_LENGTH],
+        "coreHubReason": core_hub_reason[:_MAX_ERROR_LENGTH] if core_hub_reason else None,
+        "mayStillApply": _MAY_STILL_APPLY in text.lower(),
+    }
+    status = _CORE_HUB_STATUS.search(core_hub_reason or "") or _CORE_HUB_STATUS.search(text)
+    if status:
+        fields["coreHubStatus"] = int(status.group(1))
+    return fields
+
+
+def report_finished(ctx: RunContext, success: bool, duration_ms: int, message: Optional[str] = None,
+                    core_hub_reason: Optional[str] = None) -> None:
+    fields: Dict[str, Any] = {
+        "outcome": OUTCOME_SUCCESS if success else OUTCOME_FAILURE,
+        "durationMs": max(int(duration_ms), 0),
+    }
+    if not success:
+        fields.update(_failure_fields(message, core_hub_reason))
+    reporter.report(build_event(EVENT_COMPLETED if success else EVENT_FAILED, ctx, fields))
+
+
+def report_missed(ctx: RunContext, due_at: datetime, ran_at: Optional[datetime], catch_up: bool,
+                  now: Optional[datetime] = None) -> None:
+    now = now or datetime.now(timezone.utc)
+    late_from = ran_at or now
+    due_utc = due_at if due_at.tzinfo else due_at.replace(tzinfo=timezone.utc)
+    late_utc = late_from if late_from.tzinfo else late_from.replace(tzinfo=timezone.utc)
+    fields = {
+        "dueAt": iso_utc(due_at),
+        "ranAt": iso_utc(ran_at) if ran_at else None,
+        "lateBySeconds": max(int((late_utc - due_utc).total_seconds()), 0),
+        "catchUp": catch_up,
+    }
+    reporter.report(build_event(EVENT_MISSED, ctx, fields, occurred_at=now))
+
+
+def report_skipped_runs(jobs: Iterable[Any], skipped: Iterable[Any], now: Optional[datetime] = None) -> None:
+    """Missed (catchUp false, ranAt null) for each startup miss beyond the catch-up window."""
+    by_id = {job.id: job for job in jobs}
+    for run in skipped:
+        job = by_id.get(run.job_id)
+        if job is not None:
+            report_missed(context_for_job(job), run.fire_time, None, False, now=now)
+
+
+def report_missed_fire(job_id: int, due_at: datetime) -> None:
+    """Missed for a fire APScheduler skipped while Chronos ran; the job is read on the delivery thread."""
+
+    def _build():
+        from gluesync_scheduler.db.database import SessionLocal
+        from gluesync_scheduler.models.models import ScheduledJob
+
+        db = SessionLocal()
+        try:
+            job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
+            if job is None:
+                return None
+            ctx = context_for_job(job)
+        finally:
+            db.close()
+        now = datetime.now(timezone.utc)
+        due_utc = due_at if due_at.tzinfo else due_at.replace(tzinfo=timezone.utc)
+        return build_event(EVENT_MISSED, ctx, {
+            "dueAt": iso_utc(due_utc),
+            "ranAt": None,
+            "lateBySeconds": max(int((now - due_utc).total_seconds()), 0),
+            "catchUp": False,
+        }, occurred_at=now)
+
+    reporter.report(_build)
+
+
+class RunTimer:
+    """Wall and monotonic start of a run: durationMs, and the 'since' of recent_core_hub_error."""
+
+    def __init__(self):
+        self.wall = time.time()
+        self._start = time.monotonic()
+
+    def elapsed_ms(self) -> int:
+        return int((time.monotonic() - self._start) * 1000)

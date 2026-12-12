@@ -1,1 +1,180 @@
-IyBUaGlzIGZpbGUgaXMgcGFydCBvZiBHbHVlc3luYyBDaHJvbm9zIG1vZHVsZSAoYWthIENocm9ub3MpLgojIEdsdWVzeW5jIENocm9ub3MgbW9kdWxlIChha2EgQ2hyb25vcykgaXMgZHVhbC1saWNlbnNlZCB1bmRlciB0aGUgR05VIEdlbmVyYWwgUHVibGljIExpY2Vuc2UgdjMKIyBhbmQgdGhlIE1PTE8xNyBDb21tZXJjaWFsIExpY2Vuc2UuIFNlZSB0aGUgYWNjb21wYW55aW5nIExJQ0VOU0UgZmlsZXMgb3IgY29udGFjdCBpbmZvQG1vbG8xNy5jb20uCiMgQ29weXJpZ2h0IChDKSAyMDI2IE1PTE8xNy4gQWxsIHJpZ2h0cyByZXNlcnZlZC4KCiIiIgpCZXN0LWVmZm9ydCBkZWxpdmVyeSBvZiBDaHJvbm9zIHJ1biBldmVudHMgdG8gQ29yZSBIdWIgKEdTLTE0OTUpLgoKQ2hyb25vcyBwb3N0cyBlYWNoIHJ1bidzIHN0YXJ0ZWQsIGNvbXBsZXRlZCwgZmFpbGVkIGFuZCBtaXNzZWQgZXZlbnRzIHRvIENvcmUgSHViLCB3aGljaCBlbWl0cyB0aGVtIGFzCmdsdWVzeW5jLmNocm9ub3MucnVuLiogdGhyb3VnaCBpdHMgd2ViaG9va3MgYW5kIGVtYWlsLiBEZWxpdmVyeSBuZXZlciBmYWlscyBvciBkZWxheXMgYSBydW46IGV2ZW50cyBnbwp0aHJvdWdoIG9uZSBiYWNrZ3JvdW5kIHRocmVhZCBpbiB0aGUgb3JkZXIgdGhleSB3ZXJlIHJlcG9ydGVkLCB3aXRoIGEgc2hvcnQgdGltZW91dCBhbmQgYSBib3VuZGVkIHF1ZXVlLgpBIENvcmUgSHViIHdpdGhvdXQgdGhlIGVuZHBvaW50ICg0MDQsIDQwNSBvciA1MDE6IG9sZGVyIHRoYW4gMi4zLjQpIGlzIHRvbGQgb25jZSBhdCBJTkZPIGFuZCBsZWZ0IGFsb25lCmZvciBDSFJPTk9TX1JVTl9FVkVOVFNfUkVUUllfQUZURVIgc2Vjb25kcyBiZWZvcmUgQ2hyb25vcyB0cmllcyBhZ2Fpbi4KIiIiCgppbXBvcnQgbG9nZ2luZwppbXBvcnQgb3MKaW1wb3J0IHRocmVhZGluZwppbXBvcnQgdGltZQpmcm9tIGNvbmN1cnJlbnQuZnV0dXJlcyBpbXBvcnQgVGhyZWFkUG9vbEV4ZWN1dG9yCmZyb20gdHlwaW5nIGltcG9ydCBBbnksIENhbGxhYmxlLCBEaWN0LCBPcHRpb25hbCwgVW5pb24KCmxvZ2dlciA9IGxvZ2dpbmcuZ2V0TG9nZ2VyKF9fbmFtZV9fKQoKUlVOX0VWRU5UU19QQVRIID0gIi9hcGkvbW9kdWxlcy9jaHJvbm9zL3J1bi1ldmVudHMiClVOU1VQUE9SVEVEX1NUQVRVU0VTID0gKDQwNCwgNDA1LCA1MDEpCk1BWF9QRU5ESU5HX0VWRU5UUyA9IDUwMAoKX1RSVUVfVkFMVUVTID0gKCJ0cnVlIiwgIjEiLCAidCIsICJ5ZXMiKQoKQm9keSA9IERpY3Rbc3RyLCBBbnldCiMgQSBib2R5LCBvciBhIGNhbGxhYmxlIHRoYXQgYnVpbGRzIGl0IG9uIHRoZSBkZWxpdmVyeSB0aHJlYWQgKGl0IG1heSByZWFkIHRoZSBkYXRhYmFzZSk7IE5vbmUgc2tpcHMKQm9keVNvdXJjZSA9IFVuaW9uW0JvZHksIENhbGxhYmxlW1tdLCBPcHRpb25hbFtCb2R5XV1dCgoKZGVmIHJ1bl9ldmVudHNfZW5hYmxlZCgpIC0+IGJvb2w6CiAgICByZXR1cm4gb3MuZ2V0ZW52KCJDSFJPTk9TX1JVTl9FVkVOVFNfRU5BQkxFRCIsICJ0cnVlIikuc3RyaXAoKS5sb3dlcigpIGluIF9UUlVFX1ZBTFVFUwoKCmRlZiBfZmxvYXRfc2V0dGluZyhuYW1lOiBzdHIsIGRlZmF1bHQ6IGZsb2F0KSAtPiBmbG9hdDoKICAgIHRyeToKICAgICAgICB2YWx1ZSA9IGZsb2F0KG9zLmdldGVudihuYW1lLCBzdHIoZGVmYXVsdCkpKQogICAgZXhjZXB0IFZhbHVlRXJyb3I6CiAgICAgICAgbG9nZ2VyLndhcm5pbmcoIiVzIGlzIG5vdCBhIG51bWJlcjsgdXNpbmcgJXMiLCBuYW1lLCBkZWZhdWx0KQogICAgICAgIHJldHVybiBkZWZhdWx0CiAgICByZXR1cm4gdmFsdWUgaWYgdmFsdWUgPiAwIGVsc2UgZGVmYXVsdAoKCmRlZiBydW5fZXZlbnRzX3RpbWVvdXRfc2Vjb25kcygpIC0+IGZsb2F0OgogICAgcmV0dXJuIF9mbG9hdF9zZXR0aW5nKCJDSFJPTk9TX1JVTl9FVkVOVFNfVElNRU9VVCIsIDUuMCkKCgpkZWYgcnVuX2V2ZW50c19yZXRyeV9hZnRlcl9zZWNvbmRzKCkgLT4gZmxvYXQ6CiAgICByZXR1cm4gX2Zsb2F0X3NldHRpbmcoIkNIUk9OT1NfUlVOX0VWRU5UU19SRVRSWV9BRlRFUiIsIDYwMC4wKQoKCmRlZiBfcG9zdF90b19jb3JlX2h1Yihib2R5OiBCb2R5LCB0aW1lb3V0OiBmbG9hdCk6CiAgICBmcm9tIGdsdWVzeW5jX3NjaGVkdWxlci5jb3JlLnBsYXlfcGF1c2UgaW1wb3J0IENvcmVIdWJDbGllbnQKCiAgICByZXR1cm4gQ29yZUh1YkNsaWVudCgpLmZldGNoX2NvcmVfaHViKAogICAgICAgIFJVTl9FVkVOVFNfUEFUSCwKICAgICAgICBtZXRob2Q9IlBPU1QiLAogICAgICAgIGJvZHk9Ym9keSwKICAgICAgICB0aW1lb3V0PXRpbWVvdXQsCiAgICAgICAgcmF3PVRydWUsCiAgICAgICAgcmV0cnlfdW5hdmFpbGFibGU9RmFsc2UsCiAgICAgICAgcXVpZXRfc3RhdHVzZXM9VU5TVVBQT1JURURfU1RBVFVTRVMsCiAgICApCgoKY2xhc3MgUnVuRXZlbnRSZXBvcnRlcjoKICAgICIiIlF1ZXVlcyBydW4gZXZlbnRzIGFuZCBwb3N0cyB0aGVtIHRvIENvcmUgSHViIG9uIG9uZSBiYWNrZ3JvdW5kIHRocmVhZC4iIiIKCiAgICBkZWYgX19pbml0X18oc2VsZiwgcG9zdDogQ2FsbGFibGVbW0JvZHksIGZsb2F0XSwgQW55XSA9IF9wb3N0X3RvX2NvcmVfaHViLAogICAgICAgICAgICAgICAgIGNsb2NrOiBDYWxsYWJsZVtbXSwgZmxvYXRdID0gdGltZS5tb25vdG9uaWMpOgogICAgICAgIHNlbGYuX3Bvc3QgPSBwb3N0CiAgICAgICAgc2VsZi5fY2xvY2sgPSBjbG9jawogICAgICAgIHNlbGYuX2xvY2sgPSB0aHJlYWRpbmcuTG9jaygpCiAgICAgICAgc2VsZi5faWRsZSA9IHRocmVhZGluZy5Db25kaXRpb24oc2VsZi5fbG9jaykKICAgICAgICBzZWxmLl9leGVjdXRvcjogT3B0aW9uYWxbVGhyZWFkUG9vbEV4ZWN1dG9yXSA9IE5vbmUKICAgICAgICBzZWxmLl9wZW5kaW5nID0gMAogICAgICAgIHNlbGYuX3Vuc3VwcG9ydGVkX3VudGlsID0gMC4wCiAgICAgICAgc2VsZi5fdW5zdXBwb3J0ZWRfYW5ub3VuY2VkID0gRmFsc2UKCiAgICBkZWYgYmFja2luZ19vZmYoc2VsZikgLT4gYm9vbDoKICAgICAgICByZXR1cm4gc2VsZi5fY2xvY2soKSA8IHNlbGYuX3Vuc3VwcG9ydGVkX3VudGlsCgogICAgZGVmIHJlcG9ydChzZWxmLCBzb3VyY2U6IEJvZHlTb3VyY2UpIC0+IGJvb2w6CiAgICAgICAgIiIiUXVldWUgb25lIGV2ZW50OyBUcnVlIHdoZW4gcXVldWVkLiBOZXZlciByYWlzZXMgYW5kIG5ldmVyIHdhaXRzIG9uIENvcmUgSHViLiIiIgogICAgICAgIGlmIG5vdCBydW5fZXZlbnRzX2VuYWJsZWQoKSBvciBzZWxmLmJhY2tpbmdfb2ZmKCk6CiAgICAgICAgICAgIHJldHVybiBGYWxzZQogICAgICAgIHdpdGggc2VsZi5fbG9jazoKICAgICAgICAgICAgaWYgc2VsZi5fcGVuZGluZyA+PSBNQVhfUEVORElOR19FVkVOVFM6CiAgICAgICAgICAgICAgICBsb2dnZXIud2FybmluZygiRHJvcHBpbmcgYSBDaHJvbm9zIHJ1biBldmVudDogJWQgZXZlbnRzIGFscmVhZHkgd2FpdCBmb3IgQ29yZSBIdWIiLCBzZWxmLl9wZW5kaW5nKQogICAgICAgICAgICAgICAgcmV0dXJuIEZhbHNlCiAgICAgICAgICAgIGlmIHNlbGYuX2V4ZWN1dG9yIGlzIE5vbmU6CiAgICAgICAgICAgICAgICBzZWxmLl9leGVjdXRvciA9IFRocmVhZFBvb2xFeGVjdXRvcihtYXhfd29ya2Vycz0xLCB0aHJlYWRfbmFtZV9wcmVmaXg9ImNocm9ub3MtcnVuLWV2ZW50cyIpCiAgICAgICAgICAgIHNlbGYuX3BlbmRpbmcgKz0gMQogICAgICAgICAgICBleGVjdXRvciA9IHNlbGYuX2V4ZWN1dG9yCiAgICAgICAgdHJ5OgogICAgICAgICAgICBleGVjdXRvci5zdWJtaXQoc2VsZi5fZGVsaXZlciwgc291cmNlKQogICAgICAgIGV4Y2VwdCBSdW50aW1lRXJyb3I6CiAgICAgICAgICAgICMgVGhlIGV4ZWN1dG9yIHdhcyBzaHV0IGRvd24gKENocm9ub3MgaXMgc3RvcHBpbmcpOiB0aGUgZXZlbnQgaXMgZHJvcHBlZAogICAgICAgICAgICBsb2dnZXIuaW5mbygiQ2hyb25vcyBpcyBzdG9wcGluZzogcnVuIGV2ZW50IG5vdCBzZW50IHRvIENvcmUgSHViIikKICAgICAgICAgICAgc2VsZi5fZG9uZSgpCiAgICAgICAgICAgIHJldHVybiBGYWxzZQogICAgICAgIHJldHVybiBUcnVlCgogICAgZGVmIF9kb25lKHNlbGYpIC0+IE5vbmU6CiAgICAgICAgd2l0aCBzZWxmLl9sb2NrOgogICAgICAgICAgICBzZWxmLl9wZW5kaW5nIC09IDEKICAgICAgICAgICAgaWYgc2VsZi5fcGVuZGluZyA8PSAwOgogICAgICAgICAgICAgICAgc2VsZi5faWRsZS5ub3RpZnlfYWxsKCkKCiAgICBkZWYgX2RlbGl2ZXIoc2VsZiwgc291cmNlOiBCb2R5U291cmNlKSAtPiBOb25lOgogICAgICAgIHRyeToKICAgICAgICAgICAgaWYgc2VsZi5iYWNraW5nX29mZigpOgogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgIGJvZHkgPSBzb3VyY2UoKSBpZiBjYWxsYWJsZShzb3VyY2UpIGVsc2Ugc291cmNlCiAgICAgICAgICAgIGlmIG5vdCBib2R5OgogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgIHNlbGYuX2hhbmRsZV9yZXN1bHQoYm9keSwgc2VsZi5fcG9zdChib2R5LCBydW5fZXZlbnRzX3RpbWVvdXRfc2Vjb25kcygpKSkKICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICBsb2dnZXIuZXhjZXB0aW9uKCJDb3VsZCBub3Qgc2VuZCBhIENocm9ub3MgcnVuIGV2ZW50IHRvIENvcmUgSHViIikKICAgICAgICBmaW5hbGx5OgogICAgICAgICAgICBzZWxmLl9kb25lKCkKCiAgICBkZWYgX2hhbmRsZV9yZXN1bHQoc2VsZiwgYm9keTogQm9keSwgcmVzdWx0KSAtPiBOb25lOgogICAgICAgIGV2ZW50ID0gYm9keS5nZXQoImV2ZW50IikKICAgICAgICBydW5faWQgPSAoYm9keS5nZXQoInJ1biIpIG9yIHt9KS5nZXQoInJ1bklkIikKICAgICAgICBpZiByZXN1bHQgaXMgTm9uZToKICAgICAgICAgICAgbG9nZ2VyLndhcm5pbmcoIlJ1biBldmVudCAlcyBvZiBydW4gJXMgbm90IHNlbnQ6IENvcmUgSHViIFVSTCB1bmtub3duIiwgZXZlbnQsIHJ1bl9pZCkKICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgaWYgaXNpbnN0YW5jZShyZXN1bHQsIGRpY3QpIGFuZCByZXN1bHQuZ2V0KCJzdGF0dXMiKSA9PSAiZXJyb3IiOgogICAgICAgICAgICBzdGF0dXNfY29kZSA9IHJlc3VsdC5nZXQoInN0YXR1c19jb2RlIikKICAgICAgICAgICAgaWYgc3RhdHVzX2NvZGUgaW4gVU5TVVBQT1JURURfU1RBVFVTRVM6CiAgICAgICAgICAgICAgICBzZWxmLl9tYXJrX3Vuc3VwcG9ydGVkKHN0YXR1c19jb2RlKQogICAgICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgICAgIG1lc3NhZ2UgPSBzdHIocmVzdWx0LmdldCgibWVzc2FnZSIpIG9yICIiKVs6MzAwXQogICAgICAgICAgICBsb2dnZXIud2FybmluZygKICAgICAgICAgICAgICAgICJDb3JlIEh1YiByZWZ1c2VkIHJ1biBldmVudCAlcyBvZiBydW4gJXMgKEhUVFAgJXMpOiAlcyIsIGV2ZW50LCBydW5faWQsIHN0YXR1c19jb2RlLCBtZXNzYWdlCiAgICAgICAgICAgICkKICAgICAgICAgICAgcmV0dXJuCiAgICAgICAgaWYgc2VsZi5fdW5zdXBwb3J0ZWRfYW5ub3VuY2VkOgogICAgICAgICAgICBsb2dnZXIuaW5mbygiQ29yZSBIdWIgYWNjZXB0cyBDaHJvbm9zIHJ1biBldmVudHMgYWdhaW4iKQogICAgICAgICAgICBzZWxmLl91bnN1cHBvcnRlZF9hbm5vdW5jZWQgPSBGYWxzZQogICAgICAgIGxvZ2dlci5kZWJ1ZygiUnVuIGV2ZW50ICVzIG9mIHJ1biAlcyBzZW50IHRvIENvcmUgSHViIiwgZXZlbnQsIHJ1bl9pZCkKCiAgICBkZWYgX21hcmtfdW5zdXBwb3J0ZWQoc2VsZiwgc3RhdHVzX2NvZGUpIC0+IE5vbmU6CiAgICAgICAgcmV0cnlfYWZ0ZXIgPSBydW5fZXZlbnRzX3JldHJ5X2FmdGVyX3NlY29uZHMoKQogICAgICAgIHNlbGYuX3Vuc3VwcG9ydGVkX3VudGlsID0gc2VsZi5fY2xvY2soKSArIHJldHJ5X2FmdGVyCiAgICAgICAgaWYgbm90IHNlbGYuX3Vuc3VwcG9ydGVkX2Fubm91bmNlZDoKICAgICAgICAgICAgbG9nZ2VyLmluZm8oCiAgICAgICAgICAgICAgICAiQ29yZSBIdWIgaGFzIG5vIHJ1bi1ldmVudHMgZW5kcG9pbnQgKEhUVFAgJXM7IG9sZGVyIHRoYW4gMi4zLjQpOiAiCiAgICAgICAgICAgICAgICAiQ2hyb25vcyBydW5zIGdvIG9uIHdpdGhvdXQgcnVuIGV2ZW50cywgbmV4dCB0cnkgaW4gJS4wZiBzIiwKICAgICAgICAgICAgICAgIHN0YXR1c19jb2RlLAogICAgICAgICAgICAgICAgcmV0cnlfYWZ0ZXIsCiAgICAgICAgICAgICkKICAgICAgICAgICAgc2VsZi5fdW5zdXBwb3J0ZWRfYW5ub3VuY2VkID0gVHJ1ZQoKICAgIGRlZiBmbHVzaChzZWxmLCB0aW1lb3V0OiBmbG9hdCA9IDUuMCkgLT4gYm9vbDoKICAgICAgICAiIiJXYWl0IHVudGlsIGV2ZXJ5IHF1ZXVlZCBldmVudCB3YXMgaGFuZGxlZDsgVHJ1ZSB3aGVuIHRoZSBxdWV1ZSBpcyBlbXB0eSAodGVzdHMsIHNodXRkb3duKS4iIiIKICAgICAgICBkZWFkbGluZSA9IHRpbWUubW9ub3RvbmljKCkgKyB0aW1lb3V0CiAgICAgICAgd2l0aCBzZWxmLl9sb2NrOgogICAgICAgICAgICB3aGlsZSBzZWxmLl9wZW5kaW5nID4gMDoKICAgICAgICAgICAgICAgIHJlbWFpbmluZyA9IGRlYWRsaW5lIC0gdGltZS5tb25vdG9uaWMoKQogICAgICAgICAgICAgICAgaWYgcmVtYWluaW5nIDw9IDA6CiAgICAgICAgICAgICAgICAgICAgcmV0dXJuIEZhbHNlCiAgICAgICAgICAgICAgICBzZWxmLl9pZGxlLndhaXQocmVtYWluaW5nKQogICAgICAgIHJldHVybiBUcnVlCgogICAgZGVmIHNodXRkb3duKHNlbGYpIC0+IE5vbmU6CiAgICAgICAgIiIiRHJvcCB3aGF0IGlzIHN0aWxsIHF1ZXVlZCBhbmQgbGV0IHRoZSB0aHJlYWQgZW5kOyBjYWxsZWQgd2hlbiBDaHJvbm9zIHN0b3BzLiIiIgogICAgICAgIHdpdGggc2VsZi5fbG9jazoKICAgICAgICAgICAgZXhlY3V0b3IsIHNlbGYuX2V4ZWN1dG9yID0gc2VsZi5fZXhlY3V0b3IsIE5vbmUKICAgICAgICBpZiBleGVjdXRvciBpcyBub3QgTm9uZToKICAgICAgICAgICAgZXhlY3V0b3Iuc2h1dGRvd24od2FpdD1GYWxzZSwgY2FuY2VsX2Z1dHVyZXM9VHJ1ZSkKCgpyZXBvcnRlciA9IFJ1bkV2ZW50UmVwb3J0ZXIoKQo=
+# This file is part of Gluesync Chronos module (aka Chronos).
+# Gluesync Chronos module (aka Chronos) is dual-licensed under the GNU General Public License v3
+# and the MOLO17 Commercial License. See the accompanying LICENSE files or contact info@molo17.com.
+# Copyright (C) 2026 MOLO17. All rights reserved.
+
+"""
+Best-effort delivery of Chronos run events to Core Hub (GS-1495).
+
+Chronos posts each run's started, completed, failed and missed events to Core Hub, which emits them as
+gluesync.chronos.run.* through its webhooks and email. Delivery never fails or delays a run: events go
+through one background thread in the order they were reported, with a short timeout and a bounded queue.
+A Core Hub without the endpoint (404, 405 or 501: older than 2.3.4) is told once at INFO and left alone
+for CHRONOS_RUN_EVENTS_RETRY_AFTER seconds before Chronos tries again.
+"""
+
+import logging
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, Optional, Union
+
+logger = logging.getLogger(__name__)
+
+RUN_EVENTS_PATH = "/api/modules/chronos/run-events"
+UNSUPPORTED_STATUSES = (404, 405, 501)
+MAX_PENDING_EVENTS = 500
+
+_TRUE_VALUES = ("true", "1", "t", "yes")
+
+Body = Dict[str, Any]
+# A body, or a callable that builds it on the delivery thread (it may read the database); None skips
+BodySource = Union[Body, Callable[[], Optional[Body]]]
+
+
+def run_events_enabled() -> bool:
+    return os.getenv("CHRONOS_RUN_EVENTS_ENABLED", "true").strip().lower() in _TRUE_VALUES
+
+
+def _float_setting(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError:
+        logger.warning("%s is not a number; using %s", name, default)
+        return default
+    return value if value > 0 else default
+
+
+def run_events_timeout_seconds() -> float:
+    return _float_setting("CHRONOS_RUN_EVENTS_TIMEOUT", 5.0)
+
+
+def run_events_retry_after_seconds() -> float:
+    return _float_setting("CHRONOS_RUN_EVENTS_RETRY_AFTER", 600.0)
+
+
+def _post_to_core_hub(body: Body, timeout: float):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    return CoreHubClient().fetch_core_hub(
+        RUN_EVENTS_PATH,
+        method="POST",
+        body=body,
+        timeout=timeout,
+        raw=True,
+        retry_unavailable=False,
+        quiet_statuses=UNSUPPORTED_STATUSES,
+    )
+
+
+class RunEventReporter:
+    """Queues run events and posts them to Core Hub on one background thread."""
+
+    def __init__(self, post: Callable[[Body, float], Any] = _post_to_core_hub,
+                 clock: Callable[[], float] = time.monotonic):
+        self._post = post
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
+        self._executor: Optional[ThreadPoolExecutor] = None
+        self._pending = 0
+        self._unsupported_until = 0.0
+        self._unsupported_announced = False
+
+    def backing_off(self) -> bool:
+        return self._clock() < self._unsupported_until
+
+    def report(self, source: BodySource) -> bool:
+        """Queue one event; True when queued. Never raises and never waits on Core Hub."""
+        if not run_events_enabled() or self.backing_off():
+            return False
+        with self._lock:
+            if self._pending >= MAX_PENDING_EVENTS:
+                logger.warning("Dropping a Chronos run event: %d events already wait for Core Hub", self._pending)
+                return False
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chronos-run-events")
+            self._pending += 1
+            executor = self._executor
+        try:
+            executor.submit(self._deliver, source)
+        except RuntimeError:
+            # The executor was shut down (Chronos is stopping): the event is dropped
+            logger.info("Chronos is stopping: run event not sent to Core Hub")
+            self._done()
+            return False
+        return True
+
+    def _done(self) -> None:
+        with self._lock:
+            self._pending -= 1
+            if self._pending <= 0:
+                self._idle.notify_all()
+
+    def _deliver(self, source: BodySource) -> None:
+        try:
+            if self.backing_off():
+                return
+            body = source() if callable(source) else source
+            if not body:
+                return
+            self._handle_result(body, self._post(body, run_events_timeout_seconds()))
+        except Exception:
+            logger.exception("Could not send a Chronos run event to Core Hub")
+        finally:
+            self._done()
+
+    def _handle_result(self, body: Body, result) -> None:
+        event = body.get("event")
+        run_id = (body.get("run") or {}).get("runId")
+        if result is None:
+            logger.warning("Run event %s of run %s not sent: Core Hub URL unknown", event, run_id)
+            return
+        if isinstance(result, dict) and result.get("status") == "error":
+            status_code = result.get("status_code")
+            if status_code in UNSUPPORTED_STATUSES:
+                self._mark_unsupported(status_code)
+                return
+            message = str(result.get("message") or "")[:300]
+            logger.warning(
+                "Core Hub refused run event %s of run %s (HTTP %s): %s", event, run_id, status_code, message
+            )
+            return
+        if self._unsupported_announced:
+            logger.info("Core Hub accepts Chronos run events again")
+            self._unsupported_announced = False
+        logger.debug("Run event %s of run %s sent to Core Hub", event, run_id)
+
+    def _mark_unsupported(self, status_code) -> None:
+        retry_after = run_events_retry_after_seconds()
+        self._unsupported_until = self._clock() + retry_after
+        if not self._unsupported_announced:
+            logger.info(
+                "Core Hub has no run-events endpoint (HTTP %s; older than 2.3.4): "
+                "Chronos runs go on without run events, next try in %.0f s",
+                status_code,
+                retry_after,
+            )
+            self._unsupported_announced = True
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait until every queued event was handled; True when the queue is empty (tests, shutdown)."""
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            while self._pending > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._idle.wait(remaining)
+        return True
+
+    def shutdown(self) -> None:
+        """Drop what is still queued and let the thread end; called when Chronos stops."""
+        with self._lock:
+            executor, self._executor = self._executor, None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+
+reporter = RunEventReporter()

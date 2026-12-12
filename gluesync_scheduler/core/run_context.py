@@ -1,1 +1,177 @@
-IyBUaGlzIGZpbGUgaXMgcGFydCBvZiBHbHVlc3luYyBDaHJvbm9zIG1vZHVsZSAoYWthIENocm9ub3MpLgojIEdsdWVzeW5jIENocm9ub3MgbW9kdWxlIChha2EgQ2hyb25vcykgaXMgZHVhbC1saWNlbnNlZCB1bmRlciB0aGUgR05VIEdlbmVyYWwgUHVibGljIExpY2Vuc2UgdjMKIyBhbmQgdGhlIE1PTE8xNyBDb21tZXJjaWFsIExpY2Vuc2UuIFNlZSB0aGUgYWNjb21wYW55aW5nIExJQ0VOU0UgZmlsZXMgb3IgY29udGFjdCBpbmZvQG1vbG8xNy5jb20uCiMgQ29weXJpZ2h0IChDKSAyMDI2IE1PTE8xNy4gQWxsIHJpZ2h0cyByZXNlcnZlZC4KCiIiIgpUaGUgQ2hyb25vcyBydW4gYSBDb3JlIEh1YiBjYWxsIGJlbG9uZ3MgdG8gKEdTLTE0OTUpLgoKRXZlcnkgQ29yZSBIdWIgY29tbWFuZCBDaHJvbm9zIHNlbmRzIHdoaWxlIGEgcnVuIGlzIGluIHByb2dyZXNzIGNhcnJpZXMgdGhlIGluaXRpYXRvciBoZWFkZXJzIGJlbG93LApzbyB0aGF0IENvcmUgSHViIGNhbiB0ZWxsIGEgQ2hyb25vcyBhY3Rpb24gZnJvbSBhIG1hbnVhbCBvbmUgYW5kIGZpbGwgdGhlICdpbml0aWF0b3InIGZpZWxkIG9mIHRoZQpldmVudHMgaXQgZW1pdHMuIFRoZSBydW4gbGl2ZXMgaW4gYSBjb250ZXh0IHZhcmlhYmxlOiBpdCBmb2xsb3dzIHRoZSBjb2RlIG9mIHRoZSBydW4gYWNyb3NzIGF3YWl0cywKYXN5bmNpby50b190aHJlYWQgYW5kIG5ldyB0YXNrcywgYW5kIGNyb3NzZXMgdGhlIGludGVybmFsIEhUVFAgaG9wIHRvIC9hcGkvcGlwZWxpbmVzLyogYXMgdGhlIHNhbWUKaGVhZGVycyAoaW50ZXJuYWxfaGVhZGVycyBzZW5kcyB0aGVtLCB2ZXJpZnlfbG9jYWxob3N0IGFkb3B0cyB0aGVtIGJhY2spLgoiIiIKCmltcG9ydCBjb250ZXh0dmFycwppbXBvcnQgZnVuY3Rvb2xzCmltcG9ydCB1dWlkCmZyb20gY29udGV4dGxpYiBpbXBvcnQgY29udGV4dG1hbmFnZXIKZnJvbSBkYXRhY2xhc3NlcyBpbXBvcnQgZGF0YWNsYXNzLCByZXBsYWNlCmZyb20gZGF0ZXRpbWUgaW1wb3J0IGRhdGV0aW1lCmZyb20gdHlwaW5nIGltcG9ydCBEaWN0LCBNYXBwaW5nLCBPcHRpb25hbCwgVHVwbGUKZnJvbSB1cmxsaWIucGFyc2UgaW1wb3J0IHF1b3RlLCB1bnF1b3RlCgpJTklUSUFUT1JfVFlQRV9IRUFERVIgPSAiWC1HbHVlc3luYy1Jbml0aWF0b3ItVHlwZSIKVFJJR0dFUl9LSU5EX0hFQURFUiA9ICJYLUdsdWVzeW5jLUNocm9ub3MtVHJpZ2dlci1LaW5kIgpTQ0hFRFVMRV9JRF9IRUFERVIgPSAiWC1HbHVlc3luYy1DaHJvbm9zLVNjaGVkdWxlLUlkIgpTQ0hFRFVMRV9OQU1FX0hFQURFUiA9ICJYLUdsdWVzeW5jLUNocm9ub3MtU2NoZWR1bGUtTmFtZSIKVFJJR0dFUl9JRF9IRUFERVIgPSAiWC1HbHVlc3luYy1DaHJvbm9zLVRyaWdnZXItSWQiClRSSUdHRVJfTkFNRV9IRUFERVIgPSAiWC1HbHVlc3luYy1DaHJvbm9zLVRyaWdnZXItTmFtZSIKUlVOX0lEX0hFQURFUiA9ICJYLUdsdWVzeW5jLUNocm9ub3MtUnVuLUlkIgpJTklUSUFUT1JfVFlQRSA9ICJjaHJvbm9zIgoKS0lORF9TQ0hFRFVMRSA9ICJzY2hlZHVsZSIKS0lORF9FVkVOVCA9ICJldmVudCIKClRSSUdHRVJfU0NIRURVTEUgPSAic2NoZWR1bGUiClRSSUdHRVJfTUFOVUFMID0gIm1hbnVhbCIKVFJJR0dFUl9XRUJIT09LID0gIndlYmhvb2siClRSSUdHRVJfUExBVEZPUk1fRVZFTlQgPSAicGxhdGZvcm1fZXZlbnQiClRSSUdHRVJfQ0hBSU4gPSAiY2hhaW4iClRSSUdHRVJfS0lORFMgPSBmcm96ZW5zZXQoCiAgICB7VFJJR0dFUl9TQ0hFRFVMRSwgVFJJR0dFUl9NQU5VQUwsIFRSSUdHRVJfV0VCSE9PSywgVFJJR0dFUl9QTEFURk9STV9FVkVOVCwgVFJJR0dFUl9DSEFJTn0KKQoKIyBBIGhlYWRlciB2YWx1ZSBhZG9wdGVkIGZyb20gdGhlIGludGVybmFsIGhvcCBpcyBvdXIgb3duLCBidXQgc3RheXMgYm91bmRlZCBhbmQgcHJpbnRhYmxlCl9NQVhfQURPUFRFRF9MRU5HVEggPSAxMDI0CgoKQGRhdGFjbGFzcyhmcm96ZW49VHJ1ZSkKY2xhc3MgUnVuQ29udGV4dDoKICAgICIiIk9uZSBydW4gb2YgYSBzY2hlZHVsZSAoa2luZCAnc2NoZWR1bGUnKSBvciBvZiBhIHRyaWdnZXIgZmxvdyAoa2luZCAnZXZlbnQnKS4iIiIKCiAgICBydW5faWQ6IHN0cgogICAga2luZDogc3RyCiAgICB0cmlnZ2VyOiBzdHIKICAgIHNjaGVkdWxlX2lkOiBPcHRpb25hbFtzdHJdID0gTm9uZQogICAgc2NoZWR1bGVfbmFtZTogT3B0aW9uYWxbc3RyXSA9IE5vbmUKICAgIHRyaWdnZXJfaWQ6IE9wdGlvbmFsW3N0cl0gPSBOb25lCiAgICB0cmlnZ2VyX25hbWU6IE9wdGlvbmFsW3N0cl0gPSBOb25lCiAgICB0YXNrX3R5cGU6IHN0ciA9ICIiCiAgICBwaXBlbGluZV9pZDogT3B0aW9uYWxbc3RyXSA9IE5vbmUKICAgIGdyb3VwX2lkczogVHVwbGVbc3RyLCAuLi5dID0gKCkKICAgIGVudGl0eV9pZHM6IFR1cGxlW3N0ciwgLi4uXSA9ICgpCiAgICBjYXVzZWRfYnlfZXZlbnRfaWQ6IE9wdGlvbmFsW3N0cl0gPSBOb25lCiAgICAjIFNldCBieSB0aGUgc3RhcnR1cCBjYXRjaC11cDogdGhlIGZpcmUgdGltZSB0aGlzIHJ1biByZXBsYXlzCiAgICBjYXRjaF91cF9kdWVfYXQ6IE9wdGlvbmFsW2RhdGV0aW1lXSA9IE5vbmUKCiAgICBAcHJvcGVydHkKICAgIGRlZiBuYW1lKHNlbGYpIC0+IHN0cjoKICAgICAgICAiIiJUaGUgc2NoZWR1bGUgbmFtZSBmb3IgYSBzY2hlZHVsZSBydW4sIHRoZSB0cmlnZ2VyIG5hbWUgZm9yIGFuIGV2ZW50IHJ1bi4iIiIKICAgICAgICB2YWx1ZSA9IHNlbGYuc2NoZWR1bGVfbmFtZSBpZiBzZWxmLmtpbmQgPT0gS0lORF9TQ0hFRFVMRSBlbHNlIHNlbGYudHJpZ2dlcl9uYW1lCiAgICAgICAgcmV0dXJuIHZhbHVlIG9yICIiCgogICAgZGVmIGFzX2NoYWluKHNlbGYpIC0+ICJSdW5Db250ZXh0IjoKICAgICAgICAiIiJUaGUgc2FtZSBydW4sIGZvciB0aGUgY2hhaW5lZCBldmVudHMgdGhhdCBmb2xsb3cgaXRzIG1haW4gYWN0aW9uLiIiIgogICAgICAgIHJldHVybiByZXBsYWNlKHNlbGYsIHRyaWdnZXI9VFJJR0dFUl9DSEFJTiwgY2F0Y2hfdXBfZHVlX2F0PU5vbmUpCgoKZGVmIG5ld19ydW5faWQoKSAtPiBzdHI6CiAgICByZXR1cm4gc3RyKHV1aWQudXVpZDQoKSkKCgpfY3VycmVudDogY29udGV4dHZhcnMuQ29udGV4dFZhcltPcHRpb25hbFtSdW5Db250ZXh0XV0gPSBjb250ZXh0dmFycy5Db250ZXh0VmFyKAogICAgImNocm9ub3NfcnVuX2NvbnRleHQiLCBkZWZhdWx0PU5vbmUKKQoKCmRlZiBjdXJyZW50KCkgLT4gT3B0aW9uYWxbUnVuQ29udGV4dF06CiAgICByZXR1cm4gX2N1cnJlbnQuZ2V0KCkKCgpkZWYgc2V0X2N1cnJlbnQoY3R4OiBPcHRpb25hbFtSdW5Db250ZXh0XSkgLT4gTm9uZToKICAgICIiIlNldCB0aGUgcnVuIGZvciB0aGUgcmVzdCBvZiB0aGUgY3VycmVudCBjb250ZXh0IChhIHJlcXVlc3QgdGFzaykuIiIiCiAgICBfY3VycmVudC5zZXQoY3R4KQoKCkBjb250ZXh0bWFuYWdlcgpkZWYgdXNlKGN0eDogT3B0aW9uYWxbUnVuQ29udGV4dF0pOgogICAgIiIiUnVuIHRoZSBibG9jayBhcyBwYXJ0IG9mIGN0eC4iIiIKICAgIHRva2VuID0gX2N1cnJlbnQuc2V0KGN0eCkKICAgIHRyeToKICAgICAgICB5aWVsZCBjdHgKICAgIGZpbmFsbHk6CiAgICAgICAgX2N1cnJlbnQucmVzZXQodG9rZW4pCgoKZGVmIHJ1bl93aXRoKGN0eDogT3B0aW9uYWxbUnVuQ29udGV4dF0sIGZ1bmMsICphcmdzKToKICAgICIiIkNhbGwgZnVuYygqYXJncykgYXMgcGFydCBvZiBjdHggKGZvciBhIHdvcmtlciB0aHJlYWQsIHdoaWNoIHN0YXJ0cyB3aXRoIG5vIGNvbnRleHQpLiIiIgogICAgd2l0aCB1c2UoY3R4KToKICAgICAgICByZXR1cm4gZnVuYygqYXJncykKCgpkZWYgYm91bmQoZnVuYywgKmFyZ3MpOgogICAgIiIiZnVuYyBib3VuZCB0byBhIGNvcHkgb2YgdGhlIGNhbGxlcidzIGNvbnRleHQsIGZvciBsb29wLnJ1bl9pbl9leGVjdXRvciAod2hpY2ggY29waWVzIG5vbmUpLiIiIgogICAgcmV0dXJuIGZ1bmN0b29scy5wYXJ0aWFsKGNvbnRleHR2YXJzLmNvcHlfY29udGV4dCgpLnJ1biwgZnVuYywgKmFyZ3MpCgoKZGVmIF90ZXh0KHZhbHVlKSAtPiBPcHRpb25hbFtzdHJdOgogICAgaWYgdmFsdWUgaXMgTm9uZToKICAgICAgICByZXR1cm4gTm9uZQogICAgdGV4dCA9IHN0cih2YWx1ZSkKICAgIHJldHVybiB0ZXh0IG9yIE5vbmUKCgpkZWYgX2VuY29kZV9uYW1lKHZhbHVlKSAtPiBPcHRpb25hbFtzdHJdOgogICAgdGV4dCA9IF90ZXh0KHZhbHVlKQogICAgIyBSRkMgMzk4NiBwZXJjZW50LWVuY29kaW5nIG9mIHRoZSBVVEYtOCBieXRlczogaGVhZGVyIHZhbHVlcyBtdXN0IGJlIEFTQ0lJCiAgICByZXR1cm4gcXVvdGUodGV4dCwgc2FmZT0iIikgaWYgdGV4dCBlbHNlIE5vbmUKCgpkZWYgaW5pdGlhdG9yX2hlYWRlcnMoY3R4OiBPcHRpb25hbFtSdW5Db250ZXh0XSA9IE5vbmUpIC0+IERpY3Rbc3RyLCBzdHJdOgogICAgIiIiVGhlIGluaXRpYXRvciBoZWFkZXJzIG9mIGN0eCAoZGVmYXVsdDogdGhlIGN1cnJlbnQgcnVuKTsgZW1wdHkgb3V0c2lkZSBhIHJ1bi4iIiIKICAgIGN0eCA9IGN0eCBpZiBjdHggaXMgbm90IE5vbmUgZWxzZSBjdXJyZW50KCkKICAgIGlmIGN0eCBpcyBOb25lOgogICAgICAgIHJldHVybiB7fQogICAgdmFsdWVzID0gKAogICAgICAgIChJTklUSUFUT1JfVFlQRV9IRUFERVIsIElOSVRJQVRPUl9UWVBFKSwKICAgICAgICAoVFJJR0dFUl9LSU5EX0hFQURFUiwgX3RleHQoY3R4LnRyaWdnZXIpKSwKICAgICAgICAoU0NIRURVTEVfSURfSEVBREVSLCBfdGV4dChjdHguc2NoZWR1bGVfaWQpKSwKICAgICAgICAoU0NIRURVTEVfTkFNRV9IRUFERVIsIF9lbmNvZGVfbmFtZShjdHguc2NoZWR1bGVfbmFtZSkpLAogICAgICAgIChUUklHR0VSX0lEX0hFQURFUiwgX3RleHQoY3R4LnRyaWdnZXJfaWQpKSwKICAgICAgICAoVFJJR0dFUl9OQU1FX0hFQURFUiwgX2VuY29kZV9uYW1lKGN0eC50cmlnZ2VyX25hbWUpKSwKICAgICAgICAoUlVOX0lEX0hFQURFUiwgX3RleHQoY3R4LnJ1bl9pZCkpLAogICAgKQogICAgIyBBbiBhYnNlbnQgdmFsdWUgaXMgbGVmdCBvdXQsIG5ldmVyIHNlbnQgZW1wdHkKICAgIHJldHVybiB7bmFtZTogdmFsdWUgZm9yIG5hbWUsIHZhbHVlIGluIHZhbHVlcyBpZiB2YWx1ZX0KCgpkZWYgX2Fkb3B0ZWQoaGVhZGVyczogTWFwcGluZ1tzdHIsIHN0cl0sIG5hbWU6IHN0cikgLT4gT3B0aW9uYWxbc3RyXToKICAgIHZhbHVlID0gaGVhZGVycy5nZXQobmFtZSkKICAgIGlmIG5vdCB2YWx1ZSBvciBsZW4odmFsdWUpID4gX01BWF9BRE9QVEVEX0xFTkdUSCBvciBub3QgdmFsdWUuaXNwcmludGFibGUoKToKICAgICAgICByZXR1cm4gTm9uZQogICAgcmV0dXJuIHZhbHVlCgoKZGVmIGNvbnRleHRfZnJvbV9oZWFkZXJzKGhlYWRlcnM6IE1hcHBpbmdbc3RyLCBzdHJdKSAtPiBPcHRpb25hbFtSdW5Db250ZXh0XToKICAgICIiIlRoZSBydW4gdGhlIGluaXRpYXRvciBoZWFkZXJzIGRlc2NyaWJlLCBvciBOb25lLiBPbmx5IGZvciBjYWxsZXJzIHRoYXQgcHJvdmVkIHRoZXkgYXJlIENocm9ub3MuIiIiCiAgICBpZiBfYWRvcHRlZChoZWFkZXJzLCBJTklUSUFUT1JfVFlQRV9IRUFERVIpICE9IElOSVRJQVRPUl9UWVBFOgogICAgICAgIHJldHVybiBOb25lCiAgICBydW5faWQgPSBfYWRvcHRlZChoZWFkZXJzLCBSVU5fSURfSEVBREVSKQogICAgdHJpZ2dlciA9IF9hZG9wdGVkKGhlYWRlcnMsIFRSSUdHRVJfS0lORF9IRUFERVIpCiAgICBpZiBub3QgcnVuX2lkIG9yIHRyaWdnZXIgbm90IGluIFRSSUdHRVJfS0lORFM6CiAgICAgICAgcmV0dXJuIE5vbmUKICAgIHNjaGVkdWxlX2lkID0gX2Fkb3B0ZWQoaGVhZGVycywgU0NIRURVTEVfSURfSEVBREVSKQogICAgdHJpZ2dlcl9pZCA9IF9hZG9wdGVkKGhlYWRlcnMsIFRSSUdHRVJfSURfSEVBREVSKQogICAgc2NoZWR1bGVfbmFtZSA9IF9hZG9wdGVkKGhlYWRlcnMsIFNDSEVEVUxFX05BTUVfSEVBREVSKQogICAgdHJpZ2dlcl9uYW1lID0gX2Fkb3B0ZWQoaGVhZGVycywgVFJJR0dFUl9OQU1FX0hFQURFUikKICAgIHJldHVybiBSdW5Db250ZXh0KAogICAgICAgIHJ1bl9pZD1ydW5faWQsCiAgICAgICAga2luZD1LSU5EX0VWRU5UIGlmIHRyaWdnZXJfaWQgYW5kIG5vdCBzY2hlZHVsZV9pZCBlbHNlIEtJTkRfU0NIRURVTEUsCiAgICAgICAgdHJpZ2dlcj10cmlnZ2VyLAogICAgICAgIHNjaGVkdWxlX2lkPXNjaGVkdWxlX2lkLAogICAgICAgIHNjaGVkdWxlX25hbWU9dW5xdW90ZShzY2hlZHVsZV9uYW1lKSBpZiBzY2hlZHVsZV9uYW1lIGVsc2UgTm9uZSwKICAgICAgICB0cmlnZ2VyX2lkPXRyaWdnZXJfaWQsCiAgICAgICAgdHJpZ2dlcl9uYW1lPXVucXVvdGUodHJpZ2dlcl9uYW1lKSBpZiB0cmlnZ2VyX25hbWUgZWxzZSBOb25lLAogICAgKQo=
+# This file is part of Gluesync Chronos module (aka Chronos).
+# Gluesync Chronos module (aka Chronos) is dual-licensed under the GNU General Public License v3
+# and the MOLO17 Commercial License. See the accompanying LICENSE files or contact info@molo17.com.
+# Copyright (C) 2026 MOLO17. All rights reserved.
+
+"""
+The Chronos run a Core Hub call belongs to (GS-1495).
+
+Every Core Hub command Chronos sends while a run is in progress carries the initiator headers below,
+so that Core Hub can tell a Chronos action from a manual one and fill the 'initiator' field of the
+events it emits. The run lives in a context variable: it follows the code of the run across awaits,
+asyncio.to_thread and new tasks, and crosses the internal HTTP hop to /api/pipelines/* as the same
+headers (internal_headers sends them, verify_localhost adopts them back).
+"""
+
+import contextvars
+import functools
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import Dict, Mapping, Optional, Tuple
+from urllib.parse import quote, unquote
+
+INITIATOR_TYPE_HEADER = "X-Gluesync-Initiator-Type"
+TRIGGER_KIND_HEADER = "X-Gluesync-Chronos-Trigger-Kind"
+SCHEDULE_ID_HEADER = "X-Gluesync-Chronos-Schedule-Id"
+SCHEDULE_NAME_HEADER = "X-Gluesync-Chronos-Schedule-Name"
+TRIGGER_ID_HEADER = "X-Gluesync-Chronos-Trigger-Id"
+TRIGGER_NAME_HEADER = "X-Gluesync-Chronos-Trigger-Name"
+RUN_ID_HEADER = "X-Gluesync-Chronos-Run-Id"
+INITIATOR_TYPE = "chronos"
+
+KIND_SCHEDULE = "schedule"
+KIND_EVENT = "event"
+
+TRIGGER_SCHEDULE = "schedule"
+TRIGGER_MANUAL = "manual"
+TRIGGER_WEBHOOK = "webhook"
+TRIGGER_PLATFORM_EVENT = "platform_event"
+TRIGGER_CHAIN = "chain"
+TRIGGER_KINDS = frozenset(
+    {TRIGGER_SCHEDULE, TRIGGER_MANUAL, TRIGGER_WEBHOOK, TRIGGER_PLATFORM_EVENT, TRIGGER_CHAIN}
+)
+
+# A header value adopted from the internal hop is our own, but stays bounded and printable
+_MAX_ADOPTED_LENGTH = 1024
+
+
+@dataclass(frozen=True)
+class RunContext:
+    """One run of a schedule (kind 'schedule') or of a trigger flow (kind 'event')."""
+
+    run_id: str
+    kind: str
+    trigger: str
+    schedule_id: Optional[str] = None
+    schedule_name: Optional[str] = None
+    trigger_id: Optional[str] = None
+    trigger_name: Optional[str] = None
+    task_type: str = ""
+    pipeline_id: Optional[str] = None
+    group_ids: Tuple[str, ...] = ()
+    entity_ids: Tuple[str, ...] = ()
+    caused_by_event_id: Optional[str] = None
+    # Set by the startup catch-up: the fire time this run replays
+    catch_up_due_at: Optional[datetime] = None
+
+    @property
+    def name(self) -> str:
+        """The schedule name for a schedule run, the trigger name for an event run."""
+        value = self.schedule_name if self.kind == KIND_SCHEDULE else self.trigger_name
+        return value or ""
+
+    def as_chain(self) -> "RunContext":
+        """The same run, for the chained events that follow its main action."""
+        return replace(self, trigger=TRIGGER_CHAIN, catch_up_due_at=None)
+
+
+def new_run_id() -> str:
+    return str(uuid.uuid4())
+
+
+_current: contextvars.ContextVar[Optional[RunContext]] = contextvars.ContextVar(
+    "chronos_run_context", default=None
+)
+
+
+def current() -> Optional[RunContext]:
+    return _current.get()
+
+
+def set_current(ctx: Optional[RunContext]) -> None:
+    """Set the run for the rest of the current context (a request task)."""
+    _current.set(ctx)
+
+
+@contextmanager
+def use(ctx: Optional[RunContext]):
+    """Run the block as part of ctx."""
+    token = _current.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _current.reset(token)
+
+
+def run_with(ctx: Optional[RunContext], func, *args):
+    """Call func(*args) as part of ctx (for a worker thread, which starts with no context)."""
+    with use(ctx):
+        return func(*args)
+
+
+def bound(func, *args):
+    """func bound to a copy of the caller's context, for loop.run_in_executor (which copies none)."""
+    return functools.partial(contextvars.copy_context().run, func, *args)
+
+
+def _text(value) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value)
+    return text or None
+
+
+def _encode_name(value) -> Optional[str]:
+    text = _text(value)
+    # RFC 3986 percent-encoding of the UTF-8 bytes: header values must be ASCII
+    return quote(text, safe="") if text else None
+
+
+def initiator_headers(ctx: Optional[RunContext] = None) -> Dict[str, str]:
+    """The initiator headers of ctx (default: the current run); empty outside a run."""
+    ctx = ctx if ctx is not None else current()
+    if ctx is None:
+        return {}
+    values = (
+        (INITIATOR_TYPE_HEADER, INITIATOR_TYPE),
+        (TRIGGER_KIND_HEADER, _text(ctx.trigger)),
+        (SCHEDULE_ID_HEADER, _text(ctx.schedule_id)),
+        (SCHEDULE_NAME_HEADER, _encode_name(ctx.schedule_name)),
+        (TRIGGER_ID_HEADER, _text(ctx.trigger_id)),
+        (TRIGGER_NAME_HEADER, _encode_name(ctx.trigger_name)),
+        (RUN_ID_HEADER, _text(ctx.run_id)),
+    )
+    # An absent value is left out, never sent empty
+    return {name: value for name, value in values if value}
+
+
+def _adopted(headers: Mapping[str, str], name: str) -> Optional[str]:
+    value = headers.get(name)
+    if not value or len(value) > _MAX_ADOPTED_LENGTH or not value.isprintable():
+        return None
+    return value
+
+
+def context_from_headers(headers: Mapping[str, str]) -> Optional[RunContext]:
+    """The run the initiator headers describe, or None. Only for callers that proved they are Chronos."""
+    if _adopted(headers, INITIATOR_TYPE_HEADER) != INITIATOR_TYPE:
+        return None
+    run_id = _adopted(headers, RUN_ID_HEADER)
+    trigger = _adopted(headers, TRIGGER_KIND_HEADER)
+    if not run_id or trigger not in TRIGGER_KINDS:
+        return None
+    schedule_id = _adopted(headers, SCHEDULE_ID_HEADER)
+    trigger_id = _adopted(headers, TRIGGER_ID_HEADER)
+    schedule_name = _adopted(headers, SCHEDULE_NAME_HEADER)
+    trigger_name = _adopted(headers, TRIGGER_NAME_HEADER)
+    return RunContext(
+        run_id=run_id,
+        kind=KIND_EVENT if trigger_id and not schedule_id else KIND_SCHEDULE,
+        trigger=trigger,
+        schedule_id=schedule_id,
+        schedule_name=unquote(schedule_name) if schedule_name else None,
+        trigger_id=trigger_id,
+        trigger_name=unquote(trigger_name) if trigger_name else None,
+    )
