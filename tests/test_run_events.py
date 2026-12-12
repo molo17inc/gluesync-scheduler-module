@@ -174,7 +174,7 @@ def test_core_hub_call_carries_the_run_headers(hub_client):
         sent.update(headers)
         return SimpleNamespace(status_code=200, text="{}", json=lambda: {}, headers={})
 
-    with patch.object(CoreHubClient, "_prepare_request", return_value=("http://hub/pipelines/p1/commands/sync/stop", {"Authorization": "Bearer x"}, True)), \
+    with patch.object(CoreHubClient, "_prepare_request", return_value=("https://hub/pipelines/p1/commands/sync/stop", {"Authorization": "Bearer x"}, True)), \
             patch.object(CoreHubClient, "_do_request", side_effect=fake_do_request):
         with run_context.use(schedule_ctx(schedule_name=JAPANESE)):
             client.fetch_core_hub("/pipelines/p1/commands/sync/stop", method="POST")
@@ -190,7 +190,7 @@ def test_quiet_status_is_returned_without_the_error_log(caplog, hub_client):
     from gluesync_scheduler.core.play_pause import CoreHubClient
     client = hub_client
     response = SimpleNamespace(status_code=404, text="Not Found", headers={})
-    with patch.object(CoreHubClient, "_prepare_request", return_value=("http://hub/api/modules/chronos/run-events", {}, True)), \
+    with patch.object(CoreHubClient, "_prepare_request", return_value=("https://hub/api/modules/chronos/run-events", {}, True)), \
             patch.object(CoreHubClient, "_do_request", return_value=response):
         with caplog.at_level(logging.ERROR):
             result = client.fetch_core_hub(run_reporter.RUN_EVENTS_PATH, method="POST", body={}, raw=True,

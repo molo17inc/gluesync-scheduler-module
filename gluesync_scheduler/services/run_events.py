@@ -46,7 +46,7 @@ CHRONOS_EVENT_TYPE_PREFIX = "gluesync.chronos."
 CHRONOS_EVENT_NAME_PREFIX = "CHRONOS_"
 
 _MAX_ERROR_LENGTH = 1000
-_CORE_HUB_STATUS = re.compile(r"(?:Core Hub answered|HTTP)\s+(?:HTTP\s+)?(\d{3})")
+_CORE_HUB_STATUS = re.compile(r"(?:Core Hub answered|HTTP) (?:HTTP )?(\d{3})")
 _MAY_STILL_APPLY = "may still be applied"
 
 # Trigger flow sources (TriggerFlowService.fire) to the trigger kind of the contract
