@@ -23,7 +23,9 @@ Several missed fires of one job coalesce into its latest one, so a long outage g
 import json
 import logging
 import re
+import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -45,8 +47,14 @@ CHRONOS_EVENT_TYPE_PREFIX = "gluesync.chronos."
 # Core Hub's enum name of the same types (NotificationEventType), as platform_event stores them
 CHRONOS_EVENT_NAME_PREFIX = "CHRONOS_"
 
-_MAX_ERROR_LENGTH = 1000
-_CORE_HUB_STATUS = re.compile(r"(?:Core Hub answered|HTTP) (?:HTTP )?(\d{3})")
+# error and coreHubReason reach external webhooks and email: short, with credentials masked
+_MAX_REASON_LENGTH = 300
+_REDACTIONS = (
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE), "Bearer [redacted]"),
+    (re.compile(r"""\b(password|passwd|pwd|secret|token|api[_-]?key|key)(["']?\s?[=:]\s?["']?)[^\s"',;&]+""", re.IGNORECASE),
+     r"\1\2[redacted]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?"), "[redacted]"),
+)
 _MAY_STILL_APPLY = "may still be applied"
 
 # Trigger flow sources (TriggerFlowService.fire) to the trigger kind of the contract
@@ -121,6 +129,52 @@ def platform_event_skip_reason(flow_id: int, payload: Optional[Dict[str, Any]]) 
     return None
 
 
+# Cross-flow loop guard: a platform-event run caused by one of our runs is one hop deeper; past the cap
+# (Core Hub's own causation cap) the flow does not fire. Lineage lives in memory, bounded in size and age.
+MAX_CAUSATION_DEPTH = 3
+_LINEAGE_MAX_RUNS = 5000
+_LINEAGE_TTL_SECONDS = 3600.0
+_run_depths: "OrderedDict[str, Tuple[int, float]]" = OrderedDict()
+_run_depths_lock = threading.Lock()
+
+
+def remember_run_depth(run_id: str, depth: int, now: Optional[float] = None) -> None:
+    now = time.monotonic() if now is None else now
+    with _run_depths_lock:
+        _run_depths[run_id] = (depth, now)
+        _run_depths.move_to_end(run_id)
+        while len(_run_depths) > _LINEAGE_MAX_RUNS:
+            _run_depths.popitem(last=False)
+
+
+def _known_run_depth(run_id: str, now: float) -> int:
+    with _run_depths_lock:
+        entry = _run_depths.get(run_id)
+        if entry is None:
+            return 0
+        if now - entry[1] > _LINEAGE_TTL_SECONDS:
+            del _run_depths[run_id]
+            return 0
+        return entry[0]
+
+
+def causation_depth(payload: Optional[Dict[str, Any]], now: Optional[float] = None) -> int:
+    """Depth of the run this event would start: 0 without a Chronos initiator, else its run's depth + 1."""
+    if not isinstance(payload, dict):
+        return 0
+    run_id = _initiator_via(payload).get("runId")
+    if not run_id:
+        return 0
+    return _known_run_depth(str(run_id), time.monotonic() if now is None else now) + 1
+
+
+def causation_depth_skip_reason(payload: Optional[Dict[str, Any]]) -> Optional[str]:
+    depth = causation_depth(payload)
+    if depth > MAX_CAUSATION_DEPTH:
+        return f"it would be hop {depth} of a chain of Chronos runs (at most {MAX_CAUSATION_DEPTH})"
+    return None
+
+
 def caused_by_event_id(payload: Optional[Dict[str, Any]]) -> Optional[str]:
     """The CloudEvents id of the platform event that fired a flow."""
     if not isinstance(payload, dict):
@@ -182,7 +236,7 @@ def context_for_flow(flow, source: str, events: Iterable[Any],
         entity_ids.extend(e for e in _id_list(getattr(event, "entity_ids", None)) if e not in entity_ids)
     pipeline_id = next((getattr(e, "pipeline_id", None) for e in events if getattr(e, "pipeline_id", None)), None)
     trigger = _SOURCE_TO_TRIGGER.get(source, run_context.TRIGGER_WEBHOOK)
-    return RunContext(
+    ctx = RunContext(
         run_id=run_context.new_run_id(),
         kind=run_context.KIND_EVENT,
         trigger=trigger,
@@ -195,6 +249,10 @@ def context_for_flow(flow, source: str, events: Iterable[Any],
         entity_ids=tuple(entity_ids),
         caused_by_event_id=caused_by_event_id(event_payload) if trigger == run_context.TRIGGER_PLATFORM_EVENT else None,
     )
+    if trigger == run_context.TRIGGER_PLATFORM_EVENT:
+        # The lineage of the cross-flow loop guard: an event of this run starts a run one hop deeper
+        remember_run_depth(ctx.run_id, causation_depth(event_payload))
+    return ctx
 
 
 def run_body(ctx: RunContext) -> Dict[str, Any]:
@@ -227,28 +285,56 @@ def report_started(ctx: RunContext) -> None:
     reporter.report(build_event(EVENT_STARTED, ctx))
 
 
-def _failure_fields(message: Optional[str], core_hub_reason: Optional[str]) -> Dict[str, Any]:
+def short_reason(text: Optional[str]) -> Optional[str]:
+    """A reason fit for a webhook or an email: token-like values masked, at most 300 characters."""
+    if not text:
+        return None
+    value = str(text)
+    for pattern, replacement in _REDACTIONS:
+        value = pattern.sub(replacement, value)
+    value = " ".join(value.split())
+    if len(value) > _MAX_REASON_LENGTH:
+        value = value[:_MAX_REASON_LENGTH - 1] + "…"
+    return value
+
+
+def _failure_fields(message: Optional[str], core_hub_reason: Optional[str], core_hub_status: Optional[int],
+                    may_still_apply: Optional[bool]) -> Dict[str, Any]:
     text = str(message or "Run failed")
-    fields: Dict[str, Any] = {
-        "error": text[:_MAX_ERROR_LENGTH],
-        "coreHubReason": core_hub_reason[:_MAX_ERROR_LENGTH] if core_hub_reason else None,
-        "mayStillApply": _MAY_STILL_APPLY in text.lower(),
+    if may_still_apply is None:
+        may_still_apply = _MAY_STILL_APPLY in text.lower()
+    return {
+        "error": short_reason(text),
+        "coreHubReason": short_reason(core_hub_reason),
+        "coreHubStatus": core_hub_status,
+        "mayStillApply": may_still_apply,
     }
-    status = _CORE_HUB_STATUS.search(core_hub_reason or "") or _CORE_HUB_STATUS.search(text)
-    if status:
-        fields["coreHubStatus"] = int(status.group(1))
-    return fields
 
 
 def report_finished(ctx: RunContext, success: bool, duration_ms: int, message: Optional[str] = None,
-                    core_hub_reason: Optional[str] = None) -> None:
+                    core_hub_reason: Optional[str] = None, core_hub_status: Optional[int] = None,
+                    may_still_apply: Optional[bool] = None) -> None:
     fields: Dict[str, Any] = {
         "outcome": OUTCOME_SUCCESS if success else OUTCOME_FAILURE,
         "durationMs": max(int(duration_ms), 0),
     }
     if not success:
-        fields.update(_failure_fields(message, core_hub_reason))
+        fields.update(_failure_fields(message, core_hub_reason, core_hub_status, may_still_apply))
     reporter.report(build_event(EVENT_COMPLETED if success else EVENT_FAILED, ctx, fields))
+
+
+def report_chain_finished(ctx: RunContext, timer: "RunTimer", chain_result: Optional[Dict[str, Any]] = None,
+                          error: Optional[BaseException] = None) -> None:
+    """The finished event of a schedule run whose job succeeded, sent once its chained events are done."""
+    if error is not None:
+        report_finished(ctx, False, timer.elapsed_ms(), f"Chained events failed: {error}")
+        return
+    result = chain_result if isinstance(chain_result, dict) else {}
+    if result.get("success", True):
+        report_finished(ctx, True, timer.elapsed_ms())
+        return
+    errors = "; ".join(str(item) for item in result.get("errors") or []) or "one or more chained events failed"
+    report_finished(ctx, False, timer.elapsed_ms(), f"Chained events failed: {errors}")
 
 
 def report_missed(ctx: RunContext, due_at: datetime, ran_at: Optional[datetime], catch_up: bool,

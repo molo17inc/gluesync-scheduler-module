@@ -194,18 +194,29 @@ def test_core_hub_call_carries_the_run_headers(hub_client):
         assert "X-Gluesync-Initiator-Type" not in sent
 
 
-def test_quiet_status_is_returned_without_the_error_log(caplog, hub_client):
+def test_post_run_event_skips_the_command_machinery(caplog, hub_client):
+    import requests
     from gluesync_scheduler.core.play_pause import CoreHubClient
     client = hub_client
-    response = SimpleNamespace(status_code=404, text="Not Found", headers={})
-    with patch.object(CoreHubClient, "_prepare_request", return_value=("https://hub/api/modules/chronos/run-events", {}, True)), \
-            patch.object(CoreHubClient, "_do_request", return_value=response):
+    prepared = ("https://hub/api/modules/chronos/run-events", {}, True)
+    empty_accept = SimpleNamespace(status_code=202, text="", headers={}, json=lambda: None)
+    unauthorized = SimpleNamespace(status_code=401, text="Unauthorized", headers={}, json=lambda: {"message": "bad token"})
+    with patch.object(CoreHubClient, "_prepare_request", return_value=prepared), \
+            patch.object(CoreHubClient, "_handle_unauthorized") as refresh, \
+            patch.object(CoreHubClient, "_do_request", side_effect=[empty_accept, unauthorized, requests.exceptions.Timeout()]):
         with caplog.at_level(logging.ERROR):
-            result = client.fetch_core_hub(run_reporter.RUN_EVENTS_PATH, method="POST", body={}, raw=True,
-                                           retry_unavailable=False, quiet_statuses=(404,))
-    assert result["status_code"] == 404
-    assert result["status"] == "error"
-    assert "Request failed" not in caplog.text
+            accepted = client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
+            refused = client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
+            timed_out = client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
+    assert accepted == {"outcome": "answered", "status_code": 202, "message": "", "recognised": False}
+    assert refused["status_code"] == 401
+    assert refused["message"] == "bad token"
+    refresh.assert_not_called()
+    assert timed_out["outcome"] == "timeout"
+    assert "may still be applied" not in timed_out["message"]
+    assert caplog.records == []
+    with patch.object(CoreHubClient, "_prepare_request", return_value=None):
+        assert client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)["outcome"] == "no_url"
 
 
 def test_pipeline_manager_executor_keeps_the_run():
@@ -250,13 +261,17 @@ def enabled(monkeypatch):
     monkeypatch.setenv("CHRONOS_RUN_EVENTS_RETRY_AFTER", "600")
 
 
-def body(event="started"):
-    return {"event": event, "run": {"runId": "r"}}
+def body(event="started", run_id="r"):
+    return {"event": event, "run": {"runId": run_id}}
+
+
+def answered(status_code, message=""):
+    return {"outcome": "answered", "status_code": status_code, "message": message}
 
 
 def test_report_is_posted_in_the_background(enabled):
     posted = []
-    reporter = RunEventReporter(post=lambda b, timeout: posted.append((b, timeout)) or {"accepted": True})
+    reporter = RunEventReporter(post=lambda b, timeout: posted.append((b, timeout)) or answered(202))
     assert reporter.report(body()) is True
     assert reporter.flush()
     assert posted == [(body(), 5.0)]
@@ -274,23 +289,23 @@ def test_disabled_reports_nothing(monkeypatch):
 @pytest.mark.parametrize("status_code", [404, 405, 501])
 def test_older_core_hub_backs_off_and_logs_once(enabled, caplog, status_code):
     clock = Clock()
-    post = MagicMock(return_value={"status": "error", "status_code": status_code, "message": "Not Found"})
+    post = MagicMock(return_value=answered(status_code, "Not Found"))
     reporter = RunEventReporter(post=post, clock=clock)
     with caplog.at_level(logging.INFO, logger="gluesync_scheduler.core.run_reporter"):
         reporter.report(body())
         reporter.flush()
         assert reporter.backing_off()
-        assert reporter.report(body("completed")) is False
+        assert reporter.report(body("completed", "r2")) is False
         clock.now += 601
-        reporter.report(body("completed"))
+        reporter.report(body("started", "r3"))
         reporter.flush()
     assert post.call_count == 2
     assert caplog.text.count("has no run-events endpoint") == 1
     assert all(r.levelno == logging.INFO for r in caplog.records)
-    post.return_value = {"accepted": True}
+    post.return_value = answered(202)
     clock.now += 601
     with caplog.at_level(logging.INFO, logger="gluesync_scheduler.core.run_reporter"):
-        reporter.report(body("failed"))
+        reporter.report(body("started", "r4"))
         reporter.flush()
     assert "accepts Chronos run events again" in caplog.text
     reporter.shutdown()
@@ -298,20 +313,72 @@ def test_older_core_hub_backs_off_and_logs_once(enabled, caplog, status_code):
 
 def test_timeout_or_refusal_never_backs_off_nor_raises(enabled, caplog):
     results = iter([
-        {"status": "error", "status_code": 504, "error": "timeout", "message": "timed out"},
-        {"status": "error", "status_code": 400, "message": "run.taskType is required"},
-        None,
+        {"outcome": "timeout", "status_code": None, "message": "no answer within 5 s"},
+        answered(400, "run.taskType is required"),
+        {"outcome": "no_url", "status_code": None, "message": "Core Hub URL unknown"},
+        {"outcome": "exception", "status_code": None, "message": "connection reset"},
     ])
     reporter = RunEventReporter(post=lambda b, t: next(results))
-    with caplog.at_level(logging.WARNING):
-        for _ in range(3):
-            reporter.report(body())
+    with caplog.at_level(logging.INFO):
+        for run_id in ("a", "b", "c", "d"):
+            reporter.report(body(run_id=run_id))
         reporter.flush()
     assert not reporter.backing_off()
-    assert "HTTP 504" in caplog.text
+    assert "did not answer in time" in caplog.text
+    assert "may still be applied" not in caplog.text
+    assert "HTTP 400" in caplog.text
     assert "run.taskType is required" in caplog.text
     assert "Core Hub URL unknown" in caplog.text
+    assert "connection reset" in caplog.text
+    assert max(r.levelno for r in caplog.records) == logging.WARNING
     reporter.shutdown()
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_refused_token_backs_off_with_one_warning_per_window(enabled, caplog, status_code):
+    clock = Clock()
+    post = MagicMock(return_value=answered(status_code, "Forbidden"))
+    reporter = RunEventReporter(post=post, clock=clock)
+    with caplog.at_level(logging.INFO, logger="gluesync_scheduler.core.run_reporter"):
+        reporter.report(body(run_id="a"))
+        reporter.flush()
+        assert reporter.report(body(run_id="b")) is False
+        clock.now += 601
+        reporter.report(body(run_id="c"))
+        reporter.flush()
+    assert post.call_count == 2
+    assert caplog.text.count("refused Chronos run events") == 2
+    assert max(r.levelno for r in caplog.records) == logging.WARNING
+    reporter.shutdown()
+
+
+def test_a_run_with_a_dropped_event_drops_its_later_events(enabled):
+    posted = []
+
+    def post(b, t):
+        posted.append((b["run"]["runId"], b["event"]))
+        return answered(400, "bad") if b["event"] == "started" and b["run"]["runId"] == "a" else answered(202)
+
+    reporter = RunEventReporter(post=post)
+    reporter.report(body("started", "a"))
+    reporter.flush()
+    assert reporter.report(body("completed", "a")) is False
+    reporter.report(body("started", "b"))
+    reporter.flush()
+    assert posted == [("a", "started"), ("b", "started")]
+    reporter.shutdown()
+
+
+def test_shutdown_refuses_new_events_and_releases_the_queue(enabled):
+    import threading
+    gate = threading.Event()
+    reporter = RunEventReporter(post=lambda b, t: gate.wait(5) and answered(202))
+    for run_id in ("a", "b", "c"):
+        reporter.report(body(run_id=run_id))
+    reporter.shutdown()
+    gate.set()
+    assert reporter.flush(timeout=5)
+    assert reporter.report(body(run_id="d")) is False
 
 
 def test_a_failing_post_is_logged_not_raised(enabled, caplog):
@@ -330,14 +397,12 @@ def test_queue_is_bounded(enabled, monkeypatch):
     gate = threading.Event()
     reporter = RunEventReporter(post=lambda b, t: gate.wait(5))
     monkeypatch.setattr(run_reporter, "MAX_PENDING_EVENTS", 2)
-    assert reporter.report(body())
-    assert reporter.report(body())
-    assert reporter.report(body()) is False
+    assert reporter.report(body(run_id="a"))
+    assert reporter.report(body(run_id="b"))
+    assert reporter.report(body(run_id="c")) is False
     gate.set()
     assert reporter.flush()
     reporter.shutdown()
-    assert reporter.report(body()) is True  # a new executor after shutdown is created lazily
-    reporter.flush()
     reporter.shutdown()
 
 
@@ -358,14 +423,9 @@ def test_settings_fall_back_on_bad_values(monkeypatch):
 
 
 def test_default_post_targets_the_run_events_path(hub_client):
-    with patch("gluesync_scheduler.core.play_pause.CoreHubClient.fetch_core_hub", return_value={"ok": 1}) as fetch:
+    with patch("gluesync_scheduler.core.play_pause.CoreHubClient.post_run_event", return_value=answered(202)) as post:
         run_reporter._post_to_core_hub(body(), 3.0)
-    args, kwargs = fetch.call_args
-    assert args[0] == "/api/modules/chronos/run-events"
-    assert kwargs["method"] == "POST"
-    assert kwargs["timeout"] == 3.0
-    assert kwargs["retry_unavailable"] is False
-    assert kwargs["quiet_statuses"] == (404, 405, 501)
+    post.assert_called_once_with("/api/modules/chronos/run-events", body(), 3.0)
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +457,7 @@ def test_event_run_body_uses_the_trigger_name_and_omits_absent_keys():
 def test_failed_run_reports_core_hub_status_and_may_still_apply(recorder):
     run_events.report_finished(schedule_ctx(), False, 1200,
                                "Core Hub did not answer POST /x within 300 s (timed out); the command may still be applied by Core Hub",
-                               "Core Hub answered 504: timeout")
+                               "Core Hub answered 504: timeout", 504)
     out = recorder.bodies[0]
     assert out["event"] == "failed"
     assert out["outcome"] == "failure"
@@ -405,12 +465,53 @@ def test_failed_run_reports_core_hub_status_and_may_still_apply(recorder):
     assert out["mayStillApply"] is True
     assert out["coreHubStatus"] == 504
     run_events.report_finished(schedule_ctx(), False, 5, "Core Hub answered HTTP 406: maintenance")
-    assert recorder.bodies[1]["coreHubStatus"] == 406
+    assert "coreHubStatus" not in recorder.bodies[1]  # only from the structured status, never parsed from text
     assert recorder.bodies[1]["mayStillApply"] is False
     assert "coreHubReason" not in recorder.bodies[1]
     run_events.report_finished(schedule_ctx(), True, 7)
     assert recorder.bodies[2]["event"] == "completed"
     assert "error" not in recorder.bodies[2]
+
+
+def test_reasons_are_short_and_redacted(recorder):
+    secret_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjaHJvbm9zIn0.c2lnbmF0dXJl"
+    message = ("Core Hub said: Authorization: Bearer abc.def-123 token=s3cr3t password: hunter2 " + secret_jwt + " "
+               + "x" * 600)
+    run_events.report_finished(schedule_ctx(), False, 1, message, "api_key=AKIA123 refused")
+    out = recorder.bodies[0]
+    assert len(out["error"]) <= 300
+    assert "abc.def-123" not in out["error"]
+    assert "s3cr3t" not in out["error"]
+    assert "hunter2" not in out["error"]
+    assert secret_jwt not in out["error"]
+    assert "Bearer [redacted]" in out["error"]
+    assert out["coreHubReason"] == "api_key=[redacted] refused"
+    assert run_events.short_reason(None) is None
+
+
+def test_cancelled_trigger_run_is_reported_failed_and_reraised(recorder, session_factory):
+    from gluesync_scheduler.services.trigger_flow_service import TriggerFlowService
+    db = session_factory()
+    flow = make_flow(db, name="slow", platform_event=None)
+    with patch("gluesync_scheduler.services.trigger_flow_service.chain_execution_service.execute_trigger_flow",
+               AsyncMock(side_effect=asyncio.CancelledError())):
+        firing = TriggerFlowService(db).fire(flow.id, source="webhook")
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(firing)
+    assert recorder.events() == ["started", "failed"]
+    assert recorder.bodies[1]["mayStillApply"] is True
+    assert "cancelled" in recorder.bodies[1]["error"]
+    db.close()
+
+
+def wait_for(condition, timeout=5.0):
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if condition():
+            return True
+        _time.sleep(0.02)
+    return condition()
 
 
 def test_missed_body_skipped_and_caught_up(recorder):
@@ -625,6 +726,7 @@ def test_scheduled_job_run_is_reported_and_its_chain_carries_the_run(recorder, s
             patch("gluesync_scheduler.services.chain_execution_service.chain_execution_service.execute_chain", side_effect=fake_chain):
         result = JobService(db).run_job(job.id)
         assert chain_seen.wait(5)
+        assert wait_for(lambda: len(recorder.bodies) == 2)
     assert result["success"] is True
     assert seen[0]["X-Gluesync-Chronos-Trigger-Kind"] == "schedule"
     assert seen[0]["X-Gluesync-Chronos-Schedule-Id"] == str(job.id)
@@ -640,7 +742,8 @@ def test_manual_run_failure_and_catch_up_are_reported(recorder, session_factory)
     from gluesync_scheduler.services.job_service import JobService
     db = session_factory()
     job = make_job(db)
-    with patch.object(JobService, "_execute_job_logic", return_value=(False, "Core Hub answered HTTP 406: in maintenance", {})):
+    with patch.object(JobService, "_execute_job_logic", return_value=(False, "Core Hub answered HTTP 406: in maintenance", {})), \
+            patch("gluesync_scheduler.core.play_pause.recent_core_hub_failure", return_value=("Core Hub answered 406: in maintenance", 406)):
         JobService(db).run_job(job.id, manual=True)
     assert recorder.events() == ["started", "failed"]
     assert recorder.bodies[0]["run"]["trigger"] == "manual"
@@ -652,6 +755,7 @@ def test_manual_run_failure_and_catch_up_are_reported(recorder, session_factory)
             patch("gluesync_scheduler.services.chain_execution_service.chain_execution_service.execute_chain", AsyncMock()):
         with run_context.use(placeholder):
             JobService(db).run_job(job.id)
+        assert wait_for(lambda: len(recorder.bodies) == 3)
     assert recorder.events() == ["missed", "started", "completed"]
     assert {b["run"]["runId"] for b in recorder.bodies} == {placeholder.run_id}
     assert recorder.bodies[0]["catchUp"] is True
@@ -665,3 +769,98 @@ def test_manual_run_failure_and_catch_up_are_reported(recorder, session_factory)
     assert recorder.events() == ["started", "failed"]
     assert recorder.bodies[1]["error"] == "db gone"
     db.close()
+
+
+def test_chain_failure_is_the_run_outcome(recorder, session_factory):
+    from gluesync_scheduler.services.job_service import JobService
+    db = session_factory()
+    job = make_job(db, name="with chain")
+    chain = AsyncMock(return_value={"started": True, "success": False, "errors": ["event 2 timed out"]})
+    with patch.object(JobService, "_execute_job_logic", return_value=(True, "ok", {})), \
+            patch("gluesync_scheduler.services.chain_execution_service.chain_execution_service.execute_chain", chain):
+        JobService(db).run_job(job.id)
+        assert wait_for(lambda: len(recorder.bodies) == 2)
+    assert recorder.events() == ["started", "failed"]
+    assert "event 2 timed out" in recorder.bodies[1]["error"]
+    recorder.bodies.clear()
+    broken = AsyncMock(side_effect=RuntimeError("chain db gone"))
+    with patch.object(JobService, "_execute_job_logic", return_value=(True, "ok", {})), \
+            patch("gluesync_scheduler.services.chain_execution_service.chain_execution_service.execute_chain", broken):
+        JobService(db).run_job(job.id)
+        assert wait_for(lambda: len(recorder.bodies) == 2)
+    assert recorder.events() == ["started", "failed"]
+    assert "chain db gone" in recorder.bodies[1]["error"]
+    db.close()
+
+
+def test_cross_flow_ping_pong_stops_after_three_hops(recorder, session_factory, caplog):
+    from gluesync_scheduler.services.trigger_flow_service import TriggerFlowService
+    db = session_factory()
+    flow_a = make_flow(db, name="restart on stop", platform_event="gluesync.pipeline.stopped")
+    flow_b = make_flow(db, name="stop on start", platform_event="gluesync.pipeline.started")
+    fired = []
+
+    async def fake_flow(flow_id, events, source="manual", event_payload=None):
+        fired.append((flow_id, run_context.current().run_id))
+        return True
+
+    def event_of(run_id, event_id):
+        payload = {"id": event_id, "type": "gluesync.pipeline.stopped"}
+        if run_id:
+            payload["initiator"] = {"kind": "chronos", "via": {"trigger": "platform_event", "runId": run_id}}
+        return payload
+
+    with patch("gluesync_scheduler.services.trigger_flow_service.chain_execution_service.execute_trigger_flow",
+               side_effect=fake_flow), caplog.at_level(logging.WARNING):
+        asyncio.run(TriggerFlowService(db).fire(flow_a.id, source="platform_event", event_payload=event_of(None, "e0")))
+        for hop in range(1, 6):
+            flow = flow_b if hop % 2 else flow_a
+            previous_run = fired[-1][1]
+            asyncio.run(TriggerFlowService(db).fire(flow.id, source="platform_event",
+                                                    event_payload=event_of(previous_run, f"e{hop}")))
+    assert len(fired) == 4  # the first run plus hops 1, 2 and 3; hop 4 is refused
+    assert "hop 4" in caplog.text
+    db.close()
+
+
+def test_unrelated_event_still_fires_and_unknown_runs_count_as_one_hop(recorder, session_factory):
+    from gluesync_scheduler.services.trigger_flow_service import TriggerFlowService
+    db = session_factory()
+    flow = make_flow(db, name="on stop", platform_event="gluesync.pipeline.stopped")
+    with patch("gluesync_scheduler.services.trigger_flow_service.chain_execution_service.execute_trigger_flow",
+               AsyncMock(return_value=True)) as execute:
+        asyncio.run(TriggerFlowService(db).fire(flow.id, source="platform_event",
+                                                event_payload={"id": "x1", "type": "gluesync.pipeline.stopped"}))
+    execute.assert_awaited_once()
+    assert run_events.causation_depth({"initiator": {"via": {"runId": "never-seen"}}}) == 1
+    assert run_events.causation_depth(None) == 0
+    run_events.remember_run_depth("old", 3, now=0.0)
+    assert run_events.causation_depth({"initiator": {"via": {"runId": "old"}}}, now=4000.0) == 1
+    db.close()
+
+
+@pytest.mark.parametrize("result, accepted", [
+    ({"outcome": "answered", "status_code": 202, "message": ""}, True),
+    ({"outcome": "answered", "status_code": 200, "message": "", "recognised": True}, True),
+    ({"outcome": "answered", "status_code": 200, "message": "<html>", "recognised": False}, False),
+])
+def test_two_hundred_without_a_run_events_reply_is_an_older_hub(enabled, result, accepted):
+    reporter = RunEventReporter(post=lambda b, t: result)
+    reporter.report(body())
+    reporter.flush()
+    assert reporter.backing_off() is (not accepted)
+    reporter.shutdown()
+
+
+def test_run_event_reply_detection(hub_client):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+    prepared = ("https://hub/api/modules/chronos/run-events", {}, True)
+    html = SimpleNamespace(status_code=200, text="<html></html>", headers={"Content-Type": "text/html"}, json=lambda: None)
+    reply = SimpleNamespace(status_code=200, text="{}", headers={"Content-Type": "application/json"},
+                            json=lambda: {"duplicate": True})
+    with patch.object(CoreHubClient, "_prepare_request", return_value=prepared), \
+            patch.object(CoreHubClient, "_do_request", side_effect=[html, reply]):
+        first = hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
+        second = hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
+    assert first["recognised"] is False
+    assert second["recognised"] is True

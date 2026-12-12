@@ -381,6 +381,11 @@ class TriggerFlowService:
                     source=source,
                     event_payload=event_payload,
                 )
+        except asyncio.CancelledError:
+            # Cancelled (the caller's timeout): the run did not finish here, its commands may still apply
+            run_events.report_finished(run, False, timer.elapsed_ms(), "Trigger flow cancelled before it finished",
+                                       may_still_apply=True)
+            raise
         except Exception as exc:
             run_events.report_finished(run, False, timer.elapsed_ms(), str(exc))
             logger.exception("TriggerFlow %d raised an unhandled exception: %s", flow_id, exc)
@@ -420,17 +425,23 @@ class TriggerFlowService:
         skip_reason = run_events.platform_event_skip_reason(flow_id, event_payload)
         if skip_reason:
             logger.info("TriggerFlow %d not fired: %s", flow_id, skip_reason)
-        return bool(skip_reason)
+            return True
+        loop_reason = run_events.causation_depth_skip_reason(event_payload)
+        if loop_reason:
+            # Flows starting each other (A stops what B starts...): stop the loop, no Core Hub call
+            logger.warning("TriggerFlow %d not fired: %s", flow_id, loop_reason)
+            return True
+        return False
 
     @staticmethod
     def _report_chain_finished(run, success: bool, timer) -> None:
         """Report the finished run to Core Hub (best effort; never changes the result)."""
         failure_message = None if success else CHAIN_STOPPED_EARLY_MESSAGE
-        reason = None
+        reason, status_code = None, None
         if not success:
-            from gluesync_scheduler.core.play_pause import recent_core_hub_error
-            reason = recent_core_hub_error(run.pipeline_id, timer.wall)
-        run_events.report_finished(run, success, timer.elapsed_ms(), failure_message, reason)
+            from gluesync_scheduler.core.play_pause import recent_core_hub_failure
+            reason, status_code = recent_core_hub_failure(run.pipeline_id, timer.wall)
+        run_events.report_finished(run, success, timer.elapsed_ms(), failure_message, reason, status_code)
 
     def _record_error(self, flow_id: int, message: str) -> None:
         flow = self.db.query(TriggerFlow).filter(TriggerFlow.id == flow_id).first()

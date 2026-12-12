@@ -141,6 +141,8 @@ def corehub_retry_delays() -> List[float]:
 # (406 "pipeline in maintenance", ...) instead of only a generic "Failed to ...".
 _recent_hub_errors: Dict[str, tuple] = {}
 _recent_hub_errors_lock = threading.Lock()
+
+
 def _in_executor(loop, func, *args):
     """loop.run_in_executor that keeps the caller's context: the run initiator of GS-1495 rides on it."""
     return loop.run_in_executor(None, run_context.bound(func, *args))
@@ -155,7 +157,7 @@ def _remember_hub_error(url: str, status_code: int, reason: str) -> None:
         return
     text = f"Core Hub answered {status_code}: {str(reason).strip()[:300]}"
     with _recent_hub_errors_lock:
-        _recent_hub_errors[match.group(1)] = (time.time(), text)
+        _recent_hub_errors[match.group(1)] = (time.time(), text, status_code)
 
 
 def recent_core_hub_error(pipeline_id: Optional[str], since: float) -> Optional[str]:
@@ -167,6 +169,29 @@ def recent_core_hub_error(pipeline_id: Optional[str], since: float) -> Optional[
     if entry and entry[0] >= since:
         return entry[1]
     return None
+
+
+def recent_core_hub_failure(pipeline_id: Optional[str], since: float) -> Tuple[Optional[str], Optional[int]]:
+    """The last Core Hub error for pipeline_id at or after since, as (reason, HTTP status); (None, None) if none."""
+    if not pipeline_id:
+        return None, None
+    with _recent_hub_errors_lock:
+        entry = _recent_hub_errors.get(str(pipeline_id))
+    if entry and entry[0] >= since:
+        return entry[1], entry[2]
+    return None, None
+
+
+def _is_run_event_reply(response) -> bool:
+    """A JSON answer with accepted, duplicate or suppressed: a Core Hub that knows run events (not a UI catch-all)."""
+    headers = getattr(response, "headers", None) or {}
+    if "json" not in str(headers.get("Content-Type") or headers.get("content-type") or "").lower():
+        return False
+    try:
+        data = response.json()
+    except Exception:
+        return False
+    return isinstance(data, dict) and any(key in data for key in ("accepted", "duplicate", "suppressed"))
 
 
 def _extract_error_message(response, default):
@@ -436,7 +461,7 @@ class CoreHubClient:
         return None, False  # Return tuple: (token, from_sdk)
     
     def fetch_core_hub(self, path: str, method: str = 'GET', body: Optional[Dict] = None, params: Optional[Dict] = None, timeout=None, raw: bool = False, headers: Optional[Dict[str, str]] = None,
-                       retry_unavailable: Optional[bool] = None, quiet_statuses: Tuple[int, ...] = ()):
+                       retry_unavailable: Optional[bool] = None):
         """
         Make an HTTP request to the CoreHub API.
 
@@ -450,8 +475,6 @@ class CoreHubClient:
             headers: Optional extra request headers (kept on the 401 retry)
             retry_unavailable: Send again after a 502/503 (CHRONOS_COREHUB_RETRIES); defaults to
                 ``not raw``. Pass False when the caller has its own retry policy.
-            quiet_statuses: Error statuses the caller expects and handles itself: returned
-                as errors without the error log (the run-events probe of an older Core Hub)
 
         Returns:
             Response data as dictionary or None if request failed
@@ -473,7 +496,6 @@ class CoreHubClient:
             "verify": verify,
             "timeout": timeout,
             "raw": raw,
-            "quiet_statuses": quiet_statuses,
         }
 
         if timeout is None:
@@ -510,6 +532,32 @@ class CoreHubClient:
                 "error": "exception",
                 "message": str(e),
             }
+
+    def post_run_event(self, path: str, body: Dict, timeout: float) -> Dict[str, Any]:
+        """POST one run event (GS-1495) without the command machinery: no 401 refresh, no retry, no error log.
+
+        Returns {"outcome": "no_url" | "answered" | "timeout" | "exception", "status_code", "message"};
+        the run event reporter decides what each answer means and how loud to be about it.
+        """
+        prepared = self._prepare_request(path, "POST", body, None)
+        if prepared is None:
+            return {"outcome": "no_url", "status_code": None, "message": "Core Hub URL unknown"}
+        url, request_headers, verify = prepared
+        try:
+            response = self._do_request("POST", url, request_headers, body, None, verify, timeout=timeout)
+        except requests.exceptions.Timeout:
+            return {"outcome": "timeout", "status_code": None, "message": f"no answer within {timeout:.0f} s"}
+        except Exception as exc:
+            return {"outcome": "exception", "status_code": None, "message": str(exc)[:300]}
+        if response is None:
+            return {"outcome": "exception", "status_code": None, "message": "no response"}
+        text = getattr(response, "text", "") or ""
+        return {
+            "outcome": "answered",
+            "status_code": response.status_code,
+            "message": str(_extract_error_message(response, text))[:300],
+            "recognised": _is_run_event_reply(response),
+        }
 
     def _prepare_request(self, path, method, body, params):
         """Resolve URL, token, headers, SSL verify. Return (url, headers, verify) or None on fatal setup."""
@@ -603,13 +651,6 @@ class CoreHubClient:
             return _build_success_response(response)
         if response.status_code == 401:
             return self._handle_unauthorized(response, ctx)
-        if response.status_code in (ctx.get("quiet_statuses") or ()):
-            return {
-                "status": "error",
-                "status_code": response.status_code,
-                "error": "request_failed",
-                "message": response.text,
-            }
         logger.error(
             f"Request failed with status code {response.status_code}: {response.text}"
         )

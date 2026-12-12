@@ -17,6 +17,7 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Optional, Union
 
@@ -24,7 +25,12 @@ logger = logging.getLogger(__name__)
 
 RUN_EVENTS_PATH = "/api/modules/chronos/run-events"
 UNSUPPORTED_STATUSES = (404, 405, 501)
+# The module token or role refused: skipped and backed off like an older Core Hub, never refreshed per event
+REFUSED_STATUSES = (401, 403)
 MAX_PENDING_EVENTS = 500
+MAX_DROPPED_RUNS = 1000
+# Accepted even without a body; any other 2xx must carry accepted, duplicate or suppressed as JSON
+ACCEPTED_STATUSES = (202, 204)
 
 _TRUE_VALUES = ("true", "1", "t", "yes")
 
@@ -57,15 +63,13 @@ def run_events_retry_after_seconds() -> float:
 def _post_to_core_hub(body: Body, timeout: float):
     from gluesync_scheduler.core.play_pause import CoreHubClient
 
-    return CoreHubClient().fetch_core_hub(
-        RUN_EVENTS_PATH,
-        method="POST",
-        body=body,
-        timeout=timeout,
-        raw=True,
-        retry_unavailable=False,
-        quiet_statuses=UNSUPPORTED_STATUSES,
-    )
+    return CoreHubClient().post_run_event(RUN_EVENTS_PATH, body, timeout)
+
+
+def _run_id(body: Optional[Body]) -> Optional[str]:
+    run = (body or {}).get("run") if isinstance(body, dict) else None
+    value = run.get("runId") if isinstance(run, dict) else None
+    return str(value) if value else None
 
 
 class RunEventReporter:
@@ -79,32 +83,64 @@ class RunEventReporter:
         self._idle = threading.Condition(self._lock)
         self._executor: Optional[ThreadPoolExecutor] = None
         self._pending = 0
+        self._stopped = False
         self._unsupported_until = 0.0
         self._unsupported_announced = False
+        # Runs with an event not delivered: their later events are dropped too, so Core Hub never sees half a run
+        self._dropped_runs: "OrderedDict[str, None]" = OrderedDict()
 
     def backing_off(self) -> bool:
         return self._clock() < self._unsupported_until
 
+    def _remember_dropped_locked(self, run_id: Optional[str]) -> None:
+        if run_id is None:
+            return
+        self._dropped_runs[run_id] = None
+        self._dropped_runs.move_to_end(run_id)
+        while len(self._dropped_runs) > MAX_DROPPED_RUNS:
+            self._dropped_runs.popitem(last=False)
+
+    def _remember_dropped(self, run_id: Optional[str]) -> None:
+        with self._lock:
+            self._remember_dropped_locked(run_id)
+
+    def _is_dropped(self, run_id: Optional[str]) -> bool:
+        with self._lock:
+            return run_id is not None and run_id in self._dropped_runs
+
     def report(self, source: BodySource) -> bool:
         """Queue one event; True when queued. Never raises and never waits on Core Hub."""
-        if not run_events_enabled() or self.backing_off():
+        if not run_events_enabled():
             return False
+        run_id = _run_id(source) if isinstance(source, dict) else None
         with self._lock:
-            if self._pending >= MAX_PENDING_EVENTS:
-                logger.warning("Dropping a Chronos run event: %d events already wait for Core Hub", self._pending)
+            if self._stopped:
+                return False
+            if self.backing_off() or self._pending >= MAX_PENDING_EVENTS:
+                if not self.backing_off():
+                    logger.warning("Dropping a Chronos run event: %d events already wait for Core Hub", self._pending)
+                self._remember_dropped_locked(run_id)
+                return False
+            if run_id is not None and run_id in self._dropped_runs:
                 return False
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chronos-run-events")
             self._pending += 1
             executor = self._executor
         try:
-            executor.submit(self._deliver, source)
+            future = executor.submit(self._deliver, source)
         except RuntimeError:
             # The executor was shut down (Chronos is stopping): the event is dropped
             logger.info("Chronos is stopping: run event not sent to Core Hub")
             self._done()
             return False
+        future.add_done_callback(self._on_future_done)
         return True
+
+    def _on_future_done(self, future) -> None:
+        # A queued event cancelled by shutdown never ran _deliver: count it as handled
+        if future.cancelled():
+            self._done()
 
     def _done(self) -> None:
         with self._lock:
@@ -113,42 +149,82 @@ class RunEventReporter:
                 self._idle.notify_all()
 
     def _deliver(self, source: BodySource) -> None:
+        run_id = None
         try:
             if self.backing_off():
                 return
             body = source() if callable(source) else source
             if not body:
                 return
+            run_id = _run_id(body)
+            if self.backing_off() or self._is_dropped(run_id):
+                self._remember_dropped(run_id)
+                return
             self._handle_result(body, self._post(body, run_events_timeout_seconds()))
         except Exception:
+            self._remember_dropped(run_id)
             logger.exception("Could not send a Chronos run event to Core Hub")
         finally:
             self._done()
 
     def _handle_result(self, body: Body, result) -> None:
+        result = result if isinstance(result, dict) else {}
         event = body.get("event")
-        run_id = (body.get("run") or {}).get("runId")
-        if result is None:
+        run_id = _run_id(body)
+        status_code = result.get("status_code")
+        if self._accepted(result):
+            if self._unsupported_announced:
+                logger.info("Core Hub accepts Chronos run events again")
+                self._unsupported_announced = False
+            logger.debug("Run event %s of run %s sent to Core Hub", event, run_id)
+            return
+        self._remember_dropped(run_id)
+        if result.get("outcome") == "answered" and (
+                status_code in UNSUPPORTED_STATUSES + REFUSED_STATUSES or self._is_success(status_code)):
+            # A 2xx that is not a run-events reply (HTML from a UI catch-all) is an older Core Hub too
+            self._mark_unsupported(status_code)
+            return
+        self._log_not_sent(event, run_id, result)
+
+    @staticmethod
+    def _is_success(status_code) -> bool:
+        return isinstance(status_code, int) and 200 <= status_code < 300
+
+    @classmethod
+    def _accepted(cls, result: Dict[str, Any]) -> bool:
+        """202/204 is an accept even with an empty body; any other 2xx must be a JSON run-events reply."""
+        if result.get("outcome") != "answered" or not cls._is_success(result.get("status_code")):
+            return False
+        return result.get("status_code") in ACCEPTED_STATUSES or bool(result.get("recognised"))
+
+    @staticmethod
+    def _log_not_sent(event, run_id, result: Dict[str, Any]) -> None:
+        outcome = result.get("outcome")
+        message = str(result.get("message") or "")[:300]
+        if outcome == "timeout":
+            logger.warning("Run event %s of run %s not confirmed: Core Hub did not answer in time (%s)",
+                           event, run_id, message)
+        elif outcome == "answered":
+            logger.warning("Core Hub refused run event %s of run %s (HTTP %s): %s",
+                           event, run_id, result.get("status_code"), message)
+        elif outcome == "exception":
+            logger.warning("Run event %s of run %s not sent: %s", event, run_id, message)
+        else:
             logger.warning("Run event %s of run %s not sent: Core Hub URL unknown", event, run_id)
-            return
-        if isinstance(result, dict) and result.get("status") == "error":
-            status_code = result.get("status_code")
-            if status_code in UNSUPPORTED_STATUSES:
-                self._mark_unsupported(status_code)
-                return
-            message = str(result.get("message") or "")[:300]
-            logger.warning(
-                "Core Hub refused run event %s of run %s (HTTP %s): %s", event, run_id, status_code, message
-            )
-            return
-        if self._unsupported_announced:
-            logger.info("Core Hub accepts Chronos run events again")
-            self._unsupported_announced = False
-        logger.debug("Run event %s of run %s sent to Core Hub", event, run_id)
 
     def _mark_unsupported(self, status_code) -> None:
         retry_after = run_events_retry_after_seconds()
         self._unsupported_until = self._clock() + retry_after
+        if status_code in REFUSED_STATUSES:
+            # Once per back-off window: the module token or its role is not accepted for run events
+            logger.warning(
+                "Core Hub refused Chronos run events (HTTP %s): check the Chronos module token and role; "
+                "Chronos runs go on without run events, next try in %.0f s",
+                status_code,
+                retry_after,
+            )
+            self._unsupported_announced = True
+            return
         if not self._unsupported_announced:
             logger.info(
                 "Core Hub has no run-events endpoint (HTTP %s; older than 2.3.4): "
@@ -170,8 +246,9 @@ class RunEventReporter:
         return True
 
     def shutdown(self) -> None:
-        """Drop what is still queued and let the thread end; called when Chronos stops."""
+        """Stop for good: refuse new events, drop what is still queued and let the thread end."""
         with self._lock:
+            self._stopped = True
             executor, self._executor = self._executor, None
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)

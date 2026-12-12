@@ -1162,19 +1162,22 @@ class JobService:
             run_events.report_missed(ctx, ctx.catch_up_due_at, datetime.now(timezone.utc), True)
         run_events.report_started(ctx)
         try:
-            result = self._run_loaded_job(job, job_id, manual)
+            result = self._run_loaded_job(
+                job, job_id, manual,
+                on_chain_done=lambda chain, error: run_events.report_chain_finished(ctx, timer, chain, error),
+            )
         except HTTPException as e:
             run_events.report_finished(ctx, False, timer.elapsed_ms(), str(e.detail))
             raise
-        success = bool(result.get("success"))
-        reason = None
-        if not success:
-            from gluesync_scheduler.core.play_pause import recent_core_hub_error
-            reason = recent_core_hub_error(job.pipeline_id, timer.wall)
-        run_events.report_finished(ctx, success, timer.elapsed_ms(), result.get("message"), reason)
+        if result.get("success"):
+            # The chained events run in the background as part of this run: the chain thread reports its end
+            return result
+        from gluesync_scheduler.core.play_pause import recent_core_hub_failure
+        reason, status_code = recent_core_hub_failure(job.pipeline_id, timer.wall)
+        run_events.report_finished(ctx, False, timer.elapsed_ms(), result.get("message"), reason, status_code)
         return result
 
-    def _run_loaded_job(self, job: ScheduledJob, job_id: int, manual: bool) -> dict:
+    def _run_loaded_job(self, job: ScheduledJob, job_id: int, manual: bool, on_chain_done=None) -> dict:
         """Run a job read from the database and record its outcome on it."""
         # Log complete job details from database for debugging
         logger.info(f"=== JOB EXECUTION DEBUG FOR JOB {job_id} ===")
@@ -1234,7 +1237,7 @@ class JobService:
 
             # Fire chained events in the background (non-blocking)
             if success:
-                self._start_chain_thread(job_id)
+                self._start_chain_thread(job_id, on_chain_done)
 
             # Return an extremely minimal response structure to avoid any possible recursion
             # Only use primitive types (strings, numbers, booleans)
@@ -1260,15 +1263,18 @@ class JobService:
             job.last_successful_run = now
             job.last_error_message = None
             job.last_run_error_time = None
-            logger.info(f"Job {job_id} executed successfully: {message}")
+            logger.info("Job %s executed successfully: %s", job_id, message)
         else:
             job.last_error_message = message
             job.last_run_error_time = now
-            logger.error(f"Job {job_id} execution failed: {message}")
+            logger.error("Job %s execution failed: %s", job_id, message)
 
     @staticmethod
-    def _start_chain_thread(job_id: int) -> None:
-        """Fire the chained events of job_id in the background, as part of the same run (GS-1495)."""
+    def _start_chain_thread(job_id: int, on_done=None) -> None:
+        """Fire the chained events of job_id in the background, as part of the same run (GS-1495).
+
+        on_done(chain_result, error) is called once the chain is over (the run's completed or failed event).
+        """
         import threading
         import asyncio as _asyncio
         from gluesync_scheduler.services.chain_execution_service import chain_execution_service
@@ -1276,14 +1282,20 @@ class JobService:
 
         def _run_chain(parent_job_id: int):
             chain_db = SessionLocal()
+            chain_result, error = None, None
             try:
                 parent = chain_db.query(ScheduledJob).filter(
                     ScheduledJob.id == parent_job_id
                 ).first()
                 if parent:
-                    _asyncio.run(chain_execution_service.execute_chain(parent, chain_db))
+                    chain_result = _asyncio.run(chain_execution_service.execute_chain(parent, chain_db))
+            except Exception as exc:
+                error = exc
+                logger.exception("Chained events of job %s failed", parent_job_id)
             finally:
                 chain_db.close()
+                if on_done is not None:
+                    on_done(chain_result, error)
 
         parent_run = run_context.current()
         t = threading.Thread(
