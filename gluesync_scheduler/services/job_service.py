@@ -1251,7 +1251,7 @@ class JobService:
             }
         except Exception as e:
             self.db.rollback()
-            logger.error("Error running job: %s", e)
+            logger.exception("Error running job")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Error running job: {str(e)}"
