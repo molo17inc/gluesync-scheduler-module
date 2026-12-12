@@ -55,6 +55,10 @@ from gluesync_scheduler.services.origin_routing import (
     normalize_routing,
 )
 
+class FireSkipped(str):
+    """The second value of fire() when the flow was deliberately not run (a loop guard): the reason."""
+
+
 CHAIN_STOPPED_EARLY_MESSAGE = "Chain stopped early — one or more sync events failed or timed out"
 
 logger = logging.getLogger(__name__)
@@ -350,8 +354,10 @@ class TriggerFlowService:
             .all()
         )
 
-        if self._skipped_by_loop_guard(flow_id, source, event_payload):
-            return True, ""
+        skip_reason = self._loop_guard_reason(flow_id, source, event_payload)
+        if skip_reason:
+            self._record_execution_log(flow_id, "skipped", source, skip_reason, datetime.now(tz=timezone.utc).timestamp())
+            return True, FireSkipped(skip_reason)
 
         routing = flow.routing or ROUTING_BROADCAST
         if source == "platform_event":
@@ -418,20 +424,22 @@ class TriggerFlowService:
         return success, "" if success else "Chain stopped early"
 
     @staticmethod
-    def _skipped_by_loop_guard(flow_id: int, source: str, event_payload: Optional[Dict[str, Any]]) -> bool:
-        """Loop guard (GS-1495): Chronos's own events, and events this flow caused, never fire it."""
+    def _loop_guard_reason(flow_id: int, source: str, event_payload: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Loop guard (GS-1495): why this platform event must not fire the flow, else None.
+
+        Chronos's own events and events this flow caused never fire it; a chain of flows starting each
+        other (A stops what B starts...) stops after the causation cap, with no Core Hub call.
+        """
         if source != "platform_event":
-            return False
+            return None
         skip_reason = run_events.platform_event_skip_reason(flow_id, event_payload)
         if skip_reason:
             logger.info("TriggerFlow %d not fired: %s", flow_id, skip_reason)
-            return True
+            return skip_reason
         loop_reason = run_events.causation_depth_skip_reason(event_payload)
         if loop_reason:
-            # Flows starting each other (A stops what B starts...): stop the loop, no Core Hub call
             logger.warning("TriggerFlow %d not fired: %s", flow_id, loop_reason)
-            return True
-        return False
+        return loop_reason
 
     @staticmethod
     def _report_chain_finished(run, success: bool, timer) -> None:

@@ -194,29 +194,73 @@ def test_core_hub_call_carries_the_run_headers(hub_client):
         assert "X-Gluesync-Initiator-Type" not in sent
 
 
+HUB_REPLY = {"Content-Type": "application/json"}
+
+
+def hub_response(status_code, text="", headers=None, data=None):
+    return SimpleNamespace(status_code=status_code, text=text, headers=headers or {}, json=lambda: data)
+
+
 def test_post_run_event_skips_the_command_machinery(caplog, hub_client):
     import requests
     from gluesync_scheduler.core.play_pause import CoreHubClient
-    client = hub_client
-    prepared = ("https://hub/api/modules/chronos/run-events", {}, True)
-    empty_accept = SimpleNamespace(status_code=202, text="", headers={}, json=lambda: None)
-    unauthorized = SimpleNamespace(status_code=401, text="Unauthorized", headers={}, json=lambda: {"message": "bad token"})
-    with patch.object(CoreHubClient, "_prepare_request", return_value=prepared), \
-            patch.object(CoreHubClient, "_handle_unauthorized") as refresh, \
-            patch.object(CoreHubClient, "_do_request", side_effect=[empty_accept, unauthorized, requests.exceptions.Timeout()]):
-        with caplog.at_level(logging.ERROR):
-            accepted = client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
-            refused = client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
-            timed_out = client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
+    empty_accept = hub_response(202)
+    refused = hub_response(403, "Forbidden", data={"message": "wrong role"})
+    with patch.object(CoreHubClient, "_get_current_corehub_url", return_value="https://hub"), \
+            patch.object(CoreHubClient, "_peek_token", return_value="tok"), \
+            patch.object(CoreHubClient, "_prepare_request", side_effect=AssertionError("command path")), \
+            patch.object(CoreHubClient, "_acquire_token", side_effect=AssertionError("token path")), \
+            patch.object(CoreHubClient, "_handle_unauthorized", side_effect=AssertionError("refresh")), \
+            patch.object(CoreHubClient, "_do_request", side_effect=[empty_accept, refused, requests.exceptions.Timeout()]) as send:
+        with caplog.at_level(logging.INFO):
+            accepted = hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
+            forbidden = hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
+            timed_out = hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
     assert accepted == {"outcome": "answered", "status_code": 202, "message": "", "recognised": False}
-    assert refused["status_code"] == 401
-    assert refused["message"] == "bad token"
-    refresh.assert_not_called()
+    assert forbidden["status_code"] == 403
+    assert forbidden["message"] == "wrong role"
     assert timed_out["outcome"] == "timeout"
     assert "may still be applied" not in timed_out["message"]
+    assert send.call_args_list[0].args[2]["Authorization"] == "Bearer tok"
     assert caplog.records == []
-    with patch.object(CoreHubClient, "_prepare_request", return_value=None):
-        assert client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)["outcome"] == "no_url"
+
+
+def test_post_run_event_without_url_or_token(hub_client):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+    with patch.object(CoreHubClient, "_get_current_corehub_url", return_value=None):
+        assert hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)["outcome"] == "no_url"
+    with patch.object(CoreHubClient, "_get_current_corehub_url", return_value="https://hub"), \
+            patch.object(CoreHubClient, "_peek_token", return_value=None):
+        assert hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)["outcome"] == "no_token"
+
+
+def test_peek_token_is_quiet_and_never_reinitialises(hub_client, caplog):
+    from gluesync_scheduler.core import play_pause
+    sdk = SimpleNamespace(is_initialized=True, token="abc", initialize=MagicMock())
+    with patch.object(play_pause, "gluesync_sdk_client", sdk), caplog.at_level(logging.DEBUG):
+        assert hub_client._peek_token() == "abc"
+        sdk.is_initialized = False
+        assert hub_client._peek_token() is None
+    sdk.initialize.assert_not_called()
+    assert caplog.records == []
+
+
+def test_post_run_event_retries_a_401_once_with_a_changed_token(hub_client):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+    unauthorized = hub_response(401, "Unauthorized")
+    accepted = hub_response(202)
+    with patch.object(CoreHubClient, "_get_current_corehub_url", return_value="https://hub"), \
+            patch.object(CoreHubClient, "_peek_token", side_effect=["old", "new"]), \
+            patch.object(CoreHubClient, "_do_request", side_effect=[unauthorized, accepted]) as send:
+        result = hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
+    assert result["status_code"] == 202
+    assert send.call_args_list[1].args[2]["Authorization"] == "Bearer new"
+    with patch.object(CoreHubClient, "_get_current_corehub_url", return_value="https://hub"), \
+            patch.object(CoreHubClient, "_peek_token", return_value="same"), \
+            patch.object(CoreHubClient, "_do_request", side_effect=[unauthorized]) as send_once:
+        result = hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
+    assert result["status_code"] == 401
+    assert send_once.call_count == 1
 
 
 def test_pipeline_manager_executor_keeps_the_run():
@@ -334,21 +378,39 @@ def test_timeout_or_refusal_never_backs_off_nor_raises(enabled, caplog):
     reporter.shutdown()
 
 
-@pytest.mark.parametrize("status_code", [401, 403])
-def test_refused_token_backs_off_with_one_warning_per_window(enabled, caplog, status_code):
+@pytest.mark.parametrize("status_code, window", [(401, 60), (403, 600)])
+def test_refused_token_backs_off_with_one_warning_per_window(enabled, caplog, status_code, window):
     clock = Clock()
     post = MagicMock(return_value=answered(status_code, "Forbidden"))
     reporter = RunEventReporter(post=post, clock=clock)
     with caplog.at_level(logging.INFO, logger="gluesync_scheduler.core.run_reporter"):
         reporter.report(body(run_id="a"))
         reporter.flush()
+        clock.now += window - 1
         assert reporter.report(body(run_id="b")) is False
-        clock.now += 601
+        clock.now += 2
         reporter.report(body(run_id="c"))
         reporter.flush()
     assert post.call_count == 2
     assert caplog.text.count("refused Chronos run events") == 2
     assert max(r.levelno for r in caplog.records) == logging.WARNING
+    reporter.shutdown()
+
+
+@pytest.mark.parametrize("outcome", ["no_url", "no_token"])
+def test_missing_url_or_token_is_warned_once_per_window(enabled, caplog, outcome):
+    clock = Clock()
+    post = MagicMock(return_value={"outcome": outcome, "status_code": None, "message": "not yet"})
+    reporter = RunEventReporter(post=post, clock=clock)
+    with caplog.at_level(logging.INFO, logger="gluesync_scheduler.core.run_reporter"):
+        for run_id in ("a", "b", "c"):
+            reporter.report(body(run_id=run_id))
+        reporter.flush()
+        clock.now += 601
+        reporter.report(body(run_id="d"))
+        reporter.flush()
+    assert caplog.text.count("Run events not sent") == 2
+    assert not reporter.backing_off()
     reporter.shutdown()
 
 
@@ -464,6 +526,9 @@ def test_failed_run_reports_core_hub_status_and_may_still_apply(recorder):
     assert out["durationMs"] == 1200
     assert out["mayStillApply"] is True
     assert out["coreHubStatus"] == 504
+    run_events.report_finished(schedule_ctx(), False, 5, "The command may still be applied by Core Hub")
+    assert recorder.bodies[-1]["mayStillApply"] is False  # from the stored status, not from the text
+    recorder.bodies.pop()
     run_events.report_finished(schedule_ctx(), False, 5, "Core Hub answered HTTP 406: maintenance")
     assert "coreHubStatus" not in recorder.bodies[1]  # only from the structured status, never parsed from text
     assert recorder.bodies[1]["mayStillApply"] is False
@@ -471,6 +536,29 @@ def test_failed_run_reports_core_hub_status_and_may_still_apply(recorder):
     run_events.report_finished(schedule_ctx(), True, 7)
     assert recorder.bodies[2]["event"] == "completed"
     assert "error" not in recorder.bodies[2]
+
+
+def test_trigger_flow_hitting_a_504_may_still_apply(recorder, session_factory):
+    from gluesync_scheduler.services.trigger_flow_service import TriggerFlowService
+    db = session_factory()
+    flow = make_flow(db, name="slow hub", platform_event=None)
+    with patch("gluesync_scheduler.services.trigger_flow_service.chain_execution_service.execute_trigger_flow", AsyncMock(return_value=False)), \
+            patch("gluesync_scheduler.core.play_pause.recent_core_hub_failure",
+                  return_value=("Core Hub answered 504: timed out", 504)):
+        asyncio.run(TriggerFlowService(db).fire(flow.id, source="webhook"))
+    assert recorder.bodies[1]["coreHubStatus"] == 504
+    assert recorder.bodies[1]["mayStillApply"] is True
+    db.close()
+
+
+def test_a_remembered_timeout_is_a_504_for_the_run(recorder):
+    from gluesync_scheduler.core import play_pause
+    import time as _time
+    before = _time.time() - 1
+    play_pause._remember_hub_error("https://hub/pipelines/p9/commands/sync/start", 504, "timed out")
+    assert play_pause.recent_core_hub_failure("p9", before) == ("Core Hub answered 504: timed out", 504)
+    assert play_pause.recent_core_hub_failure("p9", _time.time() + 5) == (None, None)
+    assert play_pause.recent_core_hub_failure(None, before) == (None, None)
 
 
 def test_reasons_are_short_and_redacted(recorder):
@@ -488,6 +576,23 @@ def test_reasons_are_short_and_redacted(recorder):
     assert out["coreHubReason"] == "api_key=[redacted] refused"
     assert run_events.short_reason("password: hunter2 ok") == "password: [redacted] ok"
     assert run_events.short_reason(None) is None
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("password: hunter2 ok", "password: [redacted] ok"),
+    ("token=abc123 and more", "token=[redacted] and more"),
+    ("X-Trigger-Token: s3cr3t-value", "X-Trigger-Token: [redacted]"),
+    ("Authorization: Bearer abc.def-123", "Authorization: Bearer [redacted]"),
+    ("Authorization: Basic dXNlcjpwYXNz", "Authorization: Basic [redacted]"),
+    ("see https://admin:pa55w0rd@hub.local/api now", "see https://[redacted]@hub.local/api now"),
+    ("jdbc login scott/tiger@orcl failed", "jdbc login [redacted]@orcl failed"),
+    ('{"password": "hunter2", "user": "bob"}', '{"password": "[redacted]", "user": "bob"}'),
+    ("api_key=AKIA123 refused", "api_key=[redacted] refused"),
+    ("monkey: banana", "monkey: banana"),
+    ("passenger: Ana, keyboard=us", "passenger: Ana, keyboard=us"),
+])
+def test_short_reason_masks_secrets_and_nothing_else(raw, expected):
+    assert run_events.short_reason(raw) == expected
 
 
 def test_cancelled_trigger_run_is_reported_failed_and_reraised(recorder, session_factory):
@@ -856,13 +961,100 @@ def test_two_hundred_without_a_run_events_reply_is_an_older_hub(enabled, result,
 
 def test_run_event_reply_detection(hub_client):
     from gluesync_scheduler.core.play_pause import CoreHubClient
-    prepared = ("https://hub/api/modules/chronos/run-events", {}, True)
     html = SimpleNamespace(status_code=200, text="<html></html>", headers={"Content-Type": "text/html"}, json=lambda: None)
     reply = SimpleNamespace(status_code=200, text="{}", headers={"Content-Type": "application/json"},
                             json=lambda: {"duplicate": True})
-    with patch.object(CoreHubClient, "_prepare_request", return_value=prepared), \
+    with patch.object(CoreHubClient, "_get_current_corehub_url", return_value="https://hub"), \
+            patch.object(CoreHubClient, "_peek_token", return_value="tok"), \
             patch.object(CoreHubClient, "_do_request", side_effect=[html, reply]):
         first = hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
         second = hub_client.post_run_event(run_reporter.RUN_EVENTS_PATH, {}, 3.0)
     assert first["recognised"] is False
     assert second["recognised"] is True
+
+
+def test_chronos_event_check_lives_in_core_and_models_do_not_import_services():
+    assert run_context.is_chronos_platform_event("gluesync.chronos.run.failed")
+    assert run_context.is_chronos_platform_event("CHRONOS_RUN_STARTED")
+    assert not run_context.is_chronos_platform_event("gluesync.entity.cdc.stopped")
+    import gluesync_scheduler.models.trigger_schemas as schemas
+    assert schemas.is_chronos_platform_event is run_context.is_chronos_platform_event
+
+
+def test_loop_guard_skip_is_a_distinct_result_with_a_log_row(recorder, session_factory):
+    from gluesync_scheduler.services.trigger_flow_service import FireSkipped, TriggerFlowService
+    db = session_factory()
+    flow = make_flow(db, name="never", platform_event="gluesync.pipeline.stopped")
+    ok, reason = asyncio.run(TriggerFlowService(db).fire(
+        flow.id, source="platform_event", event_payload={"type": "gluesync.chronos.run.failed"}))
+    assert ok is True
+    assert isinstance(reason, FireSkipped)
+    assert "Chronos event" in reason
+    logs = TriggerFlowService(db).get_execution_logs(flow.id)
+    assert [(row.status, row.source) for row in logs] == [("skipped", "platform_event")]
+    assert logs[0].error_message == str(reason)
+    assert recorder.bodies == []
+    db.close()
+
+
+def test_wait_true_answers_skipped_not_completed(session_factory):
+    import json as _json
+    from gluesync_scheduler.api import trigger_router
+    from gluesync_scheduler.services.trigger_flow_service import FireSkipped
+    svc = MagicMock()
+    svc.fire = AsyncMock(return_value=(True, FireSkipped("hop 4")))
+    flow = SimpleNamespace(name="loop")
+    response = asyncio.run(trigger_router._execute_trigger_flow(
+        svc=svc, flow=flow, flow_id=1, source="platform_event", event_payload={}, events_count=1,
+        wait=True, wait_timeout_seconds=5))
+    payload = _json.loads(response.body)
+    assert payload["status"] == "skipped"
+    assert "hop 4" in payload["message"]
+
+
+def test_async_chain_failures_count_toward_the_outcome():
+    from gluesync_scheduler.services.chain_execution_service import ChainExecutionService
+    service = ChainExecutionService()
+
+    async def failing():
+        return False
+
+    async def raising():
+        raise RuntimeError("cdc start refused")
+
+    async def fine():
+        return True
+
+    async def run():
+        pending = [asyncio.ensure_future(c()) for c in (failing, raising, fine)]
+        return await service._finish_async(pending)
+
+    failures = asyncio.run(run())
+    assert len(failures) == 2
+    assert any("cdc start refused" in f for f in failures)
+    assert asyncio.run(service._finish_async([])) == []
+
+
+def test_async_action_failure_fails_the_flow_and_the_chain():
+    from gluesync_scheduler.services.chain_execution_service import ChainExecutionService
+    service = ChainExecutionService()
+    snapshot = SimpleNamespace(position=0, task_type="snapshot", execution_mode=ExecutionMode.SYNC, pipeline_id="p1")
+    cdc = SimpleNamespace(position=1, task_type="cdc", execution_mode=ExecutionMode.ASYNC, pipeline_id="p1")
+
+    async def outcomes(event):
+        return event.execution_mode == ExecutionMode.SYNC
+
+    with patch.object(service, "_execute_event", side_effect=outcomes):
+        assert asyncio.run(service._run_executable_list([snapshot, cdc])) is False
+    with patch.object(service, "_execute_event", AsyncMock(return_value=True)):
+        assert asyncio.run(service._run_executable_list([snapshot, cdc])) is True
+
+    job = SimpleNamespace(task_type="snapshot")
+    errors = []
+
+    async def failed_step(event, db):
+        return False
+
+    with patch.object(service, "_measured_async_step", side_effect=failed_step):
+        asyncio.run(service._run_chained_events(job, [cdc], None, errors))
+    assert errors == ["An async event failed or timed out"]

@@ -175,3 +175,18 @@ def context_from_headers(headers: Mapping[str, str]) -> Optional[RunContext]:
         trigger_id=trigger_id,
         trigger_name=unquote(trigger_name) if trigger_name else None,
     )
+
+
+CHRONOS_EVENT_TYPE_PREFIX = "gluesync.chronos."
+# Core Hub's enum name of the same types (NotificationEventType), as platform_event stores them
+CHRONOS_EVENT_NAME_PREFIX = "CHRONOS_"
+
+
+def is_chronos_platform_event(event_type: Optional[str]) -> bool:
+    """True for a Chronos event type, as a CloudEvents type or as Core Hub's enum name."""
+    text = str(event_type or "").strip()
+    return (
+        text.lower().startswith(CHRONOS_EVENT_TYPE_PREFIX)
+        or text.lower() == CHRONOS_EVENT_TYPE_PREFIX.rstrip(".")
+        or text.upper().startswith(CHRONOS_EVENT_NAME_PREFIX)
+    )

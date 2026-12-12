@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, validator
 
 from gluesync_scheduler.models.models import TaskType
-from gluesync_scheduler.services.run_events import is_chronos_platform_event
+from gluesync_scheduler.core.run_context import is_chronos_platform_event
 from gluesync_scheduler.models.schemas import (
     AuditPurgeFieldsMixin,
     AuditPurgeValidatorMixin,
@@ -270,6 +270,7 @@ class FireStatus(str, Enum):
     QUEUED = "queued"
     COMPLETED = "completed"
     FAILED = "failed"
+    SKIPPED = "skipped"
 
 
 class FireResponse(BaseModel):

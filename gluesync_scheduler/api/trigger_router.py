@@ -47,7 +47,7 @@ from gluesync_scheduler.security import (
     require_control,
     require_manage,
 )
-from gluesync_scheduler.services.trigger_flow_service import TriggerFlowService
+from gluesync_scheduler.services.trigger_flow_service import FireSkipped, TriggerFlowService
 from gluesync_scheduler.models.ai_agent_run import MAX_FIRE_BODY_BYTES, parse_capped_json_body
 
 logger = logging.getLogger(__name__)
@@ -103,12 +103,13 @@ async def _execute_trigger_flow(
                 content=response.model_dump(),
             )
 
-        fire_status = FireStatus.COMPLETED if success else FireStatus.FAILED
-        message = (
-            f"TriggerFlow '{flow.name}' completed"
-            if success
-            else f"TriggerFlow '{flow.name}' failed: {error}"
-        )
+        flow_label = f"TriggerFlow '{flow.name}'"
+        if isinstance(error, FireSkipped):
+            fire_status = FireStatus.SKIPPED
+            message = f"{flow_label} skipped: {error}"
+        else:
+            fire_status = FireStatus.COMPLETED if success else FireStatus.FAILED
+            message = f"{flow_label} completed" if success else f"{flow_label} failed: {error}"
         response = FireResponse(
             trigger_flow_id=flow_id,
             triggered_at=triggered_at,
