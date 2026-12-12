@@ -175,7 +175,8 @@ Configure the application using environment variables:
 | `TIMEZONE`                              | Deprecated timezone environment variable for job scheduling. Used only as fallback when `TZ` is not set.                                                                                             | `UTC`                      |
 | `CHRONOS_RUN_EVENTS_ENABLED`            | Report runs to Core Hub as run events (`gluesync.chronos.run.*`). See [Run events and initiator](#run-events-and-initiator-core-hub-234-gs-1495). | `true` |
 | `CHRONOS_RUN_EVENTS_TIMEOUT`            | Seconds Chronos waits for Core Hub to accept one run event | `5` |
-| `CHRONOS_RUN_EVENTS_RETRY_AFTER`        | Seconds before Chronos tries again a Core Hub without the run-events endpoint (404, 405, 501) | `600` |
+| `CHRONOS_RUN_EVENTS_RETRY_AFTER`        | Seconds before Chronos tries again a Core Hub without the run-events endpoint (404, 405, 501), that refused the token role (403) or answered 2xx without a run-events reply | `600` |
+| `CHRONOS_RUN_EVENTS_AUTH_RETRY_AFTER`   | Seconds before Chronos tries again after a 401 when the module token has not changed (a changed token is retried at once) | `60` |
 
 ### Container user
 
@@ -851,16 +852,17 @@ Core Hub can tell a Chronos action from a manual one, and say which schedule or 
   | `X-Gluesync-Chronos-Run-Id` | the run (a UUID) |
 
   The names are percent-encoded UTF-8 (RFC 3986), so non-ASCII names (Japanese, for instance) survive. A header with no value is left out. Core Hub reads them only from the module (`EXTERNAL_MODULE`) and puts them in the `initiator` of its events; an older Core Hub ignores them.
-- **Run events.** Chronos posts each run's `started`, `completed`, `failed` and `missed` to `POST <Core Hub>/api/modules/chronos/run-events` with the module JWT; Core Hub sends them to webhooks and email as `gluesync.chronos.run.*`. Delivery runs on a background thread with a short timeout: it never fails or delays a run. A Core Hub without the endpoint (404, 405 or 501) is logged once at INFO and not asked again for `CHRONOS_RUN_EVENTS_RETRY_AFTER` seconds.
+- **Run events.** Chronos posts each run's `started`, `completed`, `failed` and `missed` to `POST <Core Hub>/api/modules/chronos/run-events` with the module JWT; Core Hub sends them to webhooks and email as `gluesync.chronos.run.*`. Delivery runs on a background thread with a short timeout: it never fails or delays a run. A Core Hub without the endpoint (404, 405 or 501) is logged once at INFO and not asked again for `CHRONOS_RUN_EVENTS_RETRY_AFTER` seconds; a 403 or a 2xx that is not a run-events reply (a UI catch-all) is a WARNING with the same back-off. A 401 makes Chronos re-read the module token and retry once when it changed, otherwise it backs off `CHRONOS_RUN_EVENTS_AUTH_RETRY_AFTER` seconds. Without a token or Core Hub URL the event is dropped, with one WARNING per window. Error text sent in `error` and `coreHubReason` is shortened and masked (passwords, tokens, API keys, Basic and Bearer values, credentials in URLs and `user/pass@db`). A chained event or trigger action started asynchronously counts toward the run outcome: a snapshot followed by an async CDC start that fails reports `failed`.
 - **CLI runs.** `python3 -m gluesync_scheduler.cli.job_runner` (and `run_job.sh`) is a manual and debugging path: production schedules run in the in-memory scheduler of the server, which reports run events. A CLI run sends the initiator headers but no run events.
 - **Missed.** A missed fire replayed at start-up (within the one-hour catch-up window) is reported `missed` with `catchUp: true`, then `started` and `completed` or `failed` under the same run id. A miss older than the window, or a fire APScheduler skipped over an hour late while Chronos ran, is reported `missed` with `catchUp: false` and `ranAt: null`.
-- **Loop guard.** A trigger flow cannot use a Chronos event (`gluesync.chronos.*`, or Core Hub's `CHRONOS_*` name) as its platform event: create and update answer 422. A platform event that still arrives is ignored when it is a Chronos event, or when its `initiator.via.triggerId` is the flow itself.
+- **Loop guard.** A trigger flow cannot use a Chronos event (`gluesync.chronos.*`, or Core Hub's `CHRONOS_*` name) as its platform event: create and update answer 422. A platform event that still arrives is ignored when it is a Chronos event, or when its `initiator.via.triggerId` is the flow itself, or when the chain of flows it came from is already 3 deep (the same cap Core Hub applies). A skipped fire answers status `skipped` to `wait=true` and writes an execution-log row with status `skipped` and the reason.
 
 | Variable | Description | Default |
 |---|---|---|
 | `CHRONOS_RUN_EVENTS_ENABLED` | Report runs to Core Hub as run events. The initiator headers are sent either way | `true` |
 | `CHRONOS_RUN_EVENTS_TIMEOUT` | Seconds Chronos waits for Core Hub to accept one run event | `5` |
-| `CHRONOS_RUN_EVENTS_RETRY_AFTER` | Seconds before Chronos tries again a Core Hub that answered the run-events endpoint with 404, 405 or 501 | `600` |
+| `CHRONOS_RUN_EVENTS_RETRY_AFTER` | Seconds before Chronos tries again a Core Hub that answered the run-events endpoint with 404, 405, 501, 403 or a 2xx that is not a run-events reply | `600` |
+| `CHRONOS_RUN_EVENTS_AUTH_RETRY_AFTER` | Seconds before Chronos tries again after a 401 with an unchanged module token (a changed token is retried at once) | `60` |
 
 ## License
 

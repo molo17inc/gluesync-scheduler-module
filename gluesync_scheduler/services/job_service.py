@@ -1180,21 +1180,21 @@ class JobService:
     def _run_loaded_job(self, job: ScheduledJob, job_id: int, manual: bool, on_chain_done=None) -> dict:
         """Run a job read from the database and record its outcome on it."""
         # Log complete job details from database for debugging
-        logger.info(f"=== JOB EXECUTION DEBUG FOR JOB {job_id} ===")
-        logger.info(f"Job name: {job.name}")
-        logger.info(f"Task type: {job.task_type}")
-        logger.info(f"Pipeline ID: {job.pipeline_id}")
-        logger.info(f"Entity IDs (raw): {repr(job.entity_ids)}")
-        logger.info(f"Group IDs (raw): {repr(job.group_ids)}")
-        logger.info(f"With snapshot: {job.with_snapshot}")
-        logger.info(f"Snapshot write method: {getattr(job, 'snapshot_write_method', 'N/A')}")
-        logger.info(f"=== END JOB DEBUG ===")
+        logger.info("=== JOB EXECUTION DEBUG FOR JOB %s ===", job_id)
+        logger.info("Job name: %s", job.name)
+        logger.info("Task type: %s", job.task_type)
+        logger.info("Pipeline ID: %s", job.pipeline_id)
+        logger.info("Entity IDs (raw): %r", job.entity_ids)
+        logger.info("Group IDs (raw): %r", job.group_ids)
+        logger.info("With snapshot: %s", job.with_snapshot)
+        logger.info("Snapshot write method: %s", getattr(job, "snapshot_write_method", "N/A"))
+        logger.info("=== END JOB DEBUG ===")
         
         # Check for group task types without group_ids
         if job.task_type in [TaskType.GROUP_START, TaskType.GROUP_STOP, TaskType.GROUP_SNAPSHOT]:
             if not job.group_ids or job.group_ids == 'null' or job.group_ids == '[]':
                 error_msg = f"Job {job_id} is configured as {job.task_type} but has no group_ids. Raw value: {repr(job.group_ids)}"
-                logger.error(error_msg)
+                logger.error("%s", error_msg)
                 chronos_metrics.record_job_run(job.task_type, manual, chronos_metrics.OUTCOME_FAILURE, 0.0)
                 return {
                     "success": False,
@@ -1210,7 +1210,7 @@ class JobService:
             job.last_run = now
             
             # Log job execution
-            logger.info(f"Running job {job_id}: {job.name}")
+            logger.info("Running job %s: %s", job_id, job.name)
             
             # Execute the job logic
             started = time.time()
@@ -1251,7 +1251,7 @@ class JobService:
             }
         except Exception as e:
             self.db.rollback()
-            logger.error(f"Error running job: {str(e)}")
+            logger.error("Error running job: %s", e)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Error running job: {str(e)}"

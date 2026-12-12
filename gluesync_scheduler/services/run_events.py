@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from gluesync_scheduler.core import run_context
-from gluesync_scheduler.core.run_context import RunContext
+from gluesync_scheduler.core.run_context import RunContext, is_chronos_platform_event
 from gluesync_scheduler.core.run_reporter import reporter
 
 logger = logging.getLogger(__name__)
@@ -43,18 +43,20 @@ EVENT_MISSED = "missed"
 OUTCOME_SUCCESS = "success"
 OUTCOME_FAILURE = "failure"
 
-CHRONOS_EVENT_TYPE_PREFIX = "gluesync.chronos."
-# Core Hub's enum name of the same types (NotificationEventType), as platform_event stores them
-CHRONOS_EVENT_NAME_PREFIX = "CHRONOS_"
-
 # error and coreHubReason reach external webhooks and email: short, with credentials masked
 _MAX_REASON_LENGTH = 300
+_SECRET_NAME = r"(?:pass(?:word)?|pwd|secret|token|api[_-]?key|authorization)"
 _REDACTIONS = (
-    (re.compile(r"\bBearer\s+\S+", re.IGNORECASE), "Bearer [redacted]"),
     (re.compile(r"\beyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?"), "[redacted]"),
+    (re.compile(r"\bBearer\s+\S+", re.IGNORECASE), "Bearer [redacted]"),
+    (re.compile(r"\bBasic\s+\S+", re.IGNORECASE), "Basic [redacted]"),
+    # user:password@host in a URL, and the Oracle-style user/password@service
+    (re.compile(r"(?<=//)[^\s/:@]+:[^\s/@]+@"), "[redacted]@"),
+    (re.compile(r"\b[\w$#]+/[^\s/@]+@(?=\w)"), "[redacted]@"),
+    # name=value, name: value and "name": "value": only the value is replaced
+    (re.compile(r"\b(" + _SECRET_NAME + r"\b[\"']?\s*[=:]\s*[\"']?)(?!Bearer\b|Basic\b)[^\s\"',;&}]+", re.IGNORECASE),
+     r"\1[redacted]"),
 )
-_SECRET_NAME_PARTS = ("pass", "pwd", "secret", "token", "key")
-_MAY_STILL_APPLY = "may still be applied"
 
 # Trigger flow sources (TriggerFlowService.fire) to the trigger kind of the contract
 _SOURCE_TO_TRIGGER = {
@@ -95,16 +97,6 @@ def _task_type_text(task_type) -> str:
 # ---------------------------------------------------------------------------
 # Loop guard
 # ---------------------------------------------------------------------------
-
-def is_chronos_platform_event(event_type: Optional[str]) -> bool:
-    """True for a Chronos event type, as a CloudEvents type or as Core Hub's enum name."""
-    text = str(event_type or "").strip()
-    return (
-        text.lower().startswith(CHRONOS_EVENT_TYPE_PREFIX)
-        or text.lower() == CHRONOS_EVENT_TYPE_PREFIX.rstrip(".")
-        or text.upper().startswith(CHRONOS_EVENT_NAME_PREFIX)
-    )
-
 
 def _initiator_via(payload: Dict[str, Any]) -> Dict[str, Any]:
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
@@ -284,28 +276,6 @@ def report_started(ctx: RunContext) -> None:
     reporter.report(build_event(EVENT_STARTED, ctx))
 
 
-def _is_secret_name(name: str) -> bool:
-    lowered = name.lower()
-    return any(part in lowered for part in _SECRET_NAME_PARTS)
-
-
-def _mask_secret_values(words: List[str]) -> List[str]:
-    """token=abc, password:abc and "password: abc" keep the name and lose the value."""
-    masked: List[str] = []
-    hide_next = False
-    for word in words:
-        if hide_next:
-            masked.append("[redacted]")
-            hide_next = False
-            continue
-        name, separator, rest = word.partition("=") if "=" in word else word.partition(":")
-        if separator and _is_secret_name(name):
-            hide_next = not rest
-            word = f"{name}{separator}[redacted]" if rest else word
-        masked.append(word)
-    return masked
-
-
 def short_reason(text: Optional[str]) -> Optional[str]:
     """A reason fit for a webhook or an email: token-like values masked, at most 300 characters."""
     if not text:
@@ -313,7 +283,7 @@ def short_reason(text: Optional[str]) -> Optional[str]:
     value = str(text)
     for pattern, replacement in _REDACTIONS:
         value = pattern.sub(replacement, value)
-    value = " ".join(_mask_secret_values(value.split()))
+    value = " ".join(value.split())
     if len(value) > _MAX_REASON_LENGTH:
         value = value[:_MAX_REASON_LENGTH - 1] + "…"
     return value
@@ -323,7 +293,8 @@ def _failure_fields(message: Optional[str], core_hub_reason: Optional[str], core
                     may_still_apply: Optional[bool]) -> Dict[str, Any]:
     text = str(message or "Run failed")
     if may_still_apply is None:
-        may_still_apply = _MAY_STILL_APPLY in text.lower()
+        # A Core Hub timeout (stored as 504): the command may still be applied
+        may_still_apply = core_hub_status == 504
     return {
         "error": short_reason(text),
         "coreHubReason": short_reason(core_hub_reason),

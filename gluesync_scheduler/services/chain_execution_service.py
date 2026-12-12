@@ -456,7 +456,7 @@ class ChainExecutionService:
                     errors.append(err_msg)
                     break
         finally:
-            await self._finish_async(pending)
+            errors.extend(await self._finish_async(pending))
 
     async def _measured_async_step(self, event: ChainedJobEvent, db: Session) -> bool:
         success = False
@@ -473,18 +473,23 @@ class ChainExecutionService:
         return task
 
     @staticmethod
-    async def _finish_async(pending: List["asyncio.Task"]) -> None:
+    async def _finish_async(pending: List["asyncio.Task"]) -> List[str]:
         """Wait for the async events a chain started.
 
         Scheduled jobs run their chain with asyncio.run() on a worker thread, which cancels every
         task still pending when the chain returns: an async event with nothing awaited after it
         was cancelled before it sent its request (sandbox finding trailing-async-chained-event-dropped).
         """
+        failures: List[str] = []
         if not pending:
-            return
+            return failures
         for result in await asyncio.gather(*pending, return_exceptions=True):
             if isinstance(result, BaseException):
                 logger.error("Async chained event failed: %s", result)
+                failures.append(f"An async event failed: {result}")
+            elif not result:
+                failures.append("An async event failed or timed out")
+        return failures
 
     def _persist_chain_errors(self, job: ScheduledJob, db: Session, errors: list) -> None:
         """Persist chain errors onto the parent job so the UI can surface them."""
@@ -597,6 +602,8 @@ class ChainExecutionService:
         events fire one at a time and check the HTTP response only.
         """
         pending: List[asyncio.Task] = []
+        sync_ok = True
+        async_failures: List[str] = []
         try:
             for event in events:
                 logger.info(
@@ -612,10 +619,12 @@ class ChainExecutionService:
                         "Sync event pos=%d failed — stopping chain",
                         event.position,
                     )
-                    return False
-            return True
+                    sync_ok = False
+                    break
         finally:
-            await self._finish_async(pending)
+            async_failures = await self._finish_async(pending)
+        # An async action that failed is a failed flow too (the run is reported failed)
+        return sync_ok and not async_failures
 
     def sync_register_webhooks_for_events(
         self, events: List[ChainedJobEvent], main_job_task_type: TaskType

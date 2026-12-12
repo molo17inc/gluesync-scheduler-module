@@ -285,7 +285,7 @@ class TriggerFlowExecutionLog(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     trigger_flow_id = Column(Integer, ForeignKey("trigger_flows.id", ondelete="CASCADE"), nullable=False, index=True)
-    status = Column(String, nullable=False)  # "success" | "failed" | "queued"
+    status = Column(String, nullable=False)  # "success" | "failed" | "queued" | "skipped"
     source = Column(String, nullable=True)   # "manual" | "platform_event" | "webhook"
     error_message = Column(Text, nullable=True)
     duration_ms = Column(Integer, nullable=True)
