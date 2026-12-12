@@ -50,11 +50,10 @@ CHRONOS_EVENT_NAME_PREFIX = "CHRONOS_"
 # error and coreHubReason reach external webhooks and email: short, with credentials masked
 _MAX_REASON_LENGTH = 300
 _REDACTIONS = (
-    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE), "Bearer [redacted]"),
-    (re.compile(r"""\b(password|passwd|pwd|secret|token|api[_-]?key|key)(["']?\s?[=:]\s?["']?)[^\s"',;&]+""", re.IGNORECASE),
-     r"\1\2[redacted]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?"), "[redacted]"),
+    (re.compile(r"\bBearer\s+\S+", re.IGNORECASE), "Bearer [redacted]"),
+    (re.compile(r"\beyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?"), "[redacted]"),
 )
+_SECRET_NAME_PARTS = ("pass", "pwd", "secret", "token", "key")
 _MAY_STILL_APPLY = "may still be applied"
 
 # Trigger flow sources (TriggerFlowService.fire) to the trigger kind of the contract
@@ -285,6 +284,28 @@ def report_started(ctx: RunContext) -> None:
     reporter.report(build_event(EVENT_STARTED, ctx))
 
 
+def _is_secret_name(name: str) -> bool:
+    lowered = name.lower()
+    return any(part in lowered for part in _SECRET_NAME_PARTS)
+
+
+def _mask_secret_values(words: List[str]) -> List[str]:
+    """token=abc, password:abc and "password: abc" keep the name and lose the value."""
+    masked: List[str] = []
+    hide_next = False
+    for word in words:
+        if hide_next:
+            masked.append("[redacted]")
+            hide_next = False
+            continue
+        name, separator, rest = word.partition("=") if "=" in word else word.partition(":")
+        if separator and _is_secret_name(name):
+            hide_next = not rest
+            word = f"{name}{separator}[redacted]" if rest else word
+        masked.append(word)
+    return masked
+
+
 def short_reason(text: Optional[str]) -> Optional[str]:
     """A reason fit for a webhook or an email: token-like values masked, at most 300 characters."""
     if not text:
@@ -292,7 +313,7 @@ def short_reason(text: Optional[str]) -> Optional[str]:
     value = str(text)
     for pattern, replacement in _REDACTIONS:
         value = pattern.sub(replacement, value)
-    value = " ".join(value.split())
+    value = " ".join(_mask_secret_values(value.split()))
     if len(value) > _MAX_REASON_LENGTH:
         value = value[:_MAX_REASON_LENGTH - 1] + "…"
     return value
