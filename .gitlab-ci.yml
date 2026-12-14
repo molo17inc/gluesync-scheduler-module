@@ -16,6 +16,19 @@
 
 # Copyright (C) 2025 MOLO17. All rights reserved.
 
+workflow:
+  # The runner tag comes from CI_RUNNER_TAG (see the variables below). Pipelines of protected refs, tags and merge
+  # requests from a protected source branch keep the default tag hq-linux-docker; every other branch and merge
+  # request pipeline runs on mac-runner. Every rule keeps the pipeline (when: always), so which pipelines
+  # exist does not change, only the runner tag.
+  rules:
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" || $CI_COMMIT_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^(main|release\/.*)$/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH'
+      variables:
+        CI_RUNNER_TAG: 'mac-runner'
+    - when: always
+
 stages:
   - test
   - build-sonar
@@ -25,9 +38,11 @@ stages:
 
 default:
   tags:
-    - hq-linux-docker
+    - $CI_RUNNER_TAG
 
 variables:
+  # Runner tag of every job: hq-linux-docker by default (also when empty), mac-runner on unprotected refs (workflow:rules).
+  CI_RUNNER_TAG: 'hq-linux-docker'
   DOCKER_TLS_CERTDIR: ""
   PYTEST_ADDOPTS: "--color=yes"
   PIP_INDEX_URL: "https://nexus.hq.molo17.com/repository/pypi-all/simple"
