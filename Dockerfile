@@ -8,7 +8,7 @@
 # To update: bump the digest (crane digest cgr.dev/chainguard/wolfi-base:latest)
 # and/or PYTHON_VERSION, after checking every requirement has manylinux wheels
 # for both amd64 and arm64 on that Python version.
-ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:c2a4815b6ca49b9bbafd451b4bde690d567a86b2b6b54877faac8082a7bc4296
+ARG BASE_IMAGE=cgr.dev/chainguard/wolfi-base:latest@sha256:4e576f566f8cc4dba371eeb9fc83e919c39287a4ef70262ae1ecf02067db224d
 ARG PYTHON_VERSION=3.13
 
 # Build stage
