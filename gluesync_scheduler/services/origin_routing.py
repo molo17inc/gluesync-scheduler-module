@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Origin routing for Chronos platform-event trigger flows.
 
-``routing`` on a trigger flow is ``origin`` (loop-back to ``event.source``)
+``routing`` on a trigger flow is ``origin`` (loop-back to the object the event came
+from: ``eventSource`` / ``data.source`` on the Hub webhook body)
 or ``broadcast`` (fan-out every action on the flow). Omitted / null on old
 rows is broadcast.
 """
@@ -11,7 +12,8 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from functools import partial
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -19,8 +21,10 @@ ROUTING_ORIGIN = "origin"
 ROUTING_BROADCAST = "broadcast"
 VALID_ROUTINGS = frozenset({ROUTING_ORIGIN, ROUTING_BROADCAST})
 
-# Hub will attach event.source {kind, id}. Until that lands, tolerate today's
-# object/entity id fields on the webhook body.
+# The Hub webhook body is a CloudEvents envelope: the top-level `source` is the producer URI
+# ("gluesync") and says nothing about the origin. The origin is published as `eventSource`
+# {kind, id} and again as `data.source`. Older bodies carried `source` {kind, id} or bare
+# object/entity id fields, which are still tolerated.
 _ID_KEYS = (
     "id",
     "entityId",
@@ -74,6 +78,14 @@ _ENTITY_SCOPED_SUBSTRINGS = (
 )
 
 _ENTITY_LIKE_KINDS = frozenset({"entity", "table", "object"})
+
+# Origin keys of an envelope, in the order the Hub resolves them (entity, group, agent, pipeline).
+_ENVELOPE_ID_KINDS = (
+    ("entityId", "entity"),
+    ("groupId", "group"),
+    ("agentId", "agent"),
+    ("pipelineId", "pipeline"),
+)
 
 
 @dataclass(frozen=True)
@@ -147,45 +159,80 @@ def _nested_payload_dicts(root: Dict[str, Any]) -> List[Dict[str, Any]]:
     return containers
 
 
-def _source_from_declared(container: Dict[str, Any]) -> Optional[EventSource]:
-    """Prefer Hub ``source`` {kind, id}; also accept a bare source id string."""
-    source_obj = container.get("source")
-    if isinstance(source_obj, dict):
-        sid, id_key = _id_from_mapping(source_obj)
-        if sid:
-            return EventSource(kind=_kind_from_mapping(source_obj, id_key), id=sid)
-        return None
+def _is_cloud_event(container: Dict[str, Any]) -> bool:
+    """True for the Hub CloudEvents envelope, whose `source`, `id` and `type` are not the origin."""
+    return "specversion" in container
+
+
+def _typed_source(container: Dict[str, Any], key: str) -> Optional[EventSource]:
+    """Read a {kind, id} object stored under `key`."""
+    source_obj = _as_dict(container.get(key))
     if source_obj is None:
         return None
-    sid = _stringify_id(source_obj)
+    sid, id_key = _id_from_mapping(source_obj)
+    if not sid:
+        return None
+    return EventSource(kind=_kind_from_mapping(source_obj, id_key), id=sid)
+
+
+def _bare_source(container: Dict[str, Any]) -> Optional[EventSource]:
+    """Accept a bare source id string, except on a CloudEvents envelope (producer URI)."""
+    if _is_cloud_event(container):
+        return None
+    sid = _stringify_id(container.get("source"))
     if not sid:
         return None
     return EventSource(kind=None, id=sid)
 
 
+def _envelope_ids_source(container: Dict[str, Any]) -> Optional[EventSource]:
+    for key, kind in _ENVELOPE_ID_KINDS:
+        sid = _stringify_id(container.get(key))
+        if sid:
+            return EventSource(kind=kind, id=sid)
+    return None
+
+
 def _source_from_legacy_ids(container: Dict[str, Any]) -> Optional[EventSource]:
+    if _is_cloud_event(container):
+        return _envelope_ids_source(container)
     sid, id_key = _id_from_mapping(container)
     if not sid:
         return None
     return EventSource(kind=_kind_from_mapping(container, id_key), id=sid)
 
 
+def _first_source(
+    containers: List[Dict[str, Any]],
+    resolvers: Iterable[Callable[[Dict[str, Any]], Optional[EventSource]]],
+) -> Optional[EventSource]:
+    """First hit of the first resolver that matches any container (resolver order is priority)."""
+    for resolve in resolvers:
+        for container in containers:
+            found = resolve(container)
+            if found is not None:
+                return found
+    return None
+
+
+_SOURCE_RESOLVERS = (
+    partial(_typed_source, key="eventSource"),
+    partial(_typed_source, key="source"),
+    _bare_source,
+    _source_from_legacy_ids,
+)
+
+
 def extract_event_source(payload: Optional[Dict[str, Any]]) -> Optional[EventSource]:
-    """Read Hub ``event.source {kind, id}`` or fall back to today's id fields."""
+    """Read the origin of a platform event from the Hub webhook body.
+
+    Order: `eventSource` {kind, id}, then `source` {kind, id} (including `data.source`), then a
+    bare `source` string (never on a CloudEvents envelope), then the entity/group/pipeline ids.
+    """
     root = _as_dict(payload)
     if root is None:
         return None
-
-    containers = _nested_payload_dicts(root)
-    for container in containers:
-        declared = _source_from_declared(container)
-        if declared is not None:
-            return declared
-    for container in containers:
-        legacy = _source_from_legacy_ids(container)
-        if legacy is not None:
-            return legacy
-    return None
+    return _first_source(_nested_payload_dicts(root), _SOURCE_RESOLVERS)
 
 
 def _parse_id_list(raw: Any) -> List[str]:
@@ -208,7 +255,7 @@ def _parse_id_list(raw: Any) -> List[str]:
 
 
 def job_target_matches(event: Any, source: Optional[EventSource]) -> bool:
-    """True when this trigger event's target matches ``event.source`` (kind + id)."""
+    """True when this trigger event's target matches the event origin (kind + id)."""
     if source is None or not source.id:
         return False
 
