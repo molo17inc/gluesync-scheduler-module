@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Origin routing for Chronos platform-event trigger flows.
 
-``routing`` on a trigger flow is ``origin`` (loop-back to ``event.source``)
+``routing`` on a trigger flow is ``origin`` (loop-back to the object the event came
+from: ``eventSource`` / ``data.source`` on the Hub webhook body)
 or ``broadcast`` (fan-out every action on the flow). Omitted / null on old
 rows is broadcast.
 """
@@ -254,7 +255,7 @@ def _parse_id_list(raw: Any) -> List[str]:
 
 
 def job_target_matches(event: Any, source: Optional[EventSource]) -> bool:
-    """True when this trigger event's target matches ``event.source`` (kind + id)."""
+    """True when this trigger event's target matches the event origin (kind + id)."""
     if source is None or not source.id:
         return False
 
