@@ -32,7 +32,14 @@ from pydantic import BaseModel, Field, validator, field_validator, field_seriali
 from gluesync_scheduler.models.models import TaskType, ExecutionMode, require_query_studio_fields, coerce_query_read_only
 from gluesync_scheduler.models.ai_agent_run import parse_json_list, parse_json_object, require_ai_agent_run_fields
 from gluesync_scheduler.models.transactions_audit import check_older_than_days, require_audit_purge_fields
-from gluesync_scheduler.models.entity_validation import VALIDATION_RECONCILE, require_entity_validation_fields
+from gluesync_scheduler.models.entity_validation import (
+    VALIDATION_MODE,
+    VALIDATION_MODE_FULL,
+    VALIDATION_RECONCILE,
+    coerce_validation_mode,
+    require_entity_validation_fields,
+    require_validation_mode_reconcile,
+)
 from gluesync_scheduler.models.visualize_refresh import coerce_parameter_map, require_visualize_refresh_fields
 from gluesync_scheduler.core.timezone_utils import as_utc, get_env_timezone, get_zone, next_cron_fire
 
@@ -155,6 +162,14 @@ class AiAgentRunValidatorMixin:
         return self
 
 
+_VALIDATION_MODE_DESCRIPTION = (
+    "When task_type is entity_validate: full (default) compares every row; count_only compares "
+    "only the row counts and fails the job when they differ (not with validation_reconcile); "
+    "saved_settings runs with the Validator settings saved for each entity, read at every run, "
+    "and runs a full comparison for an entity that has none."
+)
+
+
 class EntityValidationFieldsMixin:
     """Fields shared by schedulable Validator (data comparison) actions."""
 
@@ -164,6 +179,10 @@ class EntityValidationFieldsMixin:
             "When task_type is entity_validate: write every difference back to the target "
             "after the comparison. When false the job fails if differences are found."
         ),
+    )
+    validation_mode: str = Field(
+        VALIDATION_MODE_FULL,
+        description=_VALIDATION_MODE_DESCRIPTION,
     )
 
 
@@ -176,11 +195,20 @@ class EntityValidationValidatorMixin:
         """The UI sends null for non-Validator actions; treat it as "do not reconcile"."""
         return bool(v) if v is not None else False
 
+    @field_validator("validation_mode", mode="before")
+    @classmethod
+    def _coerce_validation_mode(cls, v):
+        """The UI sends null for non-Validator actions; treat it as a full comparison."""
+        return coerce_validation_mode(v)
+
     @model_validator(mode="after")
     def _validate_entity_validation(self):
         require_entity_validation_fields(self.task_type, getattr(self, "entity_ids", None))
         if getattr(self, "task_type", None) == TaskType.ENTITY_VALIDATE:
             object.__setattr__(self, VALIDATION_RECONCILE, bool(getattr(self, VALIDATION_RECONCILE, False)))
+            require_validation_mode_reconcile(
+                self.task_type, getattr(self, VALIDATION_MODE, None), getattr(self, VALIDATION_RECONCILE, False),
+            )
         return self
 
 
@@ -343,7 +371,7 @@ class JobBase(
     """Base model for job data with common fields"""
     name: str = Field(..., description="Name of the scheduled job", example="Daily entity backup")
     description: Optional[str] = Field(None, description="Optional description of the job's purpose", example="Create a daily snapshot of critical entities")
-    task_type: TaskType = Field(..., description="Type of task to perform (use lowercase values in API requests):\n- entity_start: Start a specific entity within a pipeline\n- entity_stop: Stop a specific entity within a pipeline\n- pipeline_start: Start all entities in a pipeline\n- pipeline_stop: Stop all entities in a pipeline\n- entity_snapshot: Create a data snapshot of a specific entity\n- pipeline_snapshot: Create a data snapshot of all entities in a pipeline\n- group_start: Start all entities within specific groups\n- group_stop: Stop all entities within specific groups\n- group_snapshot: Create a data snapshot of all entities within specific groups\n- entity_redo: Trigger redo (snapshot + CDC restart) for a specific entity\n- pipeline_redo: Trigger redo (snapshot + CDC restart) for all entities in a pipeline\n- group_redo: Trigger redo (snapshot + CDC restart) for all entities within specific groups\n- pipeline_enter_maintenance: Enter maintenance mode for a pipeline\n- pipeline_exit_maintenance: Exit maintenance mode for a pipeline\n- query_studio: Execute a Query Studio SQL query against a pipeline agent\n- ai_agent_run: Execute a published AI agent with a templated prompt\n- entity_validate: Compare source and target rows of specific entities with the Validator, optionally reconciling the target (validation_reconcile)\n- brain_reindex: Rebuild the Enterprise brain schema graph across every SQL-capable agent\n- visualize_refresh: POST a scheduled Visualize refresh to Core Hub as the chronos module\n- corehub_backup: Ask Core Hub to back up to Gluesync Connect (POST /backup/scheduled-run as the chronos module)\n- pipeline_audit_start: Start the transactions audit of a pipeline (optional entity_ids; empty = the configured scope)\n- pipeline_audit_stop: Stop the transactions audit of a pipeline (optional entity_ids; empty = every entity)\n- pipeline_audit_group_start: Start the transactions audit of the entities of groups (group_ids required)\n- pipeline_audit_group_stop: Stop the transactions audit of the entities of groups (group_ids required)\n- pipeline_audit_purge: Purge old transactions audit ledger rows (optional audit_older_than_days, default the configured retention; optional entity_ids; repeats Core Hub calls until complete, up to a cap)")
+    task_type: TaskType = Field(..., description="Type of task to perform (use lowercase values in API requests):\n- entity_start: Start a specific entity within a pipeline\n- entity_stop: Stop a specific entity within a pipeline\n- pipeline_start: Start all entities in a pipeline\n- pipeline_stop: Stop all entities in a pipeline\n- entity_snapshot: Create a data snapshot of a specific entity\n- pipeline_snapshot: Create a data snapshot of all entities in a pipeline\n- group_start: Start all entities within specific groups\n- group_stop: Stop all entities within specific groups\n- group_snapshot: Create a data snapshot of all entities within specific groups\n- entity_redo: Trigger redo (snapshot + CDC restart) for a specific entity\n- pipeline_redo: Trigger redo (snapshot + CDC restart) for all entities in a pipeline\n- group_redo: Trigger redo (snapshot + CDC restart) for all entities within specific groups\n- pipeline_enter_maintenance: Enter maintenance mode for a pipeline\n- pipeline_exit_maintenance: Exit maintenance mode for a pipeline\n- query_studio: Execute a Query Studio SQL query against a pipeline agent\n- ai_agent_run: Execute a published AI agent with a templated prompt\n- entity_validate: Compare source and target rows of specific entities with the Validator, optionally reconciling the target (validation_reconcile); validation_mode picks a full comparison, a row count only, or the Validator settings saved for each entity\n- brain_reindex: Rebuild the Enterprise brain schema graph across every SQL-capable agent\n- visualize_refresh: POST a scheduled Visualize refresh to Core Hub as the chronos module\n- corehub_backup: Ask Core Hub to back up to Gluesync Connect (POST /backup/scheduled-run as the chronos module)\n- pipeline_audit_start: Start the transactions audit of a pipeline (optional entity_ids; empty = the configured scope)\n- pipeline_audit_stop: Stop the transactions audit of a pipeline (optional entity_ids; empty = every entity)\n- pipeline_audit_group_start: Start the transactions audit of the entities of groups (group_ids required)\n- pipeline_audit_group_stop: Stop the transactions audit of the entities of groups (group_ids required)\n- pipeline_audit_purge: Purge old transactions audit ledger rows (optional audit_older_than_days, default the configured retention; optional entity_ids; repeats Core Hub calls until complete, up to a cap)")
     schedule: Optional[ScheduleConfig] = Field(None, description="User-friendly schedule configuration")
     cron_expression: Optional[str] = Field(None, description="Cron expression for scheduling (e.g., '0 0 * * *' for daily at midnight). Not required if schedule is provided.", example="0 0 * * *")
     pipeline_id: str = Field("", description="ID of the pipeline to operate on. Optional for ai_agent_run, brain_reindex, visualize_refresh, and corehub_backup.", example="pipeline-123")
@@ -439,6 +467,7 @@ class JobUpdate(AiAgentRunValidatorMixin, BaseModel):
     idempotency_key: Optional[str] = Field(None, description="Updated AI run idempotency key template")
     allow_ai_run_loop: Optional[bool] = Field(None, description="Updated AI_RUN_* loop toggle")
     validation_reconcile: Optional[bool] = Field(None, description="Updated Validator reconcile toggle (entity_validate)")
+    validation_mode: Optional[str] = Field(None, description=f"Updated Validator mode. {_VALIDATION_MODE_DESCRIPTION}")
     audit_older_than_days: Optional[int] = Field(None, description="Updated purge age in days (pipeline_audit_purge)")
     viz_id: Optional[str] = Field(None, description="Updated visualization id (visualize_refresh)")
     visualize_parameters: Optional[Dict[str, str]] = Field(None, description="Updated Visualize refresh parameter map")
@@ -467,6 +496,14 @@ class JobUpdate(AiAgentRunValidatorMixin, BaseModel):
         if v is None:
             return None
         return coerce_parameter_map(v)
+
+    @field_validator("validation_mode", mode="before")
+    @classmethod
+    def _coerce_validation_mode(cls, v):
+        # None keeps "not given" apart from a mode; the service stores an explicit null as full
+        if v is None:
+            return None
+        return coerce_validation_mode(v)
 
     @field_validator("audit_older_than_days")
     @classmethod

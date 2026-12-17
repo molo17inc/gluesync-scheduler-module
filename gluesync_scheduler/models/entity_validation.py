@@ -13,6 +13,19 @@ import os
 from typing import Any, Dict, Iterable, List, Optional
 
 VALIDATION_RECONCILE = "validation_reconcile"
+VALIDATION_MODE = "validation_mode"
+
+# What a scheduled validation compares (GS-1564). ``full`` is what every job did before the
+# field existed, so it is the default of the column and of a request that leaves it out.
+VALIDATION_MODE_FULL = "full"
+VALIDATION_MODE_COUNT_ONLY = "count_only"
+VALIDATION_MODE_SAVED_SETTINGS = "saved_settings"
+VALIDATION_MODES = (VALIDATION_MODE_FULL, VALIDATION_MODE_COUNT_ONLY, VALIDATION_MODE_SAVED_SETTINGS)
+
+# Core Hub `GET /data-comparison/settings`, and the fields of the saved settings a run request takes.
+VALIDATION_SETTINGS_PATH = "/data-comparison/settings"
+_SAVED_SETTINGS_RUN_FIELDS = ("comparisonKey", "columns", "columnMapping", "options")
+_WHERE_CONDITIONS = ("whereConditionSource", "whereConditionTarget")
 
 # Statuses reported by CoreHub `GET /data-comparison/runs/{jobId}`.
 VALIDATION_TERMINAL_STATUSES = {"COMPLETED", "COMPLETED_WITH_WARNINGS", "FAILED", "CANCELLED"}
@@ -60,9 +73,41 @@ def require_entity_validation_fields(task_type, entity_ids) -> None:
         raise ValueError("entity_validate requires at least one entity_id")
 
 
+def coerce_validation_mode(value: Any) -> str:
+    """A stored or requested validation mode; null or blank is ``full``, an unknown one raises."""
+    if value is None:
+        return VALIDATION_MODE_FULL
+    mode = str(value).strip().lower()
+    if not mode:
+        return VALIDATION_MODE_FULL
+    if mode not in VALIDATION_MODES:
+        raise ValueError(
+            f"Unknown validation_mode '{value}': use one of {', '.join(VALIDATION_MODES)}"
+        )
+    return mode
+
+
+def validation_mode_of(obj) -> str:
+    return coerce_validation_mode(getattr(obj, VALIDATION_MODE, None))
+
+
+def require_validation_mode_reconcile(task_type, mode, reconcile) -> None:
+    """Reject count_only with reconcile on entity_validate: a count-only run finds no rows to fix."""
+    from gluesync_scheduler.models.models import TaskType
+
+    if task_type != TaskType.ENTITY_VALIDATE:
+        return
+    if coerce_validation_mode(mode) == VALIDATION_MODE_COUNT_ONLY and reconcile:
+        raise ValueError(
+            "validation_mode count_only cannot be combined with validation_reconcile: "
+            "a count-only run compares row counts and finds no difference to reconcile"
+        )
+
+
 def entity_validation_orm_kwargs(obj) -> Dict[str, Any]:
     return {
         VALIDATION_RECONCILE: bool(getattr(obj, VALIDATION_RECONCILE, False)),
+        VALIDATION_MODE: validation_mode_of(obj),
     }
 
 
@@ -72,7 +117,36 @@ def entity_validation_http_payload(obj, entity_ids: Optional[Iterable[str]] = No
     return {
         "entity_ids": ids,
         VALIDATION_RECONCILE: bool(getattr(obj, VALIDATION_RECONCILE, False)),
+        VALIDATION_MODE: validation_mode_of(obj),
     }
+
+
+def saved_settings_run_fields(response: Any) -> Optional[Dict[str, Any]]:
+    """The ``POST /data-comparison/runs`` fields from a ``GET /data-comparison/settings`` answer.
+
+    None when the entity has no saved settings (Core Hub leaves ``settings`` out). A saved WHERE
+    condition left null means "the entity's own filter", while a run that is not saved reads null as
+    "no filter": each null one takes the condition of ``defaults``, and a blank one stays blank.
+    ``rawColumns`` is set by the Core Hub runner, never by a caller, so it is dropped.
+    """
+    if not isinstance(response, dict):
+        return None
+    kept = response.get("settings")
+    saved = kept.get("settings") if isinstance(kept, dict) else None
+    if not isinstance(saved, dict):
+        return None
+    defaults = response.get("defaults") if isinstance(response.get("defaults"), dict) else {}
+    default_query = defaults.get("queryOptions") if isinstance(defaults.get("queryOptions"), dict) else {}
+
+    fields = {key: saved[key] for key in _SAVED_SETTINGS_RUN_FIELDS if saved.get(key) is not None}
+    query_options = dict(saved.get("queryOptions") or {})
+    query_options.pop("rawColumns", None)
+    for key in _WHERE_CONDITIONS:
+        if query_options.get(key) is None and default_query.get(key) is not None:
+            query_options[key] = default_query[key]
+    fields["queryOptions"] = query_options
+    fields["saveSettings"] = False
+    return fields
 
 
 def total_differences(run: Optional[Dict[str, Any]]) -> int:
@@ -101,9 +175,30 @@ def validation_run_summary(run: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "rowMismatchesCount": _as_int(summary.get("rowMismatchesCount")),
         "schemaDifferencesCount": _as_int(summary.get("schemaDifferencesCount")),
         "totalDifferences": total_differences(summary),
+        "sourceRowsCount": _as_int(summary.get("sourceRowsCount")),
+        "targetRowsCount": _as_int(summary.get("targetRowsCount")),
+        "countOnly": bool(summary.get("countOnly", False)),
+        "rowCountDifference": row_count_difference(summary),
         "errorCode": summary.get("errorCode"),
         "errorMessage": summary.get("errorMessage"),
     }
+
+
+def row_count_difference(run: Optional[Dict[str, Any]]) -> int:
+    """``sourceRowsCount - targetRowsCount``, as Core Hub reports it (computed when it does not)."""
+    summary = run or {}
+    if summary.get("rowCountDifference") is not None:
+        return _as_int(summary.get("rowCountDifference"))
+    return _as_int(summary.get("sourceRowsCount")) - _as_int(summary.get("targetRowsCount"))
+
+
+def describe_count_difference(run: Optional[Dict[str, Any]]) -> str:
+    """Human readable row counts, e.g. ``1000 source rows, 998 target rows``."""
+    summary = run or {}
+    return (
+        f"{_as_int(summary.get('sourceRowsCount'))} source rows, "
+        f"{_as_int(summary.get('targetRowsCount'))} target rows"
+    )
 
 
 def describe_differences(run: Optional[Dict[str, Any]]) -> str:

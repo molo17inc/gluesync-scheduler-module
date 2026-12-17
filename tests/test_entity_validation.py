@@ -6,19 +6,23 @@ import sys
 from unittest.mock import patch
 
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from gluesync_scheduler.db.database import Base
 from gluesync_scheduler.models.entity_validation import (
+    describe_count_difference,
     describe_differences,
     entity_validation_http_payload,
     require_entity_validation_fields,
+    row_count_difference,
+    saved_settings_run_fields,
     total_differences,
     validation_http_timeout_seconds,
 )
-from gluesync_scheduler.models.models import ScheduledJob, TaskType
+from gluesync_scheduler.models.models import ChainedJobEvent, ScheduledJob, TaskType
 from gluesync_scheduler.models.schemas import ChainedEventCreate, JobCreate, JobUpdate
 from gluesync_scheduler.models.trigger_schemas import TriggerEventCreate
 from gluesync_scheduler.services.chain_execution_service import (
@@ -30,7 +34,7 @@ from gluesync_scheduler.services.chain_execution_service import (
 )
 from gluesync_scheduler.services.job_service import JobService
 from gluesync_scheduler.services.job_service import _task_type_to_action as job_action
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 
@@ -129,6 +133,110 @@ def test_reconcile_flag_defaults_false_and_coerces():
     assert trigger.validation_reconcile is False
 
 
+def test_validation_mode_defaults_to_full_and_coerces():
+    assert _job_create().validation_mode == "full"
+    assert _job_create(validation_mode=None).validation_mode == "full"
+    assert _job_create(validation_mode=" Saved_Settings ").validation_mode == "saved_settings"
+    event = ChainedEventCreate(task_type=TaskType.ENTITY_SNAPSHOT, pipeline_id="pipe-1", entity_ids=["ent-1"])
+    assert event.validation_mode == "full"
+    trigger = TriggerEventCreate(
+        task_type=TaskType.ENTITY_VALIDATE, pipeline_id="pipe-1", entity_ids=["ent-1"], validation_mode="count_only",
+    )
+    assert trigger.validation_mode == "count_only"
+    assert JobUpdate().validation_mode is None
+
+
+def test_validation_mode_rejects_unknown_values_and_count_only_with_reconcile():
+    with pytest.raises(ValidationError):
+        _job_create(validation_mode="rows")
+    with pytest.raises(ValidationError):
+        JobUpdate(validation_mode="rows")
+    with pytest.raises(ValidationError):
+        _job_create(validation_mode="count_only", validation_reconcile=True)
+    with pytest.raises(ValidationError):
+        ChainedEventCreate(
+            task_type=TaskType.ENTITY_VALIDATE, pipeline_id="pipe-1", entity_ids=["ent-1"],
+            validation_mode="count_only", validation_reconcile=True,
+        )
+    # Reconcile stays allowed with saved settings: it is skipped at run time when they are count-only.
+    assert _job_create(validation_mode="saved_settings", validation_reconcile=True).validation_reconcile is True
+
+
+def test_create_and_update_persist_validation_mode(db_session):
+    with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
+        mock_svc.create_job.return_value = "sched-id-validate"
+        svc = JobService(db_session)
+        created = svc.create_job(_job_create(validation_mode="count_only", validation_reconcile=False))
+        stored = db_session.query(ScheduledJob).filter_by(id=created.id).first()
+        assert created.validation_mode == "count_only"
+        assert stored.validation_mode == "count_only"
+
+        updated = svc.update_job(created.id, JobUpdate(validation_mode="saved_settings"))
+        assert updated.validation_mode == "saved_settings"
+        # An explicit null (the UI on a non-Validator action) stores the default.
+        updated = svc.update_job(created.id, JobUpdate(validation_mode=None))
+        assert updated.validation_mode == "full"
+
+
+def test_update_rejects_count_only_on_a_reconciling_job(db_session):
+    with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
+        mock_svc.create_job.return_value = "sched-id-validate"
+        svc = JobService(db_session)
+        created = svc.create_job(_job_create(validation_reconcile=True))
+        with pytest.raises(HTTPException) as excinfo:
+            svc.update_job(created.id, JobUpdate(validation_mode="count_only"))
+        updated = svc.update_job(
+            created.id, JobUpdate(validation_mode="count_only", validation_reconcile=False),
+        )
+
+    assert excinfo.value.status_code == 400
+    assert "count_only" in excinfo.value.detail
+    assert updated.validation_mode == "count_only"
+    assert updated.validation_reconcile is False
+
+
+def test_chained_event_persists_and_returns_validation_mode(db_session):
+    with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
+        mock_svc.create_job.return_value = "sched-id-validate"
+        svc = JobService(db_session)
+        created = svc.create_job(_job_create(
+            task_type=TaskType.ENTITY_SNAPSHOT,
+            validation_reconcile=False,
+            chained_events=[ChainedEventCreate(
+                task_type=TaskType.ENTITY_VALIDATE, pipeline_id="pipe-1", entity_ids=["ent-1"],
+                validation_mode="count_only",
+            )],
+        ))
+
+    assert created.chained_events[0].validation_mode == "count_only"
+    stored = db_session.query(ChainedJobEvent).filter_by(parent_job_id=created.id).first()
+    assert stored.validation_mode == "count_only"
+    assert ExecutableEvent.from_chained(stored).validation_mode == "count_only"
+
+
+def test_migration_adds_validation_mode_and_old_rows_read_full(tmp_path):
+    from migrations.migrate_add_entity_validation_fields import add_entity_validation_fields
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'scheduler.db'}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE scheduled_jobs (id INTEGER PRIMARY KEY, name VARCHAR, "
+            "validation_reconcile BOOLEAN NOT NULL DEFAULT 0)"
+        ))
+        conn.execute(text("INSERT INTO scheduled_jobs (name, validation_reconcile) VALUES ('old', 1)"))
+
+    add_entity_validation_fields(engine)
+    add_entity_validation_fields(engine)
+
+    with engine.connect() as conn:
+        rows = conn.execute(text("SELECT name, validation_reconcile, validation_mode FROM scheduled_jobs")).all()
+        conn.execute(text("INSERT INTO scheduled_jobs (name) VALUES ('new')"))
+        new_mode = conn.execute(text("SELECT validation_mode FROM scheduled_jobs WHERE name = 'new'")).scalar()
+    engine.dispose()
+    assert [tuple(row) for row in rows] == [("old", 1, "full")]
+    assert new_mode == "full"
+
+
 # ---------------------------------------------------------------------------
 # Routing / payloads
 # ---------------------------------------------------------------------------
@@ -153,7 +261,7 @@ def test_chain_event_payload_carries_entities_and_reconcile():
         validation_reconcile=True,
     )
     payload = _event_payload(event)
-    assert payload == {"entity_ids": ["ent-1", "ent-2"], "validation_reconcile": True}
+    assert payload == {"entity_ids": ["ent-1", "ent-2"], "validation_reconcile": True, "validation_mode": "full"}
 
 
 def test_http_payload_from_orm_job():
@@ -169,7 +277,9 @@ def test_http_payload_from_orm_job():
         cron_job_identifier="gluesync_job_v",
         snapshot_write_method="UPSERT",
     )
-    assert entity_validation_http_payload(job) == {"entity_ids": ["ent-1"], "validation_reconcile": False}
+    assert entity_validation_http_payload(job) == {
+        "entity_ids": ["ent-1"], "validation_reconcile": False, "validation_mode": "full",
+    }
 
 
 def test_validation_http_timeout_scales_with_entities(monkeypatch):
@@ -206,7 +316,7 @@ def test_job_runner_entity_validate_is_not_unknown(monkeypatch):
     )
     assert execute_job(job) is True
     assert posted["url"].endswith("/api/pipelines/pipe-1/validate")
-    assert posted["json"] == {"entity_ids": ["ent-1"], "validation_reconcile": True}
+    assert posted["json"] == {"entity_ids": ["ent-1"], "validation_reconcile": True, "validation_mode": "full"}
     assert posted["timeout"] >= 3600
 
 
@@ -363,3 +473,196 @@ def test_execute_entity_validation_trigger_error():
     assert ok is False
     assert "could not be started" in message
     assert "No comparison key" in message
+
+
+# ---------------------------------------------------------------------------
+# Validation modes (GS-1564)
+# ---------------------------------------------------------------------------
+
+def _count_run(status, source, target, **extra):
+    """A count-only summary: Core Hub never computes the difference counters for it."""
+    run = _run(status, sourceRowsScanned=0, targetRowsScanned=0, countOnly=True,
+               sourceRowsCount=source, targetRowsCount=target, rowCountDifference=source - target)
+    run.update(extra)
+    return run
+
+
+def _recording_fetch(calls, run, settings=None):
+    def fake_fetch(path, method="GET", body=None, params=None, timeout=None, raw=False):
+        calls.append({"path": path, "method": method, "body": body, "params": params})
+        if path == "/data-comparison/settings":
+            return settings
+        if method == "POST" and path.endswith("/reconciliation"):
+            return {"jobId": "job-1", "insertedCount": 0, "deletedCount": 0, "updatedCount": 0, "skippedCount": 0}
+        if method == "POST":
+            return {"jobId": "job-1", "status": "PENDING"}
+        return run
+    return fake_fetch
+
+
+def test_count_helpers():
+    run = _count_run("COMPLETED_WITH_WARNINGS", 1000, 998)
+    assert row_count_difference(run) == 2
+    assert row_count_difference({"sourceRowsCount": 5, "targetRowsCount": 7}) == -2
+    assert describe_count_difference(run) == "1000 source rows, 998 target rows"
+    assert total_differences(run) == 0
+
+
+def test_full_mode_sends_todays_body(monkeypatch):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    monkeypatch.setenv("SCHEDULER_VALIDATION_POLL_SECONDS", "0.01")
+    calls = []
+    client = _client(_recording_fetch(calls, _run("COMPLETED")))
+    ok, _, _ = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "full")
+    assert ok is True
+    assert calls[0]["body"] == {"pipelineId": "pipe-1", "entityId": "ent-1"}
+    assert not any(call["path"] == "/data-comparison/settings" for call in calls)
+
+
+def test_count_only_mode_asks_core_hub_to_count(monkeypatch):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    monkeypatch.setenv("SCHEDULER_VALIDATION_POLL_SECONDS", "0.01")
+    calls = []
+    client = _client(_recording_fetch(calls, _count_run("COMPLETED", 10, 10)))
+    ok, message, details = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "count_only")
+    assert ok is True
+    assert calls[0]["body"] == {"pipelineId": "pipe-1", "entityId": "ent-1", "options": {"countOnly": True}}
+    assert "same number of rows (10 source rows, 10 target rows)" in message
+    assert details["countOnly"] is True
+    assert details["rowCountDifference"] == 0
+
+
+def test_count_only_run_with_different_counts_fails_with_both_counts(monkeypatch):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    monkeypatch.setenv("SCHEDULER_VALIDATION_POLL_SECONDS", "0.01")
+    calls = []
+    run = _count_run(
+        "COMPLETED_WITH_WARNINGS", 1000, 998,
+        errorCode="ROW_COUNT_MISMATCH", errorMessage="Source counts 1000 rows and target 998",
+    )
+    client = _client(_recording_fetch(calls, run))
+    ok, message, details = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "count_only")
+    # Every difference counter is 0: judged on total_differences this run would pass.
+    assert ok is False
+    assert "row count difference of 2 (1000 source rows, 998 target rows)" in message
+    assert "Core Hub: Source counts 1000 rows and target 998" in message
+    assert details["rowCountDifference"] == 2
+    assert not any(call["path"].endswith("/reconciliation") for call in calls)
+
+
+def test_count_only_run_fails_when_counts_are_not_predictable(monkeypatch):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    monkeypatch.setenv("SCHEDULER_VALIDATION_POLL_SECONDS", "0.01")
+    run = _count_run(
+        "COMPLETED_WITH_WARNINGS", 1000, 900,
+        errorCode="COUNT_NOT_PREDICTABLE", errorMessage="The pipeline does not write every source row",
+    )
+    client = _client(_recording_fetch([], run))
+    ok, message, _ = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "count_only")
+    assert ok is False
+    assert "row count difference of 100" in message
+    assert "The pipeline does not write every source row" in message
+
+
+def test_count_only_request_is_judged_on_counts_without_count_only_in_the_summary(monkeypatch):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    monkeypatch.setenv("SCHEDULER_VALIDATION_POLL_SECONDS", "0.01")
+    run = _run("COMPLETED_WITH_WARNINGS", sourceRowsCount=5, targetRowsCount=4)
+    client = _client(_recording_fetch([], run))
+    ok, message, _ = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "count_only")
+    assert ok is False
+    assert "row count difference of 1" in message
+
+
+def test_saved_settings_mode_sends_the_saved_settings(monkeypatch):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    monkeypatch.setenv("SCHEDULER_VALIDATION_POLL_SECONDS", "0.01")
+    settings = {
+        "settings": {
+            "pipelineId": "pipe-1",
+            "entityId": "ent-1",
+            "settings": {
+                "comparisonKey": ["id"],
+                "columns": ["name"],
+                "columnMapping": {"name": "full_name"},
+                "options": {"stringMode": "TRIM"},
+                "queryOptions": {"whereConditionTarget": "", "rawColumns": ["name"]},
+            },
+            "updatedAt": "2026-12-17T10:00:00Z",
+            "updatedBy": "operator",
+        },
+        "defaults": {"queryOptions": {"whereConditionSource": "region = 'EU'", "whereConditionTarget": "x = 1"}},
+    }
+    calls = []
+    client = _client(_recording_fetch(calls, _run("COMPLETED"), settings))
+    ok, message, _ = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "saved_settings")
+    assert ok is True
+    assert "No saved Validator settings" not in message
+    assert calls[0] == {
+        "path": "/data-comparison/settings", "method": "GET", "body": None,
+        "params": {"pipelineId": "pipe-1", "entityId": "ent-1"},
+    }
+    assert calls[1]["body"] == {
+        "pipelineId": "pipe-1",
+        "entityId": "ent-1",
+        "comparisonKey": ["id"],
+        "columns": ["name"],
+        "columnMapping": {"name": "full_name"},
+        "options": {"stringMode": "TRIM"},
+        # The null source condition is the entity's own filter; the blank target one stays none.
+        "queryOptions": {"whereConditionSource": "region = 'EU'", "whereConditionTarget": ""},
+        "saveSettings": False,
+    }
+
+
+def test_saved_settings_mode_without_saved_settings_runs_a_full_comparison(monkeypatch):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    monkeypatch.setenv("SCHEDULER_VALIDATION_POLL_SECONDS", "0.01")
+    settings = {"defaults": {"options": {"applyMappingFunction": True}, "queryOptions": {"whereConditionSource": "a = 1"}}}
+    calls = []
+    client = _client(_recording_fetch(calls, _run("COMPLETED_WITH_WARNINGS", missingInTargetCount=1), settings))
+    ok, message, _ = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "saved_settings")
+    # Nothing is taken from `defaults`, so no UDF is replayed unasked; judged on total_differences as today.
+    assert calls[1]["body"] == {"pipelineId": "pipe-1", "entityId": "ent-1"}
+    assert ok is False
+    assert message.startswith("No saved Validator settings for entity ent-1: ran a full comparison. ")
+    assert "found 1 difference(s)" in message
+
+
+def test_saved_count_only_settings_skip_reconcile(monkeypatch):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    monkeypatch.setenv("SCHEDULER_VALIDATION_POLL_SECONDS", "0.01")
+    settings = {"settings": {"settings": {"options": {"countOnly": True}}}}
+    calls = []
+    client = _client(_recording_fetch(calls, _count_run("COMPLETED_WITH_WARNINGS", 3, 2), settings))
+    ok, message, _ = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", True, "saved_settings")
+    assert ok is False
+    assert "row count difference of 1" in message
+    assert "Reconciliation skipped" in message
+    assert not any(call["path"].endswith("/reconciliation") for call in calls)
+
+
+def test_saved_settings_mode_fails_when_the_settings_cannot_be_read():
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    calls = []
+    error = {"status": "error", "status_code": 403, "message": "Permission denied"}
+    client = _client(_recording_fetch(calls, None, error))
+    ok, message, _ = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "saved_settings")
+    assert ok is False
+    assert "could not read its saved Validator settings: Permission denied" in message
+    assert not any(call["path"] == "/data-comparison/runs" for call in calls)
+
+
+def test_saved_settings_run_fields_without_settings():
+    assert saved_settings_run_fields(None) is None
+    assert saved_settings_run_fields({"defaults": {}}) is None
+    assert saved_settings_run_fields({"settings": {"settings": {}}}) == {"queryOptions": {}, "saveSettings": False}

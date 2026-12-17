@@ -43,10 +43,15 @@ from gluesync_scheduler.models.ai_agent_run import (
     require_ai_agent_run_fields,
 )
 from gluesync_scheduler.models.entity_validation import (
+    VALIDATION_MODE,
+    VALIDATION_MODE_FULL,
+    VALIDATION_RECONCILE,
     entity_validation_http_payload,
     entity_validation_orm_kwargs,
     require_entity_validation_fields,
+    require_validation_mode_reconcile,
     validation_http_timeout_seconds,
+    validation_mode_of,
 )
 from gluesync_scheduler.models.visualize_refresh import (
     require_visualize_refresh_fields,
@@ -739,6 +744,8 @@ class JobService:
             update_data["snapshot_write_method"] = 'UPSERT'
         if update_data.get("day_or", True) is None:
             del update_data["day_or"]
+        if VALIDATION_MODE in update_data and update_data[VALIDATION_MODE] is None:
+            update_data[VALIDATION_MODE] = VALIDATION_MODE_FULL
 
     def _validate_group_ids_for_update(self, final_task_type, final_group_ids) -> None:
         if final_task_type not in _GROUP_TASK_TYPES and final_task_type not in _AUDIT_GROUP_TASK_TYPES:
@@ -1024,6 +1031,11 @@ class JobService:
                 final_task_type,
                 update_data.get("entity_ids", db_job.entity_ids),
                 job_data.chained_events,
+            )
+            require_validation_mode_reconcile(
+                final_task_type,
+                update_data.get(VALIDATION_MODE, validation_mode_of(db_job)),
+                update_data.get(VALIDATION_RECONCILE, db_job.validation_reconcile),
             )
             require_visualize_refresh_fields(
                 final_task_type, update_data.get("viz_id", db_job.viz_id),
@@ -1672,6 +1684,7 @@ def _rows_to_chained_responses(rows: list) -> list:
             idempotency_key=row.idempotency_key,
             allow_ai_run_loop=bool(getattr(row, "allow_ai_run_loop", False)),
             validation_reconcile=bool(getattr(row, "validation_reconcile", False)),
+            validation_mode=validation_mode_of(row),
             audit_older_than_days=getattr(row, "audit_older_than_days", None),
         )
         result.append(resp)
