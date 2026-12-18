@@ -32,6 +32,23 @@ export default {
     const none = await api.createJob(jobSpec('entity_validate', { name: 'validate nothing' }));
     ctx.check('entity_validate without entities is rejected (4xx)', none.status >= 400 && none.status < 500, `HTTP ${none.status}`);
 
+    // ---- validation modes (GS-1564)
+    const runPost = (r) => r.calls?.find(c => c.method === 'POST' && c.path === '/data-comparison/runs');
+    const countOk = await run('entity_validate', { name: 'count clean', entity_ids: [E1], validation_mode: 'count_only' });
+    ctx.check('count_only asks Core Hub to count (options.countOnly) and equal counts succeed', ranOk(countOk.r) && bodyOf(runPost(countOk))?.options?.countOnly === true && countOk.after?.validation_mode === 'count_only', `HTTP ${countOk.r?.status} body ${runPost(countOk)?.req}`);
+    const countDiff = await run('entity_validate', { name: 'count diff', entity_ids: [`${P}-diff`], validation_mode: 'count_only' });
+    ctx.check('count_only with different counts fails the job with both counts', ranFailed(countDiff.r) && /row count difference of 3 \(1000 source rows, 997 target rows\)/.test(countDiff.after?.last_error_message || ''), `HTTP ${countDiff.r?.status} err=${countDiff.after?.last_error_message}`);
+    const countRec = await api.createJob(jobSpec('entity_validate', { name: 'count reconcile', entity_ids: [E1], validation_mode: 'count_only', validation_reconcile: true }));
+    ctx.check('count_only with validation_reconcile is rejected (4xx)', countRec.status >= 400 && countRec.status < 500, `HTTP ${countRec.status}`);
+    const saved = await run('entity_validate', { name: 'saved settings', entity_ids: [`${P}-saved`], validation_mode: 'saved_settings' });
+    const savedBody = bodyOf(runPost(saved));
+    ctx.check('saved_settings reads the settings, sends them unsaved, and fills a null WHERE from defaults', ranOk(saved.r) && saved.calls.some(c => c.method === 'GET' && c.path === '/data-comparison/settings') && savedBody?.saveSettings === false && savedBody?.comparisonKey?.[0] === 'id' && savedBody?.queryOptions?.whereConditionSource === "region = 'EU'" && savedBody?.queryOptions?.whereConditionTarget === '' && savedBody?.queryOptions?.rawColumns === undefined, `HTTP ${saved.r?.status} body ${runPost(saved)?.req}`);
+    const unsaved = await run('entity_validate', { name: 'no saved settings', entity_ids: [E1], validation_mode: 'saved_settings' });
+    const unsavedBody = bodyOf(runPost(unsaved));
+    ctx.check('saved_settings without saved settings runs a plain full comparison, nothing taken from defaults', ranOk(unsaved.r) && Object.keys(unsavedBody || {}).sort().join() === 'entityId,pipelineId', `HTTP ${unsaved.r?.status} body ${runPost(unsaved)?.req}`);
+    const savedCount = await run('entity_validate', { name: 'saved count only', entity_ids: [`${P}-diff-saved-count`], validation_mode: 'saved_settings', validation_reconcile: true });
+    ctx.check('saved Count only settings are judged on the counts and never reconciled', ranFailed(savedCount.r) && /Reconciliation skipped/.test(savedCount.after?.last_error_message || '') && !savedCount.calls.some(c => /reconciliation$/.test(c.path)), `HTTP ${savedCount.r?.status} err=${savedCount.after?.last_error_message}`);
+
     // ---- brain reindex
     const brain = await run('brain_reindex', { name: 'brain ok', pipeline_id: '' });
     const brainPosts = brain.calls.filter(c => c.method === 'POST' && c.path === '/api/ai/v1/brain/job');

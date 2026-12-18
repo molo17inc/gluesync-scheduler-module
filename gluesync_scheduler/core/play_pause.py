@@ -38,6 +38,7 @@ import uuid
 
 from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
+from gluesync_scheduler.models.entity_validation import VALIDATION_MODE_FULL
 from gluesync_scheduler.services.group_service import group_service
 
 
@@ -1733,6 +1734,7 @@ class CoreHubClient:
         pipeline_id: str,
         entity_id: str,
         reconcile: bool = False,
+        mode: str = VALIDATION_MODE_FULL,
     ) -> tuple:
         """Run a Validator comparison for one entity and wait for its outcome.
 
@@ -1740,12 +1742,76 @@ class CoreHubClient:
         difference breakdown so it can be stored as the job error and shipped
         through webhooks / e-mail by whoever consumes the job result.
 
+        ``mode`` is the job's ``validation_mode``: ``full`` sends only the
+        entity, ``count_only`` asks Core Hub to count the rows, and
+        ``saved_settings`` sends the Validator settings saved for the entity
+        (a full comparison when it has none).
+
         * no differences → success
+        * a count-only run → success when the row counts match, else failure
+          with both counts; nothing is reconciled
         * differences and ``reconcile`` → reconcile everything, success when
           nothing is left behind
         * differences and not ``reconcile`` → failure with the breakdown
         * FAILED / CANCELLED / timeout → failure
         """
+        entity = (entity_id or "").strip()
+        if not entity:
+            return False, "entity_validate requires a non-empty entity id", {}
+
+        body, note = self._validation_run_body(pipeline_id, entity, mode)
+        if body is None:
+            logger.error(note)
+            return False, note, {"entityId": entity}
+        success, message, details = self._run_entity_validation(entity, body, reconcile)
+        if note:
+            message = f"{note}. {message}"
+        return success, message, details
+
+    def _validation_run_body(self, pipeline_id: str, entity: str, mode: str) -> tuple:
+        """``(body, note)`` of ``POST /data-comparison/runs`` for a mode; ``(None, reason)`` when it cannot be built."""
+        from gluesync_scheduler.models.entity_validation import (
+            VALIDATION_MODE_COUNT_ONLY,
+            VALIDATION_MODE_SAVED_SETTINGS,
+            VALIDATION_SETTINGS_PATH,
+            coerce_validation_mode,
+            saved_settings_run_fields,
+        )
+
+        body = {"pipelineId": pipeline_id, "entityId": entity}
+        try:
+            mode = coerce_validation_mode(mode)
+        except ValueError as e:
+            return None, f"Validation of entity {entity} could not be started: {e}"
+        if mode == VALIDATION_MODE_COUNT_ONLY:
+            body["options"] = {"countOnly": True}
+            return body, None
+        if mode != VALIDATION_MODE_SAVED_SETTINGS:
+            return body, None
+
+        response = self.fetch_core_hub(
+            VALIDATION_SETTINGS_PATH,
+            method="GET",
+            params={"pipelineId": pipeline_id, "entityId": entity},
+            timeout=self.DATA_VALIDATION_TRIGGER_TIMEOUT_SECONDS,
+            raw=True,
+            retry_unavailable=True,
+        )
+        if not _hub_result_ok(response):
+            reason = response.get("message") if isinstance(response, dict) else "Core Hub gave no usable answer"
+            return None, f"Validation of entity {entity} could not read its saved Validator settings: {reason}"
+        saved = saved_settings_run_fields(response)
+        if saved is None:
+            # Staff decision on GS-1564: no saved settings means today's plain full run, never `defaults`,
+            # which would replay a JVM UDF on every scheduled run without anyone asking for it.
+            note = f"No saved Validator settings for entity {entity}: ran a full comparison"
+            logger.info(note)
+            return body, note
+        body.update(saved)
+        return body, None
+
+    def _run_entity_validation(self, entity: str, body: dict, reconcile: bool) -> tuple:
+        """Start one Validator run with ``body``, wait for it and judge its outcome."""
         from gluesync_scheduler.models.entity_validation import (
             VALIDATION_FAILURE_STATUSES,
             describe_differences,
@@ -1753,14 +1819,10 @@ class CoreHubClient:
             validation_run_summary,
         )
 
-        entity = (entity_id or "").strip()
-        if not entity:
-            return False, "entity_validate requires a non-empty entity id", {}
-
         trigger = self.fetch_core_hub(
             "/data-comparison/runs",
             method="POST",
-            body={"pipelineId": pipeline_id, "entityId": entity},
+            body=body,
             timeout=self.DATA_VALIDATION_TRIGGER_TIMEOUT_SECONDS,
             raw=True,
         )
@@ -1789,6 +1851,13 @@ class CoreHubClient:
             logger.error(message)
             return False, message, details
 
+        # A count-only run never computes the difference counters, so total_differences would
+        # always be 0 and pass a job whose target misses rows. The request is also checked, for a
+        # Core Hub whose summary does not carry countOnly.
+        requested_count_only = bool((body.get("options") or {}).get("countOnly"))
+        if details["countOnly"] or requested_count_only:
+            return self._judge_count_only_validation(entity, run, details, reconcile)
+
         differences = total_differences(run)
         if differences == 0:
             message = (
@@ -1808,6 +1877,41 @@ class CoreHubClient:
             return False, message, details
 
         return self._reconcile_validation(entity, job_id, differences, breakdown, details)
+
+    @staticmethod
+    def _judge_count_only_validation(entity, run, details, reconcile) -> tuple:
+        """A count-only run passes only when the two row counts match, whatever Core Hub explains."""
+        from gluesync_scheduler.models.entity_validation import describe_count_difference, has_row_counts
+
+        skipped = ". Reconciliation skipped: a count-only run finds no rows to reconcile" if reconcile else ""
+        # Without the counts the difference would read 0 and pass a run nobody counted.
+        if not has_row_counts(run):
+            message = (
+                f"Count-only validation of entity {entity} could not be judged: Core Hub reported "
+                f"no row counts{skipped}"
+            )
+            logger.error(message)
+            return False, message, details
+
+        counts = describe_count_difference(run)
+        difference = details["rowCountDifference"]
+        if difference == 0:
+            message = (
+                f"Count-only validation of entity {entity} completed: source and target have "
+                f"the same number of rows ({counts}){skipped}"
+            )
+            logger.info(message)
+            return True, message, details
+
+        message = (
+            f"Count-only validation of entity {entity} found a row count difference of "
+            f"{difference} ({counts})"
+        )
+        if run.get("errorMessage"):
+            message = f"{message}. Core Hub: {run.get('errorMessage')}"
+        message = f"{message}{skipped}"
+        logger.error(message)
+        return False, message, details
 
     def _reconcile_validation(self, entity, job_id, differences, breakdown, details) -> tuple:
         """Reconcile every difference of a finished Validator run and report the outcome."""
@@ -2431,11 +2535,12 @@ class PipelineManager:
         pipeline_id: str,
         entity_id: str,
         reconcile: bool = False,
+        mode: str = VALIDATION_MODE_FULL,
     ) -> tuple:
         """Validate one entity through the CoreHub Validator; see CoreHubClient."""
         logger.info(
-            "Validator execute pipeline=%s entity=%s reconcile=%s",
-            pipeline_id, entity_id, reconcile,
+            "Validator execute pipeline=%s entity=%s reconcile=%s mode=%s",
+            pipeline_id, entity_id, reconcile, mode,
         )
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
@@ -2444,6 +2549,7 @@ class PipelineManager:
             pipeline_id,
             entity_id,
             reconcile,
+            mode,
         )
 
 

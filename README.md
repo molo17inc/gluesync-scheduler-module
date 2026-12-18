@@ -478,6 +478,10 @@ Stored fields:
 - `pipeline_id` — pipeline the entities belong to
 - `entity_ids` — one or more entities to validate (required); each entity is validated sequentially
 - `validation_reconcile` — default `false`. When `true`, every difference found is written back to the target (`reconcileAll`). When `false`, a run that finds differences **fails the job** and the difference breakdown becomes the job's `last_error_message`.
+- `validation_mode` — default `full` (what every job did before the field existed; existing jobs, chained events and trigger flow events read `full` after the upgrade). One of:
+  - `full` — compare every row, as described below.
+  - `count_only` — only count the rows of source and target, without reading them (the Validator's *Count only*). The job **fails when the counts differ**, with both counts and Core Hub's explanation in `last_error_message` (for example when a target filter or a UDF keeps rows off the target: Core Hub's `COUNT_NOT_PREDICTABLE`). Cannot be combined with `validation_reconcile: true` (rejected with 422/400).
+  - `saved_settings` — run with the Validator settings saved for each entity (key, columns, mapping, options, WHERE conditions), read from `GET {corehub}/data-comparison/settings?pipelineId=&entityId=` at every run, so editing them in the Validator changes what the next scheduled run compares. A saved WHERE condition left null is the entity's own filter: Chronos sends the one from `defaults` in its place, and a blank one stays blank (no filter). An entity with no saved settings gets a plain `full` run (not `defaults`) and the job message says so. When the saved options are *Count only*, the run is judged as `count_only` and `validation_reconcile` is skipped, with a note in the message. Chained entities are not supported: Chronos sends no `tableId`.
 
 On fire, Chronos calls CoreHub:
 
@@ -486,8 +490,11 @@ POST {corehub}/data-comparison/runs
 {"pipelineId": "<pipeline>", "entityId": "<entity>"}
 ```
 
+`count_only` adds `"options": {"countOnly": true}`; `saved_settings` adds the saved fields with `"saveSettings": false`, so an automated run never overwrites them.
+
 CoreHub resolves the source/target agents and the primary-key comparison key from the entity definition. Chronos then polls `GET {corehub}/data-comparison/runs/{jobId}` until the run is terminal:
 
+- a count-only run (`countOnly` in the run summary) → success when `rowCountDifference` is `0`, else failure with both counts; never reconciled
 - `COMPLETED` (no differences) → success
 - `COMPLETED_WITH_WARNINGS` and `validation_reconcile: true` → `POST {corehub}/data-comparison/runs/{jobId}/reconciliation` with `{"reconcileAll": true}`; success only when nothing is skipped and there are no schema differences
 - `COMPLETED_WITH_WARNINGS` and `validation_reconcile: false` → failure with the counts (`N only in source, N only in target, N mismatching rows, N schema differences`)
