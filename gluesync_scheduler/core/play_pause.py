@@ -1795,9 +1795,10 @@ class CoreHubClient:
             params={"pipelineId": pipeline_id, "entityId": entity},
             timeout=self.DATA_VALIDATION_TRIGGER_TIMEOUT_SECONDS,
             raw=True,
+            retry_unavailable=True,
         )
         if not _hub_result_ok(response):
-            reason = response.get("message") if isinstance(response, dict) else response
+            reason = response.get("message") if isinstance(response, dict) else "Core Hub gave no usable answer"
             return None, f"Validation of entity {entity} could not read its saved Validator settings: {reason}"
         saved = saved_settings_run_fields(response)
         if saved is None:
@@ -1880,10 +1881,19 @@ class CoreHubClient:
     @staticmethod
     def _judge_count_only_validation(entity, run, details, reconcile) -> tuple:
         """A count-only run passes only when the two row counts match, whatever Core Hub explains."""
-        from gluesync_scheduler.models.entity_validation import describe_count_difference
+        from gluesync_scheduler.models.entity_validation import describe_count_difference, has_row_counts
+
+        skipped = ". Reconciliation skipped: a count-only run finds no rows to reconcile" if reconcile else ""
+        # Without the counts the difference would read 0 and pass a run nobody counted.
+        if not has_row_counts(run):
+            message = (
+                f"Count-only validation of entity {entity} could not be judged: Core Hub reported "
+                f"no row counts{skipped}"
+            )
+            logger.error(message)
+            return False, message, details
 
         counts = describe_count_difference(run)
-        skipped = ". Reconciliation skipped: a count-only run finds no rows to reconcile" if reconcile else ""
         difference = details["rowCountDifference"]
         if difference == 0:
             message = (

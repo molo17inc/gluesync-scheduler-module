@@ -192,6 +192,14 @@ def row_count_difference(run: Optional[Dict[str, Any]]) -> int:
     return _as_int(summary.get("sourceRowsCount")) - _as_int(summary.get("targetRowsCount"))
 
 
+def has_row_counts(run: Optional[Dict[str, Any]]) -> bool:
+    """True when the summary carries ``rowCountDifference`` or both row counts to compute it from."""
+    summary = run or {}
+    if summary.get("rowCountDifference") is not None:
+        return True
+    return summary.get("sourceRowsCount") is not None and summary.get("targetRowsCount") is not None
+
+
 def describe_count_difference(run: Optional[Dict[str, Any]]) -> str:
     """Human readable row counts, e.g. ``1000 source rows, 998 target rows``."""
     summary = run or {}

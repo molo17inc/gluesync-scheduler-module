@@ -16,6 +16,7 @@ from gluesync_scheduler.models.entity_validation import (
     describe_count_difference,
     describe_differences,
     entity_validation_http_payload,
+    has_row_counts,
     require_entity_validation_fields,
     row_count_difference,
     saved_settings_run_fields,
@@ -488,8 +489,10 @@ def _count_run(status, source, target, **extra):
 
 
 def _recording_fetch(calls, run, settings=None):
-    def fake_fetch(path, method="GET", body=None, params=None, timeout=None, raw=False):
+    def fake_fetch(path, method="GET", body=None, params=None, timeout=None, raw=False, retry_unavailable=None):
         calls.append({"path": path, "method": method, "body": body, "params": params})
+        if retry_unavailable is not None:
+            calls[-1]["retry_unavailable"] = retry_unavailable
         if path == "/data-comparison/settings":
             return settings
         if method == "POST" and path.endswith("/reconciliation"):
@@ -579,6 +582,28 @@ def test_count_only_request_is_judged_on_counts_without_count_only_in_the_summar
     assert "row count difference of 1" in message
 
 
+@pytest.mark.parametrize("counts", [{}, {"sourceRowsCount": 5}, {"targetRowsCount": 5}])
+def test_count_only_run_fails_when_core_hub_reports_no_row_counts(monkeypatch, counts):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    monkeypatch.setenv("SCHEDULER_VALIDATION_POLL_SECONDS", "0.01")
+    calls = []
+    # No rowCountDifference and not both counts: the difference would read 0 and pass.
+    run = _run("COMPLETED", countOnly=True, **counts)
+    client = _client(_recording_fetch(calls, run))
+    ok, message, _ = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "count_only")
+    assert ok is False
+    assert "could not be judged: Core Hub reported no row counts" in message
+    assert not any(call["path"].endswith("/reconciliation") for call in calls)
+
+
+def test_has_row_counts():
+    assert has_row_counts({"rowCountDifference": 0}) is True
+    assert has_row_counts({"sourceRowsCount": 0, "targetRowsCount": 0}) is True
+    assert has_row_counts({"sourceRowsCount": 3}) is False
+    assert has_row_counts(None) is False
+
+
 def test_saved_settings_mode_sends_the_saved_settings(monkeypatch):
     from gluesync_scheduler.core.play_pause import CoreHubClient
 
@@ -607,6 +632,8 @@ def test_saved_settings_mode_sends_the_saved_settings(monkeypatch):
     assert calls[0] == {
         "path": "/data-comparison/settings", "method": "GET", "body": None,
         "params": {"pipelineId": "pipe-1", "entityId": "ent-1"},
+        # A read: safe to send again after a 502/503.
+        "retry_unavailable": True,
     }
     assert calls[1]["body"] == {
         "pipelineId": "pipe-1",
@@ -659,6 +686,20 @@ def test_saved_settings_mode_fails_when_the_settings_cannot_be_read():
     ok, message, _ = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "saved_settings")
     assert ok is False
     assert "could not read its saved Validator settings: Permission denied" in message
+    assert not any(call["path"] == "/data-comparison/runs" for call in calls)
+
+
+@pytest.mark.parametrize("answer", [None, ["not", "a", "dict"], "<html>gateway</html>"])
+def test_saved_settings_mode_uses_a_fixed_reason_when_the_answer_is_not_a_dict(answer):
+    from gluesync_scheduler.core.play_pause import CoreHubClient
+
+    calls = []
+    client = _client(_recording_fetch(calls, None, answer))
+    ok, message, _ = CoreHubClient.execute_entity_validation(client, "pipe-1", "ent-1", False, "saved_settings")
+    assert ok is False
+    assert message == (
+        "Validation of entity ent-1 could not read its saved Validator settings: Core Hub gave no usable answer"
+    )
     assert not any(call["path"] == "/data-comparison/runs" for call in calls)
 
 
