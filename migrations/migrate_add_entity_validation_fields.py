@@ -15,6 +15,7 @@ _COLUMNS = (
     ("chained_job_events", "validation_reconcile", "BOOLEAN NOT NULL DEFAULT 0"),
     ("trigger_flow_events", "validation_reconcile", "BOOLEAN NOT NULL DEFAULT 0"),
     # GS-1564: existing rows read 'full', the comparison every job ran before.
+    # 'full' must match VALIDATION_MODE_FULL in gluesync_scheduler/models/entity_validation.py.
     ("scheduled_jobs", "validation_mode", "VARCHAR NOT NULL DEFAULT 'full'"),
     ("chained_job_events", "validation_mode", "VARCHAR NOT NULL DEFAULT 'full'"),
     ("trigger_flow_events", "validation_mode", "VARCHAR NOT NULL DEFAULT 'full'"),

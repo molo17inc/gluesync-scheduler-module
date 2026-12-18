@@ -29,6 +29,7 @@ from sqlalchemy.sql.sqltypes import TIMESTAMP
 
 from gluesync_scheduler.config.settings import settings
 from gluesync_scheduler.db.database import Base
+from gluesync_scheduler.models.entity_validation import VALIDATION_MODE_FULL
 from gluesync_scheduler.models.utc_datetime import UTCDateTime
 
 
@@ -160,7 +161,7 @@ class ScheduledJob(Base):
     idempotency_key = Column(String, nullable=True)
     allow_ai_run_loop = Column(Boolean, default=False, nullable=False)
     validation_reconcile = Column(Boolean, default=False, nullable=False)
-    validation_mode = Column(String, default='full', nullable=False, server_default='full')
+    validation_mode = Column(String, default=VALIDATION_MODE_FULL, nullable=False, server_default=VALIDATION_MODE_FULL)
     viz_id = Column(String, nullable=True)
     visualize_parameters = Column(Text, nullable=True)
     audit_older_than_days = Column(Integer, nullable=True)
@@ -209,7 +210,7 @@ class ChainedJobEvent(Base):
     idempotency_key = Column(String, nullable=True)
     allow_ai_run_loop = Column(Boolean, default=False, nullable=False)
     validation_reconcile = Column(Boolean, default=False, nullable=False)
-    validation_mode = Column(String, default='full', nullable=False, server_default='full')
+    validation_mode = Column(String, default=VALIDATION_MODE_FULL, nullable=False, server_default=VALIDATION_MODE_FULL)
     viz_id = Column(String, nullable=True)
     visualize_parameters = Column(Text, nullable=True)
     audit_older_than_days = Column(Integer, nullable=True)
@@ -261,7 +262,7 @@ class TriggerFlowEvent(Base):
     idempotency_key = Column(String, nullable=True)
     allow_ai_run_loop = Column(Boolean, default=False, nullable=False)
     validation_reconcile = Column(Boolean, default=False, nullable=False)
-    validation_mode = Column(String, default='full', nullable=False, server_default='full')
+    validation_mode = Column(String, default=VALIDATION_MODE_FULL, nullable=False, server_default=VALIDATION_MODE_FULL)
     viz_id = Column(String, nullable=True)
     visualize_parameters = Column(Text, nullable=True)
     audit_older_than_days = Column(Integer, nullable=True)
