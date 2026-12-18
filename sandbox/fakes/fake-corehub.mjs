@@ -491,15 +491,53 @@ const coreHub = async (req, path, q, body, who) => {
     }
   }
 
+  // Saved Validator settings: an entity named *-saved-count* keeps Count only, *-saved* a key and a
+  // null source WHERE condition (filled from `defaults`), any other has none. Null fields are left out, as Core Hub does.
+  if (path === '/data-comparison/settings' && m === 'GET') {
+    const entityId = String(q.get('entityId') || '');
+    const defaults = { options: { applyMappingFunction: true }, queryOptions: { whereConditionSource: "region = 'EU'" } };
+    if (!entityId.includes('saved')) return json(200, { defaults });
+    const settings = entityId.includes('saved-count')
+      ? { options: { countOnly: true } }
+      : { comparisonKey: ['id'], queryOptions: { whereConditionTarget: '', rawColumns: ['id'] } };
+    return json(200, {
+      settings: { pipelineId: q.get('pipelineId'), entityId, settings, updatedAt: '2026-12-17T10:00:00Z', updatedBy: 'admin' },
+      defaults,
+    });
+  }
+
   if (seg[0] === 'data-comparison' && seg[1] === 'runs') {
     if (seg.length === 2 && m === 'POST') {
       const id = `val-${(state.seqCounters.validations += 1)}`;
       const diffs = String(body?.entityId || '').includes('diff');
-      state.validations.set(id, { id, entityId: body?.entityId, diffs, polls: 0, reconciled: false });
+      const countOnly = body?.options?.countOnly === true;
+      state.validations.set(id, { id, entityId: body?.entityId, diffs, countOnly, polls: 0, reconciled: false });
       return json(202, { jobId: id });
     }
     const v = state.validations.get(seg[2]);
     if (!v) return json(404, { message: `Run ${seg[2]} not found` });
+    if (seg.length === 3 && m === 'GET' && v.countOnly) {
+      v.polls += 1;
+      if (v.polls < 2) return json(200, { jobId: v.id, status: 'RUNNING' });
+      const targetRows = v.diffs ? 997 : 1000;
+      // A count-only run reads no row: only the two counts and their difference are set.
+      return json(200, {
+        jobId: v.id,
+        status: v.diffs ? 'COMPLETED_WITH_WARNINGS' : 'COMPLETED',
+        errorCode: v.diffs ? 'ROW_COUNT_MISMATCH' : undefined,
+        errorMessage: v.diffs ? `Source counts 1000 rows and target ${targetRows}` : undefined,
+        countOnly: true,
+        sourceRowsCount: 1000,
+        targetRowsCount: targetRows,
+        rowCountDifference: 1000 - targetRows,
+        sourceRowsScanned: 0,
+        targetRowsScanned: 0,
+        missingInTargetCount: 0,
+        missingInSourceCount: 0,
+        rowMismatchesCount: 0,
+        schemaDifferencesCount: 0,
+      });
+    }
     if (seg.length === 3 && m === 'GET') {
       v.polls += 1;
       if (v.polls < 2) return json(200, { jobId: v.id, status: 'RUNNING' });

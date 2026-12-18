@@ -84,8 +84,10 @@ from gluesync_scheduler.models.ai_agent_run import (
     source_run_or_fire_id,
 )
 from gluesync_scheduler.models.entity_validation import (
+    VALIDATION_MODE_FULL,
     entity_validation_http_payload,
     validation_http_timeout_seconds,
+    validation_mode_of,
 )
 from gluesync_scheduler.models.visualize_refresh import visualize_internal_payload
 from gluesync_scheduler.models.corehub_backup import chain_event_payload as corehub_backup_chain_payload
@@ -120,6 +122,7 @@ class ExecutableEvent:
     idempotency_key: Optional[str] = None
     allow_ai_run_loop: bool = False
     validation_reconcile: bool = False
+    validation_mode: str = VALIDATION_MODE_FULL
     viz_id: Optional[str] = None
     visualize_parameters: Optional[Any] = None
     audit_older_than_days: Optional[int] = None
@@ -154,6 +157,7 @@ class ExecutableEvent:
             idempotency_key=getattr(event, "idempotency_key", None),
             allow_ai_run_loop=bool(getattr(event, "allow_ai_run_loop", False)),
             validation_reconcile=bool(getattr(event, "validation_reconcile", False)),
+            validation_mode=validation_mode_of(event),
             viz_id=getattr(event, "viz_id", None),
             visualize_parameters=getattr(event, "visualize_parameters", None),
             audit_older_than_days=getattr(event, "audit_older_than_days", None),

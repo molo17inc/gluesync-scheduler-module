@@ -14,6 +14,11 @@ _COLUMNS = (
     ("scheduled_jobs", "validation_reconcile", "BOOLEAN NOT NULL DEFAULT 0"),
     ("chained_job_events", "validation_reconcile", "BOOLEAN NOT NULL DEFAULT 0"),
     ("trigger_flow_events", "validation_reconcile", "BOOLEAN NOT NULL DEFAULT 0"),
+    # GS-1564: existing rows read 'full', the comparison every job ran before.
+    # 'full' must match VALIDATION_MODE_FULL in gluesync_scheduler/models/entity_validation.py.
+    ("scheduled_jobs", "validation_mode", "VARCHAR NOT NULL DEFAULT 'full'"),
+    ("chained_job_events", "validation_mode", "VARCHAR NOT NULL DEFAULT 'full'"),
+    ("trigger_flow_events", "validation_mode", "VARCHAR NOT NULL DEFAULT 'full'"),
 )
 
 
@@ -53,7 +58,7 @@ def _add_column_if_missing(conn, table_name, column_name, column_type):
 
 
 def add_entity_validation_fields(engine):
-    """Add the Validator reconcile toggle used by Chronos entity_validate tasks."""
+    """Add the Validator reconcile toggle and mode used by Chronos entity_validate tasks."""
     with engine.connect() as conn:
         for table_name, column_name, column_type in _COLUMNS:
             _add_column_if_missing(conn, table_name, column_name, column_type)

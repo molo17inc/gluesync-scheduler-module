@@ -1601,7 +1601,11 @@ async def execute_corehub_backup(
 
 
 def _parse_entity_validation_body(body: Optional[dict]) -> dict:
-    from gluesync_scheduler.models.entity_validation import VALIDATION_RECONCILE
+    from gluesync_scheduler.models.entity_validation import (
+        VALIDATION_MODE,
+        VALIDATION_RECONCILE,
+        coerce_validation_mode,
+    )
 
     body = body or {}
     raw_ids = body.get("entity_ids")
@@ -1613,9 +1617,14 @@ def _parse_entity_validation_body(body: Optional[dict]) -> dict:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="entity_validate requires at least one entity_id",
         )
+    try:
+        mode = coerce_validation_mode(body.get(VALIDATION_MODE))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
     return {
         "entity_ids": entity_ids,
         "reconcile": bool(body.get(VALIDATION_RECONCILE, False)),
+        "mode": mode,
     }
 
 
@@ -1634,21 +1643,23 @@ async def execute_entity_validation(
     Blocks until every comparison (and the optional reconciliation) has finished.
     Without ``validation_reconcile`` any difference is reported as a failure whose
     ``detail`` carries the breakdown, so the scheduled job records it as its error.
+    ``validation_mode`` (``full``, ``count_only``, ``saved_settings``) picks what is compared;
+    a count-only run fails when the row counts differ.
 
     **INTERNAL USE ONLY**: localhost / scheduler-internal callers (cron, chains, trigger flows).
     """
     cron_job_identifier = getattr(request.state, "cron_job_identifier", None)
     parsed = _parse_entity_validation_body(body)
     logger.info(
-        "Received entity validation request pipeline=%s entities=%s reconcile=%s",
-        pipeline_id, parsed["entity_ids"], parsed["reconcile"],
+        "Received entity validation request pipeline=%s entities=%s reconcile=%s mode=%s",
+        pipeline_id, parsed["entity_ids"], parsed["reconcile"], parsed["mode"],
     )
     try:
         pipeline_manager = PipelineManager()
         outcomes = []
         for entity_id in parsed["entity_ids"]:
             success, message, details = await pipeline_manager.execute_entity_validation(
-                pipeline_id, entity_id, parsed["reconcile"],
+                pipeline_id, entity_id, parsed["reconcile"], parsed["mode"],
             )
             outcomes.append({"entity_id": entity_id, "success": success, "message": message, **(details or {})})
 
@@ -1664,6 +1675,7 @@ async def execute_entity_validation(
             "data": {
                 "pipeline_id": pipeline_id,
                 "reconcile": parsed["reconcile"],
+                "mode": parsed["mode"],
                 "entities": outcomes,
             },
         }
