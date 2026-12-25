@@ -223,14 +223,12 @@ deploy-linux:
       fi
 
     # The digest of what was published, for sign-images: a tag could move before that job runs. Before the FTP
-    # step, which ends the script on a beta tag.
+    # step, which ends the script on a beta tag. Alphas write it too, so that an alpha tests this step.
     - |
-      if [[ "$CI_COMMIT_TAG" != tag-* ]]; then
-        DIGEST=$(docker buildx imagetools inspect "$VERSION_TAG" --format '{{.Manifest.Digest}}')
-        [[ "$DIGEST" == sha256:* ]] || { echo "❌ No digest for $VERSION_TAG"; exit 1; }
-        mkdir -p digests
-        echo "${DEFAULT_NAME}@${DIGEST}" > "digests/linux${IMAGE_TAG_SUFFIX}.txt"
-      fi
+      DIGEST=$(docker buildx imagetools inspect "$VERSION_TAG" --format '{{.Manifest.Digest}}')
+      [[ "$DIGEST" == sha256:* ]] || { echo "❌ No digest for $VERSION_TAG"; exit 1; }
+      mkdir -p digests
+      echo "${DEFAULT_NAME}@${DIGEST}" > "digests/linux${IMAGE_TAG_SUFFIX}.txt"
 
     # Export per-architecture tarballs to FTP (not for beta tags: beta ships as Docker images only)
     - |

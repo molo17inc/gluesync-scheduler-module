@@ -144,6 +144,19 @@ gluesync-scheduler-module/
    docker run -p 1717:1717 -e GLUESYNC_HOST=http://your-core-hub:1717 gluesync-scheduler-module:latest
    ```
 
+## Verifying an image
+
+The GA images released after 0.3.9 and the beta images after 0.1.79 are signed: the Linux, the Debian and the Windows
+ones. Check one with [cosign](https://docs.sigstore.dev/cosign/) 3 and the public key in this repository,
+[`cosign.pub`](cosign.pub):
+
+```bash
+cosign verify --key cosign.pub molo17/gluesync-chronos:<version>
+```
+
+With cosign 2.6, add `--new-bundle-format`. The command fails when the image has no signature or was not signed by
+MOLO17's key. Alpha images are not signed.
+
 ## Configuration
 
 Configure the application using environment variables:

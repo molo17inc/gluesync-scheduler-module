@@ -218,17 +218,16 @@
     - if ($LASTEXITCODE -ne 0) { throw "❌ Docker push failed" }
     - Write-Host "✅ Pushed $VERSION_TAG_WINDOWS"
 
-    # The digest of what was pushed, for sign-images (alphas are not signed)
+    # The digest of what was pushed, for sign-images. Alphas are not signed, but write it too, so that an
+    # alpha tests this step.
     - |
-      if ($env:CI_COMMIT_TAG -notmatch '^tag-') {
-        $repoDigest = docker image inspect --format '{{index .RepoDigests 0}}' "$VERSION_TAG_WINDOWS"
-        if ($LASTEXITCODE -ne 0 -or $repoDigest -notmatch "^$([regex]::Escape($IMAGE_NAME))@sha256:[0-9a-f]{64}$") {
-          throw "❌ No digest for ${VERSION_TAG_WINDOWS}: $repoDigest"
-        }
-        $digestDir = Join-Path $env:CI_PROJECT_DIR "digests"
-        $null = New-Item -ItemType Directory -Path $digestDir -Force
-        Set-Content -Path (Join-Path $digestDir "windows-$env:WINDOWS_TAG.txt") -Value $repoDigest -Encoding ascii
+      $repoDigest = docker image inspect --format '{{index .RepoDigests 0}}' "$VERSION_TAG_WINDOWS"
+      if ($LASTEXITCODE -ne 0 -or $repoDigest -notmatch "^$([regex]::Escape($IMAGE_NAME))@sha256:[0-9a-f]{64}$") {
+        throw "❌ No digest for ${VERSION_TAG_WINDOWS}: $repoDigest"
       }
+      $digestDir = Join-Path $env:CI_PROJECT_DIR "digests"
+      $null = New-Item -ItemType Directory -Path $digestDir -Force
+      Set-Content -Path (Join-Path $digestDir "windows-$env:WINDOWS_TAG.txt") -Value $repoDigest -Encoding ascii
 
     # Tag and push latest-windows for release branches
     - |
