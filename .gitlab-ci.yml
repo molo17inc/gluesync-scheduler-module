@@ -313,6 +313,7 @@ sign-images:
         TRY=1
         until cosign verify --key cosign.pub "$IMAGE" > /dev/null; do
           [ "$TRY" -lt 6 ] || { echo "❌ $IMAGE does not verify"; exit 1; }
+          echo "Not listed yet after check $TRY of 6: checking again in 10 s"
           TRY=$((TRY + 1))
           sleep 10
         done
