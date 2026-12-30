@@ -776,7 +776,7 @@ The scheduler also supports standard cron expressions for more advanced scheduli
 │ ┌───────────── hour (0 - 23)
 │ │ ┌───────────── day of the month (1 - 31)
 │ │ │ ┌───────────── month (1 - 12)
-│ │ │ │ ┌───────────── day of the week (0 - 6) (Sunday to Saturday)
+│ │ │ │ ┌───────────── day of the week (0 - 7, 0 and 7 are Sunday, or sun - sat)
 │ │ │ │ │
 │ │ │ │ │
 * * * * *
@@ -810,6 +810,20 @@ To schedule jobs for specific days of the week, you can use comma-separated valu
 - `0 8 * * 1,3,5` - Run at 8:00 AM on Monday, Wednesday, and Friday
 - `30 18 * * 1-5` - Run at 6:30 PM on weekdays (Monday through Friday)
 - `0 12 * * 0,6` - Run at 12:00 PM on weekends (Saturday and Sunday)
+- `0 22 * * 5-7` - Run at 10:00 PM from Friday to Sunday (`7` is Sunday too)
+- `0 6 * * */2` - Run at 6:00 AM on Sunday, Tuesday, Thursday and Saturday (every second day, counted from Sunday)
+- `0 8 * * mon-fri` - Run at 8:00 AM on weekdays, with names
+
+The nth weekday of the month is not supported: `5#2` is refused, and `fri#2` runs every Friday, as before. For the second Friday, use `0 9 8-14 * 5` with `"day_or": false` (see below).
+
+Versions before this one fired ranges and steps of numbers one day late: `1-5` ran Tuesday to Saturday. Jobs with such a schedule fire on the days above from the first start of this version on, which logs each of them with its old and new days. Four kinds of job need a look before the update:
+
+- a range shifted on purpose to make up for this, such as `0-4` to run Monday to Friday: write `1-5` instead, or it runs Sunday to Thursday
+- a job that never ran because its weekdays were refused (`7`, `5-7`, `mon-fri`, `1-5/2`, saved by editing a job): it runs from the update on, unless it is disabled
+- a name with a step, such as `mon/2`: it ran on Mondays only, and now runs on Monday, Wednesday, Friday and Sunday, as `1/2` does
+- two jobs that work as a pair, such as an enter and an exit maintenance: update before the first one is due or after the second one has run, not in between. The second one moves to its new days too, so an exit due on the next morning can wait for days, while an enter missed during the update is still replayed. Run the exit by hand in that case
+
+A run missed while Chronos was down for the update is replayed by the days the job had before, within the usual limits: at most one hour late, an exit from maintenance whatever its age. This holds for the first update to this version, from a version that already has `day_or`. After going back to an older version, or when updating from one without `day_or`, check by hand whether such a job missed a run.
 
 #### Day-of-month and day-of-week (`day_or`)
 

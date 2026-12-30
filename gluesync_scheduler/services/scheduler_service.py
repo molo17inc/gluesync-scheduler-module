@@ -38,6 +38,7 @@ from croniter import croniter
 from sqlalchemy.orm import Session
 
 from gluesync_scheduler.core import metrics as chronos_metrics
+from gluesync_scheduler.core.cron_weekdays import cron_weekday_names
 from gluesync_scheduler.core.job_changes import job_changes
 from gluesync_scheduler.models.models import ScheduledJob, TaskType
 from gluesync_scheduler.core.runs_in_progress import track_run
@@ -78,45 +79,16 @@ def _build_trigger(use_or, minute, hour, day, month, day_of_week, tz):
     ])
 
 
-# Standard cron weekday numbers (0=Sunday) to day names, for validation/logging
-_CRON_DAY_NAMES = {
-    "0": "sunday", "1": "monday", "2": "tuesday", "3": "wednesday",
-    "4": "thursday", "5": "friday", "6": "saturday",
-}
-
-# Standard cron weekday numbers (0=Sunday) to the names APScheduler expects,
-# because APScheduler has inconsistent handling of numeric weekdays
-_CRON_DAY_TO_APSCHEDULER = {
-    "0": "sun", "1": "mon", "2": "tue", "3": "wed",
-    "4": "thu", "5": "fri", "6": "sat",
-}
-
 # Python weekday() (0=Monday) to the APScheduler day abbreviation
 _PYTHON_WEEKDAY_TO_APSCHEDULER = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
-def _log_run_days(day_of_week: str) -> None:
-    """Log the actual days of week a job will run on (for validation)."""
-    if day_of_week == _WILDCARD:
-        logger.info("Job will run every day")
-        return
-    day_names = []
-    for part in day_of_week.split(','):
-        if "-" in part:
-            start, end = part.split("-")
-            day_names.extend(
-                _CRON_DAY_NAMES[str(d)] for d in range(int(start), int(end) + 1) if str(d) in _CRON_DAY_NAMES
-            )
-        elif part in _CRON_DAY_NAMES:
-            day_names.append(_CRON_DAY_NAMES[part])
-    logger.info(f"Job will run on these days: {day_names}")
-
-
 def _to_apscheduler_day_of_week(day_of_week: str) -> str:
-    """Convert standard cron day numbers to APScheduler day names (ranges/unknown parts pass through)."""
-    if day_of_week == _WILDCARD:
+    """The weekday field for APScheduler: day names, since it counts the numbers from Monday."""
+    days = cron_weekday_names(day_of_week)
+    if len(days) == 7:
         return _WILDCARD
-    return ','.join(_CRON_DAY_TO_APSCHEDULER.get(part, part) for part in day_of_week.split(','))
+    return ','.join(day[:3] for day in days)
 
 
 def _log_next_run(next_run: datetime, cron_dow: str, use_or: bool, tz) -> None:
@@ -329,8 +301,8 @@ class SchedulerService:
             # Create the job in the scheduler
             job_id = f"job_{job.id}"
 
-            _log_run_days(day_of_week)
             trigger, cron_dow, use_or, tz = _trigger_for_job(job)
+            logger.info("Job will run on these days: %s", cron_dow)
             logger.info(f"Using timezone {tz.key} for job {job_id}")
             
             _validate_next_run(trigger, job_id, job.cron_expression, cron_dow, use_or, tz)

@@ -873,9 +873,9 @@ async def test_saving_the_same_schedule_before_the_job_load_keeps_the_miss(chron
 
 
 @pytest.mark.parametrize("loaded", [False, True])
-@pytest.mark.parametrize("day, kept", [("*", True), ("1-31", False)])
-async def test_an_every_day_job_saved_with_the_days_the_api_returned(chronos, loaded, day, kept):
-    """The UI sends back schedule_days, all seven for a *; beside a restricted day of the month they are OR-ed."""
+@pytest.mark.parametrize("day", ["*", "1-31"])
+async def test_an_every_day_job_saved_with_the_days_the_api_returned(chronos, loaded, day):
+    """The UI sends back schedule_days, all seven for a *; croniter reads them as *, whatever the day of the month."""
     fire = minutes_ago(5)
     job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
     with chronos.session_factory() as db:
@@ -891,7 +891,7 @@ async def test_an_every_day_job_saved_with_the_days_the_api_returned(chronos, lo
             change = {"cron_expression": f"{fire.minute} {fire.hour} {day} * 0,1,2,3,4,5,6"}
         jobs.update_job(job_id, JobUpdate(name="renamed", timezone_name="UTC", **change))
 
-    assert [(run.job_id, run.fire_time) for run in chronos.start()] == ([(job_id, fire)] if kept else [])
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
 
 
 async def test_toggling_on_an_enabled_job_before_the_job_load_keeps_the_miss(chronos):
@@ -969,22 +969,19 @@ async def test_next_run_of_a_job_without_a_timezone_is_when_it_fires(module, chr
     assert chronos.job(job_id).next_run.replace(tzinfo=UTC) == fires_at.astimezone(UTC)
 
 
-async def test_a_weekday_range_saved_as_a_list_is_a_new_schedule(module, chronos, monkeypatch):
-    """APScheduler counts the weekdays of a range from Monday and those of a list from Sunday."""
-    service = module.SchedulerService.get_instance()
-    monkeypatch.setattr(job_service, "scheduler_service", service)
-    fire = minutes_ago(-120)
-    first = int(fire.strftime("%w")) % 5 + 1
+@pytest.mark.parametrize("last, replayed", [(1, True), (2, False)], ids=["the same days", "one day more"])
+async def test_a_weekday_range_saved_as_a_list_keeps_its_missed_run(chronos, last, replayed):
+    fire = minutes_ago(5)
+    first = int(fire.strftime("%w"))
     job_id = chronos.add_job("job", fire)
     with chronos.session_factory() as db:
         db.get(ScheduledJob, job_id).cron_expression = f"{fire.minute} {fire.hour} * * {first}-{first + 1}"
         db.commit()
-        chronos.start()
+        days = ",".join(str((first + offset) % 7) for offset in range(last + 1))
         job_service.JobService(db).update_job(job_id, JobUpdate(
-            cron_expression=f"{fire.minute} {fire.hour} * * {first},{first + 1}", timezone_name="UTC"))
+            cron_expression=f"{fire.minute} {fire.hour} * * {days}", timezone_name="UTC"))
 
-    fires_at = service.scheduler.get_job(f"job_{job_id}").next_run_time
-    assert chronos.job(job_id).next_run.replace(tzinfo=UTC) == fires_at
+    assert bool(chronos.start()) == replayed
 
 
 async def test_enabling_forgets_old_fires_of_a_cron_only_the_scheduler_reads(module, chronos, monkeypatch):
@@ -1011,15 +1008,32 @@ async def test_saving_a_disabled_job_moves_an_old_next_run(chronos, change):
     assert chronos.job(job_id).next_run.replace(tzinfo=UTC) > datetime.now(UTC)
 
 
-@pytest.mark.parametrize("change", ["create", "toggle", "update", "reschedule"])
-async def test_the_first_fire_after_an_edit_is_seen_when_missed(module, chronos, monkeypatch, change):
-    """croniter reads a weekday range a day earlier than the scheduler: its next_run can be too late."""
+@pytest.mark.parametrize("written, corrected", [("fri1", "fri"), ("fri#l", "fri"), ("mon/0", "mon"), ("mon#22", "mon")])
+async def test_correcting_a_weekday_croniter_cannot_read_makes_a_new_schedule(
+        module, chronos, monkeypatch, written, corrected):
+    """Beside a day of the month: the two are OR-ed only when croniter can read them."""
     service = module.SchedulerService.get_instance()
     monkeypatch.setattr(job_service, "scheduler_service", service)
+    now = datetime.now(UTC)
+    job_id = chronos.add_job("job", now)
+    with chronos.session_factory() as db:
+        job = db.get(ScheduledJob, job_id)
+        job.cron_expression = f"0 9 15 * {written}"
+        job.next_run = module._trigger_for_job(job)[0].get_next_fire_time(None, now)
+        db.commit()
+        job_service.JobService(db).update_job(
+            job_id, JobUpdate(cron_expression=f"0 9 15 * {corrected}", timezone_name="UTC"))
+    assert chronos.job(job_id).next_run.replace(tzinfo=UTC) == service.next_fire_time(job_id)
+
+
+@pytest.mark.parametrize("change", ["create", "toggle", "update", "reschedule"])
+async def test_the_first_fire_after_an_edit_is_seen_when_missed(module, chronos, monkeypatch, change):
+    """The next_run stored is that of the scheduler, also when croniter gives a later one."""
+    service = module.SchedulerService.get_instance()
+    monkeypatch.setattr(job_service, "scheduler_service", service)
+    monkeypatch.setattr(job_service, "next_cron_fire", lambda *_, **__: minutes_ago(-90 * 24 * 60))
     fire = minutes_ago(5)
-    today = int(fire.strftime("%w"))
-    first = today - 1 if today else 5  # the range has a fire of the scheduler croniter does not see
-    cron = f"{fire.minute} {fire.hour} * * {first}-{first + 1}"
+    cron = f"{fire.minute} {fire.hour} 1-28 * *"
     job_id = chronos.add_job("job", fire, enabled=change == "reschedule")
     with chronos.session_factory() as db:
         edited = job_service.JobService(db)

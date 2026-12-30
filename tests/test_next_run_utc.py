@@ -142,9 +142,9 @@ def _marker_rows(engine):
     return _raw(engine, f"SELECT key FROM settings WHERE key = '{MARKER_KEY}'")
 
 
-def test_migration_is_registered_last_after_the_settings_migration():
+def test_migration_is_registered_after_the_columns_and_before_the_reader_of_next_run():
     names = [module for module, _ in MIGRATIONS]
-    assert names[-1] == "migrate_next_run_to_utc"
+    assert names[-2:] == ["migrate_next_run_to_utc", "migrate_cron_weekdays"]
     assert names.index("migrate_add_settings_table") < names.index("migrate_next_run_to_utc")
 
 
