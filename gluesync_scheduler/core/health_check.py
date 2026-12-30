@@ -29,7 +29,7 @@ A background ``asyncio`` task that calls CoreHub's
 JWT token.  When the token is rejected (401) or CoreHub is
 unreachable, the check automatically triggers a force-reconnect
 of the SDK client so that scheduled jobs don't fail with a stale
-token.
+token.  A force-reconnect that failed is tried again at the next check.
 
 Configuration (environment variables):
 
@@ -184,6 +184,12 @@ class CoreHubHealthCheck:
     async def _check_once(self) -> None:
         """Perform a single health check tick."""
         from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
+
+        # Nothing else retries a forced re-login that failed
+        if gluesync_sdk_client and gluesync_sdk_client.relogin_failed:
+            logger.warning("CoreHub health check: the last re-login failed, trying again")
+            await self._trigger_reconnect()
+            return
 
         # Skip if the SDK client is not ready yet
         if not gluesync_sdk_client or not gluesync_sdk_client.is_initialized:

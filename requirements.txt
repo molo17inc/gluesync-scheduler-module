@@ -17,4 +17,4 @@ tzdata>=2025.2
 PyJWT>=2.0.1
 cryptography>=41.0.0
 typing-extensions>=3.7.4.3
-gluesync-sdk==0.1.1
+gluesync-sdk==0.1.2

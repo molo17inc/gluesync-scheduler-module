@@ -964,7 +964,9 @@ still valid and CoreHub will recover on its own.
 The health check starts after the SDK client initializes (during
 FastAPI startup) and stops cleanly during shutdown. If the SDK
 client is not yet initialized, the health check skips that tick
-and waits for the next one.
+and waits for the next one. A force-reconnect that failed (for
+example because the licence file could not be read) is tried again
+at the next tick.
 
 | Variable                                | Default | Description                                                |
 | --------------------------------------- | ------- | ---------------------------------------------------------- |
