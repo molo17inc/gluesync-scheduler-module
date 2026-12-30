@@ -5,7 +5,7 @@ import { pipelineState, ranFailed, ranOk } from './common.mjs';
 
 export default {
   name: 'corehub-faults',
-  description: 'Core Hub misbehaving while Chronos is connected: 5xx, dropped connections, slow answers, rejected introspection, 401 on the module token',
+  description: 'Core Hub misbehaving while Chronos is connected: 5xx, dropped connections, slow answers, an unreadable webhook list, rejected introspection, 401 on the module token',
   async run(ctx) {
     const { inst, api } = await ctx.resetMain();
     ctx.usedMain = true;
@@ -56,6 +56,20 @@ export default {
     const f3 = await slow;
     ctx.check('a 9 s answer still succeeds', ranOk(f3.r), `HTTP ${f3.r.status}`);
     ctx.check('the REST API keeps answering while a command waits on Core Hub', probes.every(s => s === 307), `probe statuses ${probes.join(',')}`);
+
+    // ---- the webhook list, which Chronos saves whole, cannot be read
+    const newFlow = name => api.post(`create ${name}`, '/api/triggers/', { name, platform_event: 'ENTITY_CDC_STARTED', events: [{ task_type: 'pipeline_stop', pipeline_id: 'pl-extra', execution_mode: 'async' }] });
+    const hookIds = async () => ((await corehub.state()).webhooks.chronos || []).map(h => h.id);
+    const flows = [(await newFlow('webhook before')).json];
+    for (const [label, count, saved] of [['one failed read', 1, true], ['only failed reads', 3, false]]) {
+      const before = await hookIds();
+      await corehub.addFault({ mode: 'status', status: 500, count, match: { method: 'GET', path: '/global-config/webhooks' } });
+      flows.push((await newFlow(`webhook after ${label}`)).json);
+      const after = await hookIds();
+      ctx.check(`${label} of Core Hub's webhook list keeps the webhooks that are there`, before.length > 0 && before.every(id => after.includes(id)), `${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+      ctx.check(`${label}: the new webhook is ${saved ? 'registered at the next attempt' : 'not registered'}`, after.includes(`chronos-platform-${flows.at(-1)?.id}`) === saved, JSON.stringify(after));
+    }
+    for (const flow of flows) await api.del('delete webhook flow', `/api/triggers/${flow?.id}`);
 
     // ---- introspection (UI calls) while Core Hub /authentication/me is failing
     await corehub.addFault({ mode: 'status', status: 500, count: 3, match: { path: '/authentication/me' } });

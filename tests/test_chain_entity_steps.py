@@ -490,7 +490,7 @@ def test_the_timeout_says_that_the_webhook_could_not_be_registered():
     hub = Hub()
 
     async def refused(_webhook, _url, on_failure):
-        on_failure(1, 1, SimpleNamespace(status_code=500, text="disk full"))
+        on_failure(1, 1, "HTTP 500: disk full")
         return False
 
     hub.register = refused
