@@ -1989,8 +1989,8 @@ class PipelineManager:
         self.client = CoreHubClient()
         self.job_identifier = None  # Will be set from the API request
     
-    async def update_job_status(self, success: bool, error_message: Optional[str] = None,
-                                started_at: Optional[datetime] = None):
+    def update_job_status(self, success: bool, error_message: Optional[str] = None,
+                          started_at: Optional[datetime] = None):
         """
         Update the job's execution status in the database.
         
@@ -2589,7 +2589,7 @@ async def main_async():
         
         # Update job status if job ID is provided
         if args.job_id:
-            await pipeline_manager.update_job_status(
+            pipeline_manager.update_job_status(
                 success, None if success else "Action failed", started_at=started_at)
         
         # Exit with appropriate status code
@@ -2599,7 +2599,7 @@ async def main_async():
         
         # Update job status if job ID is provided
         if args.job_id:
-            await pipeline_manager.update_job_status(False, str(e), started_at=started_at)
+            pipeline_manager.update_job_status(False, str(e), started_at=started_at)
         
         return 1
 
