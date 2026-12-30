@@ -31,6 +31,8 @@ import sys
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 
+from sqlalchemy import or_
+
 # Add the parent directory to sys.path to allow imports from the package
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -44,7 +46,6 @@ from gluesync_scheduler import dr_guard
 dr_guard.activate(wait=False)
 
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
-from gluesync_scheduler.core.timezone_utils import as_utc
 from gluesync_scheduler.db.database import get_db, engine, Base
 from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.models.models import ScheduledJob, TaskType, payload_for_logs
@@ -149,47 +150,47 @@ def update_job_status(job_identifier: str, success: bool, error_message: Optiona
     """
     logger.info(f"Updating job status for {job_identifier}: success={success}")
     
-    try:
-        # Create a new database session
-        db = next(get_db())
-        
-        # Query the job by its identifier
-        job = db.query(ScheduledJob).filter(ScheduledJob.cron_job_identifier == job_identifier).first()
-        
-        if not job:
-            logger.error(f"Job with identifier {job_identifier} not found in the database")
-            return False
-        
-        run_time = started_at or datetime.now(timezone.utc)
-        # The server may have run a later fire meanwhile. The row describes the latest run: going back
-        # would have that fire replayed, and would mix the outcomes of the two runs
-        if started_at is not None and job.last_run is not None and as_utc(job.last_run) > started_at:
-            logger.warning("Job %s: a later run is on record, the status of the run started at %s is not stored",
-                           job_identifier, started_at.isoformat())
-            db.close()
-            return True
+    run_time = started_at or datetime.now(timezone.utc)
+    values = {ScheduledJob.last_run: run_time}
+    if success:
+        values.update({
+            ScheduledJob.last_successful_run: run_time,
+            ScheduledJob.last_error_message: None,
+            ScheduledJob.last_run_error_time: None,
+        })
+    else:
+        values.update({
+            ScheduledJob.last_error_message: error_message,
+            ScheduledJob.last_run_error_time: run_time,
+        })
 
-        job.last_run = run_time
-        if success:
-            job.last_successful_run = run_time
-            job.last_error_message = None
-            job.last_run_error_time = None
-        else:
-            job.last_error_message = error_message
-            job.last_run_error_time = run_time
-        
-        # Commit the changes
+    db = None
+    try:
+        db = next(get_db())
+        job = db.query(ScheduledJob).filter(ScheduledJob.cron_job_identifier == job_identifier)
+        if job.count() == 0:
+            logger.error("Job with identifier %s not found in the database", job_identifier)
+            return False
+
+        # The server may have run a later fire meanwhile. The row describes the latest run: going back
+        # would have that fire replayed, and would mix the outcomes of the two runs. The condition is in
+        # the UPDATE because the server can store that fire at any moment
+        if started_at is not None:
+            job = job.filter(or_(ScheduledJob.last_run.is_(None), ScheduledJob.last_run <= started_at))
+        updated = job.update(values, synchronize_session=False)
         db.commit()
-        
-        logger.info(f"Job status updated successfully")
-        
-        # Close the database session
-        db.close()
-        
+        if updated:
+            logger.info("Job status updated successfully")
+        else:
+            logger.warning("Job %s: a later run is on record, the status (success=%s) of the run started at %s "
+                           "is not stored", job_identifier, success, run_time.isoformat())
         return True
-    except Exception as e:
-        logger.error(f"Error updating job status: {str(e)}")
+    except Exception:
+        logger.exception("Error updating job status")
         return False
+    finally:
+        if db is not None:
+            db.close()
 
 
 def _parse_json_id_list(raw_value, field_name: str) -> list:
