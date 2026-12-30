@@ -933,7 +933,7 @@ For a pipeline or a group, the entities come from `GET /pipelines/{pipeline_id}/
 | `pipeline_redo` | The whole pipeline (`stop`)                    | All entities in the pipeline leaving Active (Hold, Error, or Warning)        |
 | `group_redo`    | The group (`stop-group`)                       | All entities belonging to the group leaving Active (Hold, Error, or Warning) |
 
-If the pause call itself fails, the redo is aborted. If polling times out before every target entity leaves the Active state, the redo is also aborted and an error is logged. The job error then names the entities still active. A status read that fails is tried again until the timeout. An entity that was never started has no status in CoreHub and is not waited for. When the affected entity IDs cannot be read, or CoreHub is older than 2.2.9 and has no `entities-status`, Chronos proceeds with the redo and logs a warning rather than blocking indefinitely.
+If the pause call itself fails, the redo is aborted. If polling times out before every target entity leaves the Active state, the redo is also aborted and an error is logged. The job error then names the entities still active. A read of the entities or of their status that fails is tried again until the timeout, and the redo is aborted if it never succeeds. An entity that was never started has no status in CoreHub and is not waited for. When CoreHub refuses the entity list (a 4xx), the group or pipeline has no entities, or CoreHub is older than 2.2.9 and has no `entities-status`, Chronos proceeds with the redo and logs a warning rather than blocking indefinitely.
 
 The polling behavior is configurable through two environment variables:
 

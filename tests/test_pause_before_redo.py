@@ -17,6 +17,7 @@ def _time_then_expire(*initial, expired=10.0):
     return _now
 
 
+from gluesync_scheduler.core import play_pause
 from gluesync_scheduler.core.play_pause import CoreHubClient, recent_core_hub_error
 
 
@@ -334,12 +335,52 @@ def test_redo_goes_on_when_core_hub_has_no_entity_status(client, method, args, s
     assert hub.calls == [stop, "entities-summary", "entities", "entities-status", redo]
 
 
-@pytest.mark.parametrize("answer", [_refused(500), _refused(403), None, _ok([])])
+@pytest.mark.parametrize("answer", [_refused(403), _ok([])])
 @pytest.mark.parametrize("method,args,stop,redo", REDOS)
 def test_redo_goes_on_when_the_entities_are_unknown(client, method, args, stop, redo, answer):
     hub = Hub(entities_summary=[answer])
     assert _redo(client, hub, method, args) is True
     assert hub.calls == [stop, "entities-summary", redo]
+
+
+@pytest.mark.parametrize("method,args,stop,redo", REDOS)
+def test_redo_reads_the_entities_again_after_a_failed_read(client, method, args, stop, redo):
+    hub = Hub(entities_summary=[_refused(500), None, _ok(SUMMARY)],
+              entities_status=[_ok([_status("e1", active=True)]), _ok([_status("e1")])])
+    with patch.dict(os.environ, {"CHRONOS_REDO_PAUSE_TIMEOUT": "10"}):
+        assert _redo(client, hub, method, args) is True
+    assert hub.calls == [stop] + ["entities-summary"] * 3 + ["entities-status"] * 2 + [redo]
+
+
+@pytest.mark.parametrize("summary,unread", [(None, "entity list"), (_ok(SUMMARY), "entity status")])
+@pytest.mark.parametrize("method,args,stop,redo", REDOS)
+def test_redo_is_not_sent_when_core_hub_cannot_be_read(client, method, args, stop, redo, summary, unread):
+    hub = Hub(entities_summary=[summary], entities_status=[None])
+    with patch.dict(play_pause._recent_hub_errors, clear=True):
+        assert _redo(client, hub, method, args) is False
+        assert recent_core_hub_error("p1", 0) == f"Core Hub's {unread} could not be read for 2 s after the stop"
+    assert redo not in hub.calls
+
+
+def test_an_unread_status_keeps_the_answer_of_core_hub(client):
+    with patch.dict(play_pause._recent_hub_errors, clear=True):
+        def refuse(path, **_kwargs):
+            play_pause._remember_hub_error(f"http://hub{path}", 500, "database is locked")
+            return _refused(500)
+
+        with patch.object(client, "fetch_core_hub", side_effect=refuse):
+            assert client._wait_for_entities_settled("p1", ["e1"], timeout=0.05, poll_interval=0.01) is False
+        assert recent_core_hub_error("p1", 0).endswith("after the stop (Core Hub answered 500: database is locked)")
+
+
+@pytest.mark.parametrize("route,status,remembered", [
+    ("entities-summary", 404, False), ("entities-status", 404, False),
+    ("entities-summary", 500, True), ("commands/sync/redo-group", 404, True),
+])
+def test_a_route_that_an_older_core_hub_lacks_is_not_the_reason_of_a_failure(route, status, remembered):
+    with patch.dict(play_pause._recent_hub_errors, clear=True):
+        play_pause._remember_hub_error(f"http://hub/pipelines/p1/{route}", status, "refused")
+        assert (recent_core_hub_error("p1", 0) is not None) is remembered
 
 
 def test_redo_group_ignores_the_entities_of_other_groups(client):

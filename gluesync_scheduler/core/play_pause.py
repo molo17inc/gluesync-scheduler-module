@@ -144,11 +144,14 @@ def corehub_retry_delays() -> List[float]:
 _recent_hub_errors: Dict[str, tuple] = {}
 _recent_hub_errors_lock = threading.Lock()
 _PIPELINE_IN_PATH = re.compile(r"/pipelines/([^/?]+)/")
+# Routes an older Core Hub lacks: their 404 is handled by the caller, and is no reason for a run to fail.
+_NEWER_ROUTES = ("/entities-summary", "/entities-status")
 
 
 def _remember_hub_error(url: str, status_code: int, reason: str) -> None:
-    match = _PIPELINE_IN_PATH.search(urlparse(url).path or "")
-    if not match:
+    path = urlparse(url).path or ""
+    match = _PIPELINE_IN_PATH.search(path)
+    if not match or (status_code == 404 and path.endswith(_NEWER_ROUTES)):
         return
     _remember_pipeline_error(match.group(1), f"Core Hub answered {status_code}: {str(reason).strip()[:300]}")
 
@@ -912,16 +915,6 @@ class CoreHubClient:
                 pending.add(eid)
         return pending
 
-    def _wait_targets_or_proceed(self, pipeline_id, entity_ids, timeout_error, missing_warning) -> bool:
-        """Wait for Hold/Error/Warning, or continue without polling when IDs cannot be resolved."""
-        if entity_ids:
-            if not self._wait_for_entities_settled(pipeline_id, entity_ids):
-                logger.error(timeout_error)
-                return False
-            return True
-        logger.warning(missing_warning)
-        return True
-
     def _wait_for_entities_settled(self, pipeline_id: str, entity_ids: List[str],
                                    timeout: Optional[float] = None,
                                    poll_interval: Optional[float] = None) -> bool:
@@ -951,7 +944,8 @@ class CoreHubClient:
             poll_interval = float(os.getenv('CHRONOS_REDO_POLL_INTERVAL', '5'))
 
         target_ids = {str(eid) for eid in entity_ids}
-        deadline = time.time() + timeout
+        started = time.time()
+        deadline = started + timeout
         last_pending: set = set(target_ids)
         status_read = False
 
@@ -994,10 +988,19 @@ class CoreHubClient:
             f"Timed out after {timeout}s waiting for entities to settle in pipeline "
             f"{pipeline_id}; still pending: {sorted(last_pending)}"
         )
-        if status_read:  # else the reason is the error of the last read
+        if status_read:
             names = ", ".join(sorted(last_pending))
-            _remember_pipeline_error(pipeline_id, f"Entities still active {timeout:g} s after the stop: {names}"[:300])
+            _remember_pipeline_error(pipeline_id, f"Entities still active {timeout:.0f} s after the stop: {names}"[:300])
+        else:
+            self._remember_unread(pipeline_id, "entity status", started, timeout)
         return False
+
+    @staticmethod
+    def _remember_unread(pipeline_id: str, what: str, started: float, timeout: float) -> None:
+        """Keep, as the reason the run failed, that Core Hub could not be read, with its last answer when there is one."""
+        answer = recent_core_hub_error(pipeline_id, started)
+        text = f"Core Hub's {what} could not be read for {timeout:.0f} s after the stop"
+        _remember_pipeline_error(pipeline_id, f"{text} ({answer})" if answer else text)
 
     def _get_list(self, path: str) -> Optional[List[Any]]:
         """The JSON array Core Hub answers to a GET; None when asking again may work, else raises CoreHubRejected."""
@@ -1026,14 +1029,29 @@ class CoreHubClient:
             return None
         return {entity['entityId'] for entity in entities if entity.get('groupId') in group_ids}
 
-    def _get_redo_entity_ids(self, pipeline_id: str, group_id: Optional[str] = None) -> List[str]:
-        """IDs of the entities a redo of the pipeline, or of one of its groups, acts on; empty when they cannot be read."""
+    def _wait_for_redo_targets(self, pipeline_id: str, group_id: Optional[str] = None) -> bool:
+        """Wait until the entities of the pipeline, or of one of its groups, are paused; False when the redo must not go."""
+        timeout = float(os.getenv('CHRONOS_REDO_PAUSE_TIMEOUT', '60'))
+        poll_interval = float(os.getenv('CHRONOS_REDO_POLL_INTERVAL', '5'))
+        started = time.time()
         try:
             entities = self._get_entity_summaries(pipeline_id)
+            while entities is None and time.time() - started < timeout:
+                time.sleep(poll_interval)
+                entities = self._get_entity_summaries(pipeline_id)
         except CoreHubRejected as exc:
-            logger.warning("Could not read the entities of pipeline %s: %s", pipeline_id, exc)
-            return []
-        return [e['entityId'] for e in entities or [] if group_id is None or e.get('groupId') == group_id]
+            logger.warning("Core Hub refused the entity list of pipeline %s (%s); proceeding with redo without status polling",
+                           pipeline_id, exc)
+            return True
+        if entities is None:
+            logger.error("Could not read the entities of pipeline %s for %.0f s", pipeline_id, timeout)
+            self._remember_unread(pipeline_id, "entity list", started, timeout)
+            return False
+        entity_ids = [e['entityId'] for e in entities if group_id is None or e.get('groupId') == group_id]
+        if not entity_ids:
+            logger.warning("No entities in pipeline %s, group %s; proceeding with redo without status polling",
+                           pipeline_id, group_id or "any")
+        return self._wait_for_entities_settled(pipeline_id, entity_ids)
 
     def read_entity_statuses(self, pipeline_id: str) -> Optional[List[Dict[str, Any]]]:
         """The status of every entity started at least once; None and CoreHubRejected as in _get_list."""
@@ -1191,14 +1209,8 @@ class CoreHubClient:
             return False
 
         # Poll CoreHub until every entity in the pipeline leaves the Active state (Hold or Error)
-        pipeline_entity_ids = self._get_redo_entity_ids(pipeline_id)
-        if not self._wait_targets_or_proceed(
-            pipeline_id,
-            pipeline_entity_ids,
-            f"Pipeline {pipeline_id} entities did not all leave the Active state before redo",
-            f"No entity IDs found for pipeline {pipeline_id}; "
-            f"proceeding with redo without status polling",
-        ):
+        if not self._wait_for_redo_targets(pipeline_id):
+            logger.error("Pipeline %s: not every entity left the Active state, redo not sent", pipeline_id)
             return False
 
         path = f'/pipelines/{pipeline_id}/commands/sync/redo'
@@ -1390,15 +1402,8 @@ class CoreHubClient:
             return False
 
         # Poll CoreHub until every entity in the group leaves the Active state (Hold or Error)
-        group_entity_ids = self._get_redo_entity_ids(pipeline_id, group_id)
-        if not self._wait_targets_or_proceed(
-            pipeline_id,
-            group_entity_ids,
-            f"Group {group_id} entities in pipeline {pipeline_id} did not all "
-            f"leave the Active state before redo",
-            f"No entity IDs found for group {group_id} in pipeline "
-            f"{pipeline_id}; proceeding with redo without status polling",
-        ):
+        if not self._wait_for_redo_targets(pipeline_id, group_id):
+            logger.error("Group %s in pipeline %s: not every entity left the Active state, redo not sent", group_id, pipeline_id)
             return False
 
         path = f'/pipelines/{pipeline_id}/commands/sync/redo-group'
