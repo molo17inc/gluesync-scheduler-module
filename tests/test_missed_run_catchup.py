@@ -1391,7 +1391,7 @@ async def test_the_webhooks_of_a_saved_job_do_not_hold_up_other_changes(
         changed.append(not other.is_alive())
 
     monkeypatch.setattr(chain_execution_service, "sync_register_webhooks_for_events", webhooks)
-    monkeypatch.setattr(chain_execution_service, "sync_delete_webhooks_for_events", webhooks)
+    monkeypatch.setattr(chain_execution_service, "sync_refresh_webhooks_for_events", webhooks)
     events = [{"task_type": TaskType.PIPELINE_START, "pipeline_id": "p1"}]
 
     if request_type == "create":
@@ -1399,10 +1399,10 @@ async def test_the_webhooks_of_a_saved_job_do_not_hold_up_other_changes(
     else:
         job_id = chronos.add_job("job", minutes_ago(-120))
         with chronos.session_factory() as db:
-            for _ in range(2):  # the second one also deletes the webhooks of the first
-                job_service.JobService(db).update_job(job_id, JobUpdate(chained_events=events))
+            for update in (JobUpdate(chained_events=events), JobUpdate(pipeline_id="p2")):  # both change them
+                job_service.JobService(db).update_job(job_id, update)
 
-    assert changed == [True] * (1 if request_type == "create" else 3)
+    assert changed == [True] * (1 if request_type == "create" else 2)
 
 
 @pytest.mark.parametrize("change, kept", [("enable", True), ("rename", True), ("reschedule", False)])

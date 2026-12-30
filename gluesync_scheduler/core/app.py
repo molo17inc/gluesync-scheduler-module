@@ -528,12 +528,12 @@ def _log_configuration(db_url: str):
 
 
 async def _cleanup_stale_webhooks():
-    """Clean up any stale one-shot webhooks left in CoreHub from a previous run"""
+    """Remove or correct the webhooks in CoreHub that no longer match the stored chains and trigger flows"""
     try:
         from gluesync_scheduler.services.chain_execution_service import ChainExecutionService
-        removed = await ChainExecutionService.cleanup_stale_webhooks()
-        if removed:
-            logger.info("Startup cleanup removed %d stale webhook(s) from CoreHub", removed)
+        changed = await ChainExecutionService.cleanup_stale_webhooks()
+        if changed:
+            logger.info("Startup cleanup removed, replaced or added %d webhook(s) in CoreHub", changed)
     except Exception as e:
         logger.warning("Stale webhook cleanup failed (non-fatal): %s", e)
 

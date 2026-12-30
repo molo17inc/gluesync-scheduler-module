@@ -104,13 +104,13 @@ CHAIN_RUNS = Counter(
 CHAIN_STEPS = Counter(
     "chronos_chain_steps_total",
     "Chained events executed, by task type, execution mode (sync waits for the previous "
-    "step's completion callback, async does not) and outcome.",
+    "step to end, async does not) and outcome.",
     ["task_type", "mode", "outcome"],
 )
 CHAIN_SYNC_WAIT_TIMEOUTS = Counter(
     "chronos_chain_sync_wait_timeouts_total",
-    "Sync chain steps that gave up waiting for the previous step's completion callback "
-    "from Core Hub (webhook_timeout_seconds elapsed).",
+    "Sync chain steps that gave up waiting for the previous step to end "
+    "(webhook_timeout_seconds elapsed).",
 )
 TRIGGER_FIRES = Counter(
     "chronos_trigger_flow_fires_total",

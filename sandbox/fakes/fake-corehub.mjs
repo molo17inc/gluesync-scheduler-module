@@ -48,6 +48,8 @@ const seedPipelines = () => {
       groupId: i < 2 ? 'grp-a' : 'grp-b',
       active: true,
       migrating: false,
+      snapshotMs: 400,
+      resumeMs: 50,
       error: null,
     })),
     groups: [
@@ -196,16 +198,7 @@ const takeFault = (req, path, tag) => {
 
 // ---------------------------------------------------------------- webhooks
 
-const knownEvents = {
-  start: 'ENTITY_CDC_STARTED',
-  stop: 'ENTITY_CDC_STOPPED',
-  'one-time-snapshot': 'ENTITY_SNAPSHOT_COMPLETED',
-  redo: 'ENTITY_SNAPSHOT_COMPLETED',
-  'start-group': 'GROUP_CDC_STARTED',
-  'stop-group': 'GROUP_CDC_STOPPED',
-  'one-time-snapshot-group': 'GROUP_SNAPSHOT_COMPLETED',
-  'redo-group': 'GROUP_SNAPSHOT_COMPLETED',
-};
+const syncActions = new Set(['start', 'stop', 'one-time-snapshot', 'redo'].flatMap(a => [a, `${a}-group`]));
 
 const moduleFor = tag => [...state.modules.values()].filter(m => m.tag === tag && m.open).pop();
 
@@ -261,9 +254,9 @@ const emit = (eventType, { pipelineId, entityId, groupId, tag, source } = {}) =>
     (state.webhooks.get(owner) || []).forEach(hook => {
       if (hook.enabled === false) return;
       if (!(hook.enabledEvents || []).includes(eventType)) return;
-      if ((hook.pipelineFilter || []).length && !hook.pipelineFilter.includes(pipelineId)) return;
-      if ((hook.entityFilter || []).length && !hook.entityFilter.includes(entityId)) return;
-      if ((hook.groupFilter || []).length && !hook.groupFilter.includes(groupId)) return;
+      // Like Core Hub, a filter lets through an event that does not carry the filtered id.
+      const accepts = (filter, id) => !filter?.length || id === undefined || filter.includes(id);
+      if (!accepts(hook.pipelineFilter, pipelineId) || !accepts(hook.entityFilter, entityId) || !accepts(hook.groupFilter, groupId)) return;
       const payload = {
         event: {
           type: eventType,
@@ -295,31 +288,72 @@ const selectEntities = (p, q) => {
   return p.entities;
 };
 
+const snapshotTimers = new WeakMap(); // entity -> the first page and the end of its running snapshot
+
+// Stops what the entity is doing; true when it was doing something.
+const halt = e => {
+  if (!e.active && !e.migrating) return false;
+  snapshotTimers.get(e)?.forEach(clearTimeout);
+  e.active = false;
+  e.migrating = false;
+  return true;
+};
+
+// Like Core Hub 2.3.3.5 (measured): one event per entity whose state changes and never a GROUP_* one, none for a redo
+// without snapshot, and the end of a snapshot is reported without the group. Between a snapshot and CDC the entity shows
+// as doing nothing and a stop does not reach it. An entity that is `snapshotOnly` never runs CDC. That, `snapshotMs` and
+// `resumeMs` are settable per entity.
 const syncCommand = (p, action, q, tag) => {
   const targets = selectEntities(p, q);
   if (!targets) return json(404, { message: q.get('entity') ? `Entity ${q.get('entity')} not found` : `Group ${q.get('groupId')} not found` });
-  const groupId = q.get('groupId') || undefined;
-  const event = knownEvents[action];
-  if (action === 'start' || action === 'start-group') {
-    targets.forEach(e => {
-      e.active = true;
-    });
-  } else if (action === 'stop' || action === 'stop-group') {
-    targets.forEach(e => {
+  const verb = action.replace(/-group$/, '');
+  const withSnapshot = q.get('withSnapshot') === 'true';
+  const report = (event, e) => emit(event, { pipelineId: p.id, entityId: e.id, groupId: e.groupId, tag });
+  const snapshot = (e, thenSync) => {
+    e.migrating = true;
+    e.snapshotted = undefined; // no progress until the first page is stored
+    const firstPage = setTimeout(() => { e.snapshotted = false; }, e.snapshotMs / 2);
+    e.active = thenSync;
+    const timer = setTimeout(() => {
+      e.migrating = false;
+      e.snapshotted = true;
+      emit('ENTITY_SNAPSHOT_COMPLETED', { pipelineId: p.id, entityId: e.id, tag });
+      if (!thenSync) return;
       e.active = false;
-    });
-  } else {
-    targets.forEach(e => {
-      e.migrating = true;
       setTimeout(() => {
-        e.migrating = false;
-      }, 400);
-    });
+        e.active = true;
+        report('ENTITY_CDC_STARTED', e);
+      }, e.resumeMs);
+    }, e.snapshotMs);
+    snapshotTimers.set(e, [firstPage, timer]);
+  };
+  if (verb === 'redo' && targets.length && targets.every(e => e.active || e.migrating)) {
+    return json(409, { message: `Re-sync skipped: ${targets.map(e => e.id).join(', ')} are still running. Stop them first, then run the re-sync again.` });
   }
-  if (action.endsWith('group')) emit(event, { pipelineId: p.id, groupId, tag });
-  else targets.forEach(e => emit(event, { pipelineId: p.id, entityId: e.id, groupId: e.groupId, tag }));
+  targets.forEach(e => {
+    if (verb === 'stop') {
+      if (halt(e)) report('ENTITY_CDC_STOPPED', e);
+    } else if (verb === 'redo') {
+      if (e.active || e.migrating) return; // left as it is
+      if (withSnapshot) snapshot(e, !e.snapshotOnly);
+      else e.active = !e.snapshotOnly;
+    } else if (e.active || e.migrating) {
+      // already running: Core Hub only warns
+    } else if (verb === 'one-time-snapshot') {
+      snapshot(e, false);
+    } else if (withSnapshot) {
+      snapshot(e, !e.snapshotOnly);
+    } else if (!e.snapshotOnly) {
+      e.active = true;
+      report('ENTITY_CDC_STARTED', e);
+    }
+  });
   return json(200, { status: 'OK', message: `${action} accepted for ${targets.length} entit${targets.length === 1 ? 'y' : 'ies'}` });
 };
+
+// Core Hub answers an exit first, resumes the entities in the background and reports it at the end; an exit from a
+// pipeline that is not in maintenance does nothing and reports nothing.
+const EXIT_MAINTENANCE_MS = 3000;
 
 const maintenanceCommand = (p, action, tag) => {
   if (action === 'enter') {
@@ -339,12 +373,12 @@ const maintenanceCommand = (p, action, tag) => {
       e.active = p.prevActive?.[e.id] ?? true;
     });
     p.prevActive = null;
+    setTimeout(() => emit('PIPELINE_EXIT_MAINTENANCE', { pipelineId: p.id, tag }), EXIT_MAINTENANCE_MS);
   }
-  emit('PIPELINE_EXIT_MAINTENANCE', { pipelineId: p.id, tag });
   return json(200, { status: 'OK', message: `Pipeline ${p.id} left maintenance` });
 };
 
-const entityJson = e => ({ id: e.id, entityId: e.id, name: e.name, groupId: e.groupId });
+const entityJson = e => ({ entity: { entityId: e.id, entityName: e.name, groupId: e.groupId } });
 const statusJson = e => ({
   entityId: e.id,
   isSyncActive: e.active,
@@ -408,13 +442,21 @@ const coreHub = async (req, path, q, body, who) => {
     const rest = seg.slice(2).join('/');
 
     if (rest === '' && m === 'GET') return json(200, { id: p.id, name: p.name, inMaintenance: p.maintenance, entities: p.entities.length });
-    if (rest === 'entities' && m === 'GET') return json(200, { entities: p.entities.map(entityJson) });
+    if (rest === 'entities' && m === 'GET') return json(200, p.entities.map(entityJson));
+    if (rest === 'snapshot-status' && m === 'GET') {
+      const progress = e => (e?.snapshotted === undefined ? [] : [{ targetAgentId: 'agent-mysql', isCompleted: e.snapshotted }]);
+      return json(200, Object.fromEntries(q.getAll('entity').map(id => [id, progress(p.entities.find(x => x.id === id))])));
+    }
+    if (rest === 'entities-summary' && m === 'GET') return json(200, p.entities.map(e => entityJson(e).entity));
     if (seg[2] === 'entities' && seg.length === 4 && m === 'GET') {
       const e = p.entities.find(x => x.id === seg[3]);
       return e ? json(200, entityJson(e)) : json(404, { message: `Entity ${seg[3]} not found` });
     }
+    if (rest === 'entities-list' && m === 'GET') {
+      const sides = e => [{ role: 'Source', ...(e.snapshotOnly && { snapshotOnly: true }) }, { role: 'Target' }];
+      return json(200, p.entities.map(e => ({ ...entityJson(e).entity, agentEntities: sides(e) })));
+    }
     if (rest === 'entities-status' && m === 'GET') return json(200, p.entities.map(statusJson));
-    if (rest === 'config/entities' && m === 'GET') return json(200, p.entities.map(entityJson));
     if (rest === 'config/groups' && m === 'GET') return json(200, p.groups);
 
     if (seg[2] === 'commands' && m === 'POST') {
@@ -429,7 +471,7 @@ const coreHub = async (req, path, q, body, who) => {
           }
           return text(406, inMaintenance(p.id));
         }
-        if (!knownEvents[action]) return json(404, { message: `unknown sync command ${action}` });
+        if (!syncActions.has(action)) return json(404, { message: `unknown sync command ${action}` });
         return syncCommand(p, action, q, tag);
       }
       if (kind === 'maintenance' && (action === 'enter' || action === 'exit')) return maintenanceCommand(p, action, tag);
@@ -871,6 +913,10 @@ const adminServer = http.createServer(async (req, res) => {
       if (!e) return send(res, json(404, { error: 'unknown entity' }));
       Object.assign(e, body);
       return send(res, json(200, e));
+    }
+    if (path.startsWith('/__sandbox/stop-snapshot/') && req.method === 'POST') {
+      const [, , , pid, eid] = path.split('/');
+      return send(res, json(200, { stopped: halt(pipelineOf(pid).entities.find(x => x.id === eid)) }));
     }
     if (path === '/__sandbox/emit' && req.method === 'POST') {
       emit(body.event, { pipelineId: body.pipelineId, entityId: body.entityId, groupId: body.groupId, tag: body.tag, source: body.source });

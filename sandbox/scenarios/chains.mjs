@@ -5,21 +5,88 @@ import { ents, pipelineState, ranFailed, setEntity, waitCalls } from './common.m
 
 const chronosHooks = async () => (await corehub.state()).webhooks.chronos || [];
 
+const snapshotMs = 7000;
+const resumeMs = 12000; // two reads of the status, 5 s apart, fall before CDC resumes
+
+// Each kind of step has its own pipelines, so the kinds run side by side.
+const checkWaits = async (ctx, api, kind) => {
+  const pipeline = `auto-${kind}`;
+  const nextPipeline = `auto-after-${kind}`;
+  for (const id of [pipeline, nextPipeline]) await corehub.post('/__sandbox/pipelines', { id });
+  const [quick, slowest, ...others] = ents(pipeline, 1, 2, 3, 4);
+  await setEntity(pipeline, quick, { snapshotMs: 500 });
+  await setEntity(pipeline, slowest, { snapshotMs, resumeMs });
+  if (kind !== 'pipeline') await setEntity(pipeline, others[0], { migrating: true }); // never ends, and must not matter
+  if (kind === 'pipeline') await setEntity(pipeline, others[1], { snapshotOnly: true }); // not waited for to run CDC
+  const members = kind === 'pipeline' ? [quick, slowest, ...others] : [quick, slowest];
+  const target = { pipeline_id: pipeline, ...{ group: { group_ids: ['grp-a'] }, entity: { entity_ids: [quick, slowest] } }[kind] };
+  const next = { task_type: 'pipeline_stop', pipeline_id: nextPipeline, execution_mode: 'sync', webhook_timeout_seconds: 30 };
+  const isNext = i => i.path.startsWith(`/pipelines/${nextPipeline}/commands/sync/stop`);
+  const command = verb => `/pipelines/${pipeline}/commands/sync/${verb}${kind === 'group' ? '-group' : ''}`;
+  const steps = [
+    { verb: 'stop', last: 'stop', active: true, least: 0 },
+    { verb: 'stop', last: 'stop', active: false, least: 0 },
+    { verb: 'start', last: 'start', active: false, least: 0 },
+    { verb: 'start', last: 'start', active: true, least: 0 },
+    { verb: 'start', last: 'start', active: false, with_snapshot: true, least: snapshotMs + resumeMs },
+    { verb: 'snapshot', last: 'one-time-snapshot', active: true, least: snapshotMs },
+    // Only a group redo can leave the snapshot out.
+    ...(kind === 'group' ? [{ verb: 'redo', last: 'redo', active: true, least: 0 }] : []),
+    { verb: 'redo', last: 'redo', active: true, with_snapshot: true, least: snapshotMs + resumeMs },
+    { verb: 'snapshot', last: 'one-time-snapshot', active: true, least: snapshotMs, chained: true },
+  ];
+  for (const { verb, last, active, least, chained, with_snapshot = false } of steps) {
+    const type = `${kind}_${verb}`;
+    const label = `${chained ? 'async chained ' : ''}${type}${with_snapshot ? ' with snapshot' : ''} on ${active ? 'running' : 'stopped'} entities`;
+    for (const e of members) await setEntity(pipeline, e, { active, migrating: false });
+    const spec = { ...target, with_snapshot };
+    const job = await api.createJob(
+      chained
+        ? jobSpec('pipeline_stop', { name: label, pipeline_id: 'pl-orders', chained_events: [{ ...spec, task_type: type, execution_mode: 'async' }, next] })
+        : jobSpec(type, { name: label, ...spec, chained_events: [next] }),
+    );
+    const hookIds = (await chronosHooks()).map(h => h.id);
+    const from = await ctx.mark();
+    await api.runJob(job.json?.id);
+    const { items } = await waitCalls(ctx, from, 'chronos', all => all.some(isNext), { timeoutMs: 45000, only: /^POST/ });
+    const sent = items.findLast(i => i.path.split('?')[0] === command(last));
+    const followed = items.find(isNext);
+    const waited = sent && followed ? new Date(followed.ts) - new Date(sent.ts) : undefined;
+    ctx.check(`a sync event after ${label} runs ${least ? 'when the last entity is done' : 'without waiting for an event'}`, waited >= least && waited < least + 8000, `sent ${waited} ms after ${last}`);
+    const eventIds = (job.json?.chained_events || []).map(e => `chronos-sync-${e.id}`);
+    ctx.check(`no Core Hub webhook is registered after ${label}`, eventIds.length > 0 && !eventIds.some(id => hookIds.includes(id)), JSON.stringify(hookIds));
+  }
+
+  // ---- a snapshot stopped before its end, or before its first page, fails the event after it
+  for (const [when, stopAfter] of [['before its first page', 1500], ['half-way', 5000]]) {
+    const half = await api.createJob(jobSpec(`${kind}_snapshot`, { name: `${kind} snapshot stopped ${when}`, ...target, chained_events: [next] }));
+    const from = await ctx.mark();
+    await api.runJob(half.json?.id);
+    await sleep(stopAfter);
+    await corehub.post(`/__sandbox/stop-snapshot/${pipeline}/${slowest}`);
+    await sleep(8000);
+    const status = (await api.get('chain status after a stopped snapshot', `/api/jobs/${half.json?.id}/chain-status`)).json;
+    const after = (await ctx.calls(from, { tag: 'chronos', only: /^POST/ })).filter(isNext);
+    ctx.check(`${kind} snapshot stopped ${when} fails the sync event after it`, String(status?.chain_error).includes(`the snapshot of ${slowest} stopped before its end`) && after.length === 0, `chain_error=${status?.chain_error}; calls ${after.length}`);
+  }
+};
+
 export default {
   name: 'chains',
-  description: 'Chained events: async and sync (Core Hub webhook wait), webhook registration lifecycle, failure propagation, group events, timeout',
+  description: 'Chained events: async and sync, the wait for each kind of preceding step, webhook registration lifecycle, failure propagation, group events, timeout',
   async run(ctx) {
     const { api } = await ctx.resetMain();
     ctx.usedMain = true;
     const only = /commands\//;
 
-    // ---- sync chain: stop pl-orders, then (after Core Hub reports the stop) start it, async maintenance on pl-extra
+    // ---- sync chain on two pipelines: pl-orders leaves maintenance, then (after Core Hub reports it) pl-maint-a stops, async maintenance on pl-extra
+    await corehub.setMaintenance('pl-orders', true);
     const created = await api.createJob(
-      jobSpec('pipeline_stop', {
+      jobSpec('pipeline_exit_maintenance', {
         name: 'chain parent',
         pipeline_id: 'pl-orders',
         chained_events: [
-          { task_type: 'pipeline_start', pipeline_id: 'pl-orders', execution_mode: 'sync', webhook_timeout_seconds: 60 },
+          { task_type: 'pipeline_stop', pipeline_id: 'pl-maint-a', execution_mode: 'sync', webhook_timeout_seconds: 60 },
           { task_type: 'pipeline_enter_maintenance', pipeline_id: 'pl-extra', execution_mode: 'async' },
         ],
       }),
@@ -30,7 +97,7 @@ export default {
     let hooks = await chronosHooks();
     ctx.check('a persistent Core Hub webhook is registered for the sync event', hooks.length === 1 && hooks[0].id === `chronos-sync-${syncEvent?.id}`, JSON.stringify(hooks.map(h => h.id)));
     const hook = hooks[0] || {};
-    ctx.check('the webhook listens for the parent step (ENTITY_CDC_STOPPED) on the right pipeline', JSON.stringify(hook.enabledEvents) === JSON.stringify(['ENTITY_CDC_STOPPED']) && JSON.stringify(hook.pipelineFilter) === JSON.stringify(['pl-orders']), JSON.stringify({ e: hook.enabledEvents, p: hook.pipelineFilter }));
+    ctx.check('the webhook listens for the end of the parent step, on the pipeline of the parent', JSON.stringify(hook.enabledEvents) === JSON.stringify(['PIPELINE_EXIT_MAINTENANCE']) && JSON.stringify(hook.pipelineFilter) === JSON.stringify(['pl-orders']), JSON.stringify({ e: hook.enabledEvents, p: hook.pipelineFilter }));
     ctx.check('the webhook calls back through the {{chronos_address}} template with EXT_MODULE and X-Event-ID', hook.webhookUrl === '{{chronos_address}}/api/webhooks/notify' && hook.customHeaders?.EXT_MODULE === 'chronos' && hook.customHeaders?.['X-Event-ID'] === String(syncEvent?.id), JSON.stringify({ url: hook.webhookUrl, h: hook.customHeaders }));
 
     const since = await ctx.mark();
@@ -38,7 +105,8 @@ export default {
     ctx.check('parent run succeeds and reports the chain as started', run.status === 200 && run.json?.chain_started === true, `HTTP ${run.status} ${JSON.stringify(run.json)}`);
     const seq = await waitCalls(ctx, since, 'chronos', items => items.filter(i => i.method === 'POST' && only.test(i.path)).length >= 3, { timeoutMs: 25000, only: /^POST \/pipelines/ });
     const chainPosts = seq.items.filter(i => i.method === 'POST' && only.test(i.path));
-    ctx.expectCalls('chain order: parent stop, then the sync start after the Core Hub callback', chainPosts.filter(i => i.path.startsWith('/pipelines/pl-orders/')), ['POST /pipelines/pl-orders/commands/sync/stop', 'POST /pipelines/pl-orders/commands/sync/start']);
+    const ordered = chainPosts.filter(i => !i.path.startsWith('/pipelines/pl-extra/'));
+    ctx.expectCalls('chain order: the parent leaves maintenance, then the sync stop on the other pipeline', ordered, ['POST /pipelines/pl-orders/commands/maintenance/exit', 'POST /pipelines/pl-maint-a/commands/sync/stop']);
     const asyncCalls = chainPosts.filter(i => i.path.startsWith('/pipelines/pl-extra/'));
     ctx.check('the trailing async chained event (enter maintenance on pl-extra) is executed', asyncCalls.length === 1, `${asyncCalls.length} call(s) to pl-extra`, {
       finding: {
@@ -50,6 +118,7 @@ export default {
       },
     });
     const deliveries = (await corehub.log({ since, kind: 'webhook' })).filter(e => e.hook === `chronos-sync-${syncEvent?.id}`);
+    ctx.check('the sync event waits for the Core Hub callback', deliveries.length >= 1 && new Date(ordered[1]?.ts) >= new Date(deliveries[0].ts), `callback ${deliveries[0]?.ts}, sync event ${ordered[1]?.ts}`);
     ctx.check('Core Hub delivered the callback to Chronos (HTTP 200, one acknowledged)', deliveries.length >= 1 && deliveries.every(d => d.status === 200) && deliveries.some(d => String(d.res).includes('"acknowledged":true')), `${deliveries.length} deliveries: ${deliveries.map(d => `${d.status} ${d.res}`).join(' | ')}`);
     const status = await api.get('chain status', `/api/jobs/${parent.id}/chain-status`);
     ctx.check('chain-status reports chained events and no error', status.status === 200 && status.json?.has_chained_events === true && !status.json?.chain_error, JSON.stringify(status.json));
@@ -58,12 +127,15 @@ export default {
     const upd = await api.put('replace chain', `/api/jobs/${parent.id}`, { chained_events: [{ task_type: 'pipeline_start', pipeline_id: 'pl-orders', execution_mode: 'sync' }] });
     hooks = await chronosHooks();
     ctx.check('replacing the chained events swaps the registered webhook', upd.status === 200 && hooks.length === 1 && hooks[0].id === `chronos-sync-${upd.json?.chained_events?.[0]?.id}`, `HTTP ${upd.status} hooks ${JSON.stringify(hooks.map(h => h.id))}`);
+    await api.put('move the parent', `/api/jobs/${parent.id}`, { pipeline_id: 'pl-maint-b' });
+    hooks = await chronosHooks();
+    ctx.check('moving the parent to another pipeline moves the webhook of its chain', hooks.length === 1 && JSON.stringify(hooks[0].pipelineFilter) === JSON.stringify(['pl-maint-b']), JSON.stringify(hooks.map(h => [h.id, h.pipelineFilter])));
     const clear = await api.put('clear chain', `/api/jobs/${parent.id}`, { chained_events: [] });
     hooks = await chronosHooks();
     ctx.check('clearing the chained events removes the webhook from Core Hub', clear.status === 200 && hooks.length === 0, `HTTP ${clear.status} hooks ${JSON.stringify(hooks.map(h => h.id))}`);
 
     // ---- delete removes webhooks
-    const again = await api.createJob(jobSpec('pipeline_stop', { name: 'chain to delete', pipeline_id: 'pl-orders', chained_events: [{ task_type: 'pipeline_start', pipeline_id: 'pl-orders', execution_mode: 'sync' }] }));
+    const again = await api.createJob(jobSpec('pipeline_exit_maintenance', { name: 'chain to delete', pipeline_id: 'pl-orders', chained_events: [{ task_type: 'pipeline_start', pipeline_id: 'pl-orders', execution_mode: 'sync' }] }));
     ctx.check('a second sync chain registers its webhook', (await chronosHooks()).length === 1, '');
     await api.deleteJob(again.json?.id);
     ctx.check('deleting the job removes its webhooks from Core Hub', (await chronosHooks()).length === 0, JSON.stringify((await chronosHooks()).map(h => h.id)));
@@ -80,13 +152,14 @@ export default {
 
     // ---- sync event times out when Core Hub never calls back
     await corehub.post('/__sandbox/webhooks', { enabled: false });
-    const slow = await api.createJob(jobSpec('pipeline_stop', { name: 'chain timeout', pipeline_id: 'pl-orders', chained_events: [{ task_type: 'pipeline_start', pipeline_id: 'pl-orders', execution_mode: 'sync', webhook_timeout_seconds: 6 }] }));
+    await corehub.setMaintenance('pl-orders', true);
+    const slow = await api.createJob(jobSpec('pipeline_exit_maintenance', { name: 'chain timeout', pipeline_id: 'pl-orders', chained_events: [{ task_type: 'pipeline_start', pipeline_id: 'pl-orders', execution_mode: 'sync', webhook_timeout_seconds: 6 }] }));
     const mark3 = await ctx.mark();
     await api.runJob(slow.json?.id);
     await sleep(12000);
     const cs = (await api.get('chain status after timeout', `/api/jobs/${slow.json?.id}/chain-status`)).json;
     const started = await ctx.calls(mark3, { tag: 'chronos', only: /sync\/start/ });
-    ctx.check('a sync event whose callback never arrives times out and reports the error', !!cs?.chain_error && /timed out|failed/i.test(cs.chain_error) && started.length === 0, `chain_error=${cs?.chain_error}; start calls ${started.length}`);
+    ctx.check('a sync event whose callback never arrives times out and reports the error', !!cs?.chain_error && /did not end within 6 s/.test(cs.chain_error) && started.length === 0, `chain_error=${cs?.chain_error}; start calls ${started.length}`);
     await corehub.post('/__sandbox/webhooks', { enabled: true });
 
     // ---- group_start / group_stop chained events: the internal /play and /pause routes ignore group_ids
@@ -109,5 +182,8 @@ export default {
       },
       evidence: groupEvidence,
     });
+
+    // ---- a sync event after a sync command runs once every entity of that step is done, whatever events Core Hub raises
+    await Promise.all(['group', 'entity', 'pipeline'].map(kind => checkWaits(ctx, api, kind)));
   },
 };

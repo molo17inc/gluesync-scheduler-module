@@ -33,7 +33,7 @@ def test_a_trailing_async_event_finishes_inside_asyncio_run():
         done.append(event.position)
         return True
 
-    async def sync_ok(event, db, preceding):
+    async def sync_ok(event, db, preceding, sent):
         done.append(event.position)
         return True
 
@@ -54,7 +54,7 @@ def test_async_events_still_do_not_block_the_next_step():
         order.append(f"async-{event.position}")
         return True
 
-    async def sync_ok(event, db, preceding):
+    async def sync_ok(event, db, preceding, sent):
         order.append(f"sync-{event.position}")
         return True
 

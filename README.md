@@ -717,6 +717,7 @@ The scheduler supports the following task types for job creation:
 - For pipeline operations: No additional IDs needed (operates on entire pipeline)
 - Snapshot operations support `with_snapshot` (boolean) and `snapshot_write_method` ("UPSERT" or "INSERT")
 - `group_redo` runs a snapshot only when `with_snapshot` is `true` (the default is `false`), in jobs, chained events and trigger flows alike; `entity_redo` and `pipeline_redo` always run one. Chained events and trigger flows used to run it regardless of the flag: the first start after the upgrade sets `with_snapshot` on the `group_redo` events already stored, so they keep their snapshot. A client that creates `group_redo` events, or sends existing ones again in an update, must now send `with_snapshot: true` to get a snapshot: without one, changes made while the group is stopped are not copied
+- A chained event with `execution_mode: "sync"` runs when the step before it is over: after a one-time snapshot, when the last of its entities is done; after a start or redo, when their CDC also runs (an entity that does not run CDC, unless registered for snapshot only, is waited for up to 60 s); after an exit from maintenance, when Core Hub reports its end. After a pipeline or entity step it used to run on the first entity's event. `webhook_timeout_seconds` (default 3600) therefore covers the whole step: raise it on existing chains whose snapshot takes longer, or the event does not run and the chain stops with an error
 
 #### Example Job Creation Requests
 
@@ -913,7 +914,7 @@ Event metrics start at zero when Chronos starts; read them with `rate()` / `incr
 | `chronos_missed_runs_replayed_total` | – | Runs that fell due while Chronos was down and were replayed at start-up. |
 | `chronos_chain_runs_total` | `outcome` | Chains executed after a successful parent run. |
 | `chronos_chain_steps_total` | `task_type`, `mode` (`sync`, `async`), `outcome` | Chained events. |
-| `chronos_chain_sync_wait_timeouts_total` | – | Sync steps that gave up waiting for the previous step's completion callback (`webhook_timeout_seconds`). |
+| `chronos_chain_sync_wait_timeouts_total` | – | Sync steps that gave up waiting for the previous step to end (`webhook_timeout_seconds`). |
 | `chronos_trigger_flow_fires_total`, `chronos_trigger_flow_duration_seconds` | `source`, `outcome` | Trigger flows fired and how long they took. |
 | `chronos_corehub_requests_total` | `method`, `status` (`2xx`, `4xx`, `5xx`, `timeout`, `error`) | HTTP requests to Core Hub; retries count as separate requests. |
 | `chronos_corehub_request_duration_seconds` | `method` | Core Hub response time seen by Chronos. |

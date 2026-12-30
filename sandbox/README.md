@@ -39,7 +39,7 @@ Two sandboxes can run side by side on one Mac, for example `SANDBOX_NAME=chronos
 | Piece | In the sandbox |
 |---|---|
 | Chronos | **Real**: the repo build or any published image, plus an overlay (`chronos/Dockerfile`) that adds libfaketime, py-spy and an optional `apscheduler` version. Application code is untouched. |
-| Core Hub | Fake (`fakes/fake-corehub.mjs`, Node): WSS `/ext-module` handshake, token issue, ping/pong; `/authentication/login|me|logout`; pipelines, entities, groups, entity status, sync commands, maintenance commands; `/global-config/webhooks` with real callbacks to Chronos; Query Studio, AI agent runs, brain job, data comparison (Validator), Visualize refresh. State is in memory, so commands have effects: a sync command on a pipeline in maintenance answers `406 Pipeline with id X is in maintenance. Please wait until the maintenance mode is disabled.` |
+| Core Hub | Fake (`fakes/fake-corehub.mjs`, Node): WSS `/ext-module` handshake, token issue, ping/pong; `/authentication/login|me|logout`; pipelines, entities, groups, entity status, sync commands, maintenance commands; `/global-config/webhooks` with real callbacks to Chronos; Query Studio, AI agent runs, brain job, data comparison (Validator), Visualize refresh. State is in memory, so commands have effects: a snapshot runs for a while, each entity reports its own events (Core Hub raises none for a group), and a sync command on a pipeline in maintenance answers `406 Pipeline with id X is in maintenance. Please wait until the maintenance mode is disabled.` |
 | Clock | Real time shifted by libfaketime (`LD_PRELOAD`, `FAKETIME=<offset seconds>`, monotonic clock left alone). The offset is computed at container start so that the fake clock reads the target time once Chronos is ready. |
 | Users | The fake issues session tokens for `admin` (SUPER_ADMIN), `manager`, `monitor`, `viewer` (password = name). The orchestrator sends them in the `gs-auth` cookie like the UI, and Chronos introspects them through the fake's `/authentication/me`. |
 | TLS | A sandbox CA signs one certificate used by the fake, and a PKCS12 file (`security-config.json`) that Chronos uses for its own HTTPS and for the SDK. |
@@ -60,7 +60,7 @@ Scenarios that need their own Chronos (clock, time zone, restarts) start contain
 |---|---|---|
 | `jobs-crud` | create (cron and `schedule` forms), validation, filters, pagination, update, enable/disable, delete, role permissions | <1 min |
 | `task-types` | every `TaskType` (19): create, run now, assert the exact ordered Core Hub calls and the model effect | <1 min |
-| `chains` | async and sync chained events (Core Hub webhook wait), webhook lifecycle, failure and timeout, group events | <1 min |
+| `chains` | async and sync chained events, sync events after each pipeline, entity and group command (entity status polled) and after an exit from maintenance (Core Hub webhook), webhook lifecycle, failure and timeout | 2 min |
 | `triggers` | trigger flows: CRUD, fire by token, fire from the UI, token rotation, platform-event flows, origin and broadcast routing, logs | <1 min |
 | `webhooks` | `/api/webhooks/*` header validation and who can reach them | <1 min |
 | `internal-api` | the localhost-only `/api/pipelines/*` control API and who can reach it | <1 min |

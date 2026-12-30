@@ -104,7 +104,7 @@ class TriggerEventBase(
     )
     execution_mode: TriggerEventMode = Field(
         TriggerEventMode.ASYNC,
-        description="async: fire-and-forget; sync: wait for corehub webhook callback before next event",
+        description="async: fire-and-forget; sync: wait for this event's answer before the next one, and stop when it failed",
     )
 
 class TriggerEventCreate(TriggerEventBase):
