@@ -204,6 +204,11 @@ def test_migration_hides_the_database_password(monkeypatch, caplog, module_name)
         ("sqlite:///C:/app/data/scheduler.db", "sqlite:///C:/app/data/scheduler.db"),
         (DB_URL_WITH_PASSWORD, "postgresql://chronos:***@db.test/chronos"),
         (make_url(DB_URL_WITH_PASSWORD), "postgresql://chronos:***@db.test/chronos"),
+        ("sqlite:////home/me@work/scheduler.db", "sqlite:////home/me@work/scheduler.db"),
+        # An "@" that is not encoded ends the password early: its rest is read as host or database.
+        ("postgresql://chronos:p@ssw0rd@db.test/chronos", "<unreadable database URL>"),
+        ("postgresql://chronos:a@b/c:d@db.test/chronos", "<unreadable database URL>"),
+        ("postgresql://chronos:a@/b@db.test/chronos", "<unreadable database URL>"),
         (f"not a url {DB_PASSWORD}", "<unreadable database URL>"),
         (f"postgresql://chronos:{DB_PASSWORD}@db.test:port/chronos", "<unreadable database URL>"),
     ],
