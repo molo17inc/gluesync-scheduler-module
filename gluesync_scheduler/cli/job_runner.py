@@ -24,6 +24,7 @@
 import argparse
 import json
 import logging
+import logging.handlers
 import os
 import requests
 import sys
@@ -42,6 +43,7 @@ os.environ['DATA_DIR'] = '/app/data'
 from gluesync_scheduler import dr_guard
 dr_guard.activate(wait=False)
 
+from gluesync_scheduler.core.timezone_utils import as_utc
 from gluesync_scheduler.db.database import get_db, engine, Base
 from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.models.models import ScheduledJob, TaskType, payload_for_logs
@@ -134,8 +136,15 @@ def get_job_by_identifier(job_identifier: str) -> Optional[ScheduledJob]:
         logger.error(f"Error getting job details: {str(e)}")
         return None
 
-def update_job_status(job_identifier: str, success: bool, error_message: Optional[str] = None) -> bool:
-    """Update the job status in the database"""
+def update_job_status(job_identifier: str, success: bool, error_message: Optional[str] = None,
+                      started_at: Optional[datetime] = None) -> bool:
+    """
+    Update the job status in the database.
+
+    started_at is when the run started, the time JobService.run_job stores too: a fire that came
+    due during the run is later than last_run, so the next start can tell that it was missed.
+    Without it the current time is stored.
+    """
     logger.info(f"Updating job status for {job_identifier}: success={success}")
     
     try:
@@ -149,17 +158,18 @@ def update_job_status(job_identifier: str, success: bool, error_message: Optiona
             logger.error(f"Job with identifier {job_identifier} not found in the database")
             return False
         
-        # Update the job status with timezone-aware datetime
-        now = datetime.now(timezone.utc)
-        job.last_run = now
+        run_time = started_at or datetime.now(timezone.utc)
+        # The server may have run a later fire meanwhile: going back would have it replayed
+        if job.last_run is None or as_utc(job.last_run) < run_time:
+            job.last_run = run_time
         
         if success:
-            job.last_successful_run = now
+            job.last_successful_run = run_time
             job.last_error_message = None
             job.last_run_error_time = None
         else:
             job.last_error_message = error_message
-            job.last_run_error_time = now
+            job.last_run_error_time = run_time
         
         # Commit the changes
         db.commit()
@@ -368,6 +378,7 @@ def execute_job(job: ScheduledJob) -> bool:
 
 def run_job(job_identifier: str) -> bool:
     """Run a job by its identifier"""
+    started_at = datetime.now(timezone.utc)
     # Set up logging for this job run
     log_file = setup_logging(job_identifier)
     
@@ -393,10 +404,10 @@ def run_job(job_identifier: str) -> bool:
         # Update the job status in the database
         if success:
             logger.info(f"Job {job_identifier} executed successfully")
-            update_job_status(job_identifier, True)
+            update_job_status(job_identifier, True, started_at=started_at)
         else:
             logger.error(f"Job {job_identifier} execution failed")
-            update_job_status(job_identifier, False, "Job execution failed")
+            update_job_status(job_identifier, False, "Job execution failed", started_at=started_at)
         
         return success
     except Exception as e:
@@ -404,7 +415,7 @@ def run_job(job_identifier: str) -> bool:
         
         # Update the job status in the database
         try:
-            update_job_status(job_identifier, False, str(e))
+            update_job_status(job_identifier, False, str(e), started_at=started_at)
         except Exception as update_error:
             logger.error(f"Error updating job status: {str(update_error)}")
         
