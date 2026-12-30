@@ -29,7 +29,9 @@ real module is loaded from its file under a private name.
 """
 
 import asyncio
+import contextlib
 import importlib.util
+import logging
 import os
 import sys
 import threading
@@ -39,18 +41,20 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from gluesync_scheduler.core import app as app_module
+from gluesync_scheduler.core import app as app_module, runs_in_progress
+from gluesync_scheduler.core.job_changes import catch_up_ended
 from gluesync_scheduler.core.timezone_utils import get_zone
 from gluesync_scheduler.db import database
 from gluesync_scheduler.models import visualize_refresh
-from gluesync_scheduler.models.models import Base, ScheduledJob, TaskType
+from gluesync_scheduler.models.models import Base, ChainedJobEvent, STATE_TASK_TYPES, ScheduledJob, TaskType
 from gluesync_scheduler.models.schemas import JobCreate, JobUpdate
-from gluesync_scheduler.services import job_service
+from gluesync_scheduler.services import job_service, pipeline_changes, run_events
 from gluesync_scheduler.services.chain_execution_service import chain_execution_service
 
 SERVICE_FILE = os.path.join(
@@ -92,6 +96,7 @@ def make_job(job_id=1, cron="30 12 * * *", tz="UTC", next_run=None, last_run=Non
     return SimpleNamespace(
         id=job_id, name=name or f"job-{job_id}", cron_expression=cron, timezone_name=tz,
         day_or=day_or, next_run=next_run, last_run=last_run, task_type=task_type, missed_run_at=missed_run_at,
+        missed_run_succeeded=None, missed_run_undone=None,
     )
 
 
@@ -385,8 +390,6 @@ def test_fire_missed_while_running_is_reported(module, monkeypatch):
 
 def test_a_job_run_counts_as_in_progress(module, chronos, monkeypatch):
     """The shutdown keeps the Core Hub connection for as long as a run needs it."""
-    from gluesync_scheduler.core import runs_in_progress
-
     during = []
 
     class FakeJobService:
@@ -470,7 +473,7 @@ class Chronos:
         self.session_factory = session_factory
         self.runs = []  # the jobs whose command reached Core Hub
         self.failing_job = None
-        self.blocked_job = None  # the run of this job lasts until release is set
+        self.blocked_job = None  # the first run of this job lasts until release is set
         self.started = threading.Event()
         self.release = threading.Event()
 
@@ -486,7 +489,7 @@ class Chronos:
 
     def execute(self, _job_service, job, manual=False, fired_at=None):
         self.runs.append(job.name)
-        if job.name == self.blocked_job:
+        if job.name == self.blocked_job and not self.started.is_set():
             self.started.set()
             assert self.release.wait(10)
         if job.name == self.failing_job:
@@ -531,6 +534,7 @@ def chronos(module, tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "scheduler_service", module.SchedulerService.get_instance())
     monkeypatch.setattr(job_service, "scheduler_service", module.SchedulerService.get_instance())
     monkeypatch.setattr(chain_execution_service, "execute_chain", AsyncMock())
+    catch_up_ended.clear()  # as before the first job load
     fake = Chronos(module, session_factory)
     monkeypatch.setattr(job_service.JobService, "_execute_job_logic",
                         lambda service, job, **kwargs: fake.execute(service, job, **kwargs))
@@ -914,6 +918,13 @@ def run_by_hand(chronos, job_id):
         job_service.JobService(db).run_job(job_id, manual=True)
 
 
+def run_with_the_job_runner(chronos, job_id):
+    """What that process stores."""
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, job_id).last_run = datetime.now(UTC)
+        db.commit()
+
+
 def add_job_scheduled_before_the_load(chronos, *fires, since=5):
     """An exit that an edit with the same schedule has put in the scheduler, since minutes ago; next_run is the
     first of its fires, which may be older than that."""
@@ -1005,8 +1016,8 @@ async def test_a_scheduled_run_before_the_job_load_keeps_the_older_miss_only_whe
 
 
 @pytest.mark.parametrize("exit_ran", [None, "by hand", "on schedule"])
-async def test_an_enter_by_hand_before_the_job_load_drops_the_miss_of_an_exit_that_ran(module, chronos, exit_ran):
-    """The exit ran without success: its miss is in missed_run_at then, and not only in next_run."""
+async def test_an_enter_by_hand_before_the_job_load_drops_the_miss_of_an_exit(module, chronos, exit_ran):
+    """When the exit ran without success, its miss is in missed_run_at, and not only in next_run."""
     exit_id = add_job_scheduled_before_the_load(chronos, minutes_ago(10), minutes_ago(1))
     enter_id = chronos.add_job("enter", datetime.now(UTC) + timedelta(hours=1))
     chronos.failing_job = "exit"
@@ -1015,7 +1026,41 @@ async def test_an_enter_by_hand_before_the_job_load_drops_the_miss_of_an_exit_th
     elif exit_ran == "on schedule":
         module.SchedulerService.get_instance()._execute_job(exit_id, "exit")
     run_by_hand(chronos, enter_id)
-    assert [run.job_id for run in chronos.start()] == ([] if exit_ran else [exit_id])
+    assert chronos.start() == []
+
+
+@pytest.mark.parametrize("undone", [None, True])
+async def test_a_run_before_the_job_load_keeps_a_miss_instead_of_an_older_run_to_send_again(chronos, undone):
+    """The miss is one, and not a run that succeeded: it is replayed, and reported missed."""
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("redo", fire, TaskType.PIPELINE_REDO, missed_run_at=minutes_ago(20),
+                             missed_run_succeeded=True, missed_run_undone=undone)
+    chronos.failing_job = "redo"
+    run_by_hand(chronos, job_id)
+    assert [(run.job_id, run.fire_time, run.sent_again) for run in chronos.start()] == [(job_id, fire, False)]
+
+
+async def test_a_scheduled_run_that_ends_last_leaves_a_later_run_by_hand_to_be_sent_again(chronos):
+    """The run by hand is the latest action, and the stop was due after the scheduled run had begun."""
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    async with run_in_progress(chronos, "redo", run_on_schedule, redo_id):
+        chronos.blocked_job = None
+        chronos.add_job("stop", datetime.now(UTC), TaskType.PIPELINE_STOP, missed_run_at=datetime.now(UTC))
+        run_by_hand(chronos, redo_id)
+    await chronos.replay(chronos.start())
+    assert chronos.runs == ["redo", "redo", "stop", "redo"]
+    assert chronos.start() == []
+
+
+@pytest.mark.parametrize("stop_missed", [10, 3], ids=["older", "later"])
+async def test_a_run_by_hand_before_the_job_load_is_the_last_after_a_missed_stop(chronos, stop_missed):
+    """Its own miss is replayed after an older stop. After a later one the run itself is sent again, and no more."""
+    chronos.add_job("stop", minutes_ago(stop_missed), TaskType.PIPELINE_STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(5), TaskType.PIPELINE_REDO)
+    run_by_hand(chronos, redo_id)
+    await chronos.replay(chronos.start())
+    assert chronos.runs == ["redo", "stop", "redo"]
+    assert chronos.start() == []
 
 
 @pytest.mark.parametrize("fires", [(1,), (2, 1)], ids=["its own", "one skipped during the run"])
@@ -1053,9 +1098,7 @@ async def test_a_job_runner_run_before_the_job_load_drops_only_a_miss_not_kept_y
     job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
     if by_hand_first:
         run_by_hand(chronos, job_id)
-    with chronos.session_factory() as db:  # what the job runner stores
-        db.get(ScheduledJob, job_id).last_run = datetime.now(UTC)
-        db.commit()
+    run_with_the_job_runner(chronos, job_id)
     assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)] * by_hand_first
 
 
@@ -1328,6 +1371,1095 @@ async def test_a_job_deleted_while_it_is_loaded_does_not_stop_the_load(chronos, 
     assert chronos.runs == ["kept"]
 
 
+# ---------------------------------------------------------------------------
+# A run in progress when the replay of its job is due: last_run is stored only when it ends
+# ---------------------------------------------------------------------------
+
+def run_on_schedule(chronos, job_id):
+    chronos.module.SchedulerService.get_instance()._execute_job(job_id, "job")
+
+
+@contextlib.asynccontextmanager
+async def run_in_progress(chronos, name, run, job_id):
+    """Start a run of the job in a thread and leave it in progress; it has ended after the block."""
+    chronos.blocked_job = name
+    running = asyncio.create_task(asyncio.to_thread(run, chronos, job_id))
+    assert await asyncio.to_thread(chronos.started.wait, 10)
+    try:
+        yield
+    finally:
+        chronos.release.set()
+        await running
+
+
+@pytest.fixture
+def release_when_waited_for(module, chronos):
+    """End the run in progress once a replay reports that it waits for it."""
+    class Release(logging.Handler):
+        def emit(self, record):
+            if "waits for the run in progress" in record.getMessage():
+                chronos.release.set()
+
+    handler = Release()
+    previous_level = module.logger.level
+    module.logger.setLevel(logging.INFO)
+    module.logger.addHandler(handler)
+    yield
+    module.logger.removeHandler(handler)
+    module.logger.setLevel(previous_level)
+
+
+@pytest.mark.parametrize("run, runs", [(run_on_schedule, ["job"]), (run_by_hand, ["job", "job"])])
+@pytest.mark.usefixtures("release_when_waited_for")
+async def test_a_run_in_progress_at_the_job_load_is_not_sent_again(chronos, run, runs):
+    """A run by hand is not the missed run, which is replayed after it."""
+    job_id = chronos.add_job("job", minutes_ago(5))
+    async with run_in_progress(chronos, "job", run, job_id):
+        await chronos.replay(chronos.start())
+    assert chronos.runs == runs
+    assert chronos.start() == []
+
+
+STOP, START, QUERY = TaskType.PIPELINE_STOP, TaskType.PIPELINE_START, TaskType.QUERY_STUDIO
+
+
+OLDER_THEN_AGAIN, OLDER_AFTER, OLDER_DROPPED = ["job", "older", "job"], ["job", "older"], ["job"]
+
+
+@pytest.mark.parametrize("older, job, runs", [
+    ([(STOP, "p1")], [(START, "p1")], OLDER_DROPPED),
+    ([(STOP, "p2")], [(START, "p1")], OLDER_AFTER),
+    ([(STOP, "p1")], [(TaskType.PIPELINE_REDO, "p1")], OLDER_THEN_AGAIN),
+    ([(TaskType.PIPELINE_SNAPSHOT, "p1")], [(START, "p1")], OLDER_THEN_AGAIN),  # a snapshot stops its target first
+    ([(STOP, "p2"), (STOP, "p1")], [(START, "p1")], OLDER_THEN_AGAIN),
+    ([(STOP, "p1")], [(START, "p2"), (START, "p1")], OLDER_THEN_AGAIN),
+    ([(STOP, "p1")], [(QUERY, "p1")], OLDER_AFTER),
+    ([(QUERY, "p1")], [(START, "p1")], OLDER_AFTER),
+    ([(QUERY, "p1"), (STOP, "p1")], [(QUERY, "p1"), (START, "p1")], OLDER_THEN_AGAIN),
+], ids=["stop start", "other pipeline", "redo", "snapshot start", "older chained", "job chained", "job sets no state",
+        "older sets no state", "both chained"])
+@pytest.mark.usefixtures("release_when_waited_for")
+async def test_a_run_in_progress_at_the_job_load_stays_the_last_action(chronos, older, job, runs):
+    """Each job is its action, then its chained ones. The other one was sent before the older one is replayed."""
+    ids = {}
+    for name, fire, actions in (("older", minutes_ago(10), older), ("job", minutes_ago(5), job)):
+        ids[name] = chronos.add_job(name, fire, actions[0][0])
+        with chronos.session_factory() as db:
+            db.get(ScheduledJob, ids[name]).pipeline_id = actions[0][1]
+            db.add_all(ChainedJobEvent(parent_job_id=ids[name], position=position, task_type=task_type,
+                                       pipeline_id=pipeline_id)
+                       for position, (task_type, pipeline_id) in enumerate(actions[1:]))
+            db.commit()
+    async with run_in_progress(chronos, "job", run_on_schedule, ids["job"]):
+        await chronos.replay(chronos.start())
+    assert chronos.runs == runs
+    assert chronos.start() == []
+
+
+PAIRS = {
+    "stop start": (STOP, START, None),
+    "enter exit": (TaskType.PIPELINE_ENTER_MAINTENANCE, TaskType.PIPELINE_EXIT_MAINTENANCE, None),
+    "stop redo": (STOP, TaskType.PIPELINE_REDO, None),
+    "stop snapshot": (STOP, TaskType.PIPELINE_SNAPSHOT, None),
+    "stop, start chained": (STOP, QUERY, START),
+}
+
+
+@pytest.mark.parametrize("pair", PAIRS)
+@pytest.mark.parametrize("run", [run_on_schedule, run_by_hand])
+@pytest.mark.parametrize("stop_after", [["newer"], ["newer", "older"]], ids=["before older", "after older"])
+@pytest.mark.parametrize("in_progress", [True, False])
+@pytest.mark.usefixtures("release_when_waited_for")
+async def test_the_last_missed_action_survives_a_stop(module, chronos, monkeypatch, pair, run, stop_after, in_progress):
+    """The newer job runs, at the job load or after it, and Chronos stops before or after the older replay."""
+    older, newer, chained = PAIRS[pair]
+    chronos.add_job("older", minutes_ago(10), older)
+    newer_id = chronos.add_job("newer", minutes_ago(5), newer)
+    if chained:
+        with chronos.session_factory() as db:
+            db.add(ChainedJobEvent(parent_job_id=newer_id, position=0, task_type=chained, pipeline_id="p1"))
+            db.commit()
+    with monkeypatch.context() as stopping:
+        if in_progress:
+            async with run_in_progress(chronos, "newer", run, newer_id):
+                plan = chronos.start()
+                stopping.setattr(module, "is_stopping", lambda: chronos.release.is_set() and chronos.runs == stop_after)
+                await chronos.replay(plan)
+        else:
+            plan = chronos.start()
+            run(chronos, newer_id)
+            stopping.setattr(module, "is_stopping", lambda: chronos.runs == stop_after)
+            await chronos.replay(plan)
+    await chronos.replay(chronos.start())
+
+    assert chronos.runs[-1] == "newer", "the older action is not the last one"
+    assert chronos.runs.count("older") <= 1
+    assert chronos.runs.count("newer") <= 2
+    if pair in ("stop start", "enter exit"):
+        assert "older" not in chronos.runs
+        if run is run_on_schedule:
+            assert chronos.runs == ["newer"]
+    assert chronos.start() == []
+
+
+@pytest.mark.usefixtures("release_when_waited_for")
+async def test_a_replay_does_not_wait_for_a_run_that_changes_another_pipeline(chronos):
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    other_id = chronos.add_job("other", minutes_ago(-60), QUERY)
+    plan = chronos.start()
+    async with run_in_progress(chronos, "other", run_by_hand, other_id):
+        await chronos.replay(plan)
+        assert not chronos.release.is_set()
+    assert chronos.runs == ["other", "stop"]
+
+
+async def test_a_run_that_ends_while_its_job_is_loaded_leaves_no_miss(chronos, monkeypatch, in_the_meantime):
+    """Else the load stores the miss it read before the run cleared it."""
+    job_id = chronos.add_job("job", minutes_ago(5))
+    plan = app_module.plan_missed_runs
+
+    def run_then_store(jobs, now, **kwargs):
+        missed = plan(jobs, now, **kwargs)
+        in_the_meantime(lambda: run_on_schedule(chronos, job_id))  # up to its commit, which waits for the load
+        return missed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app_module, "plan_missed_runs", run_then_store)
+        chronos.start()
+    in_the_meantime.end()
+    assert chronos.runs == ["job"]
+    assert chronos.job(job_id).missed_run_at is None
+    assert chronos.start() == []
+
+
+async def test_a_run_is_not_sent_again_when_the_older_replay_does_not_run(chronos):
+    """The waiting stop is disabled after the redo has run."""
+    stop_id = chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(5), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    with chronos.session_factory() as db:
+        job_service.JobService(db).toggle_job_status(stop_id, False)
+    await chronos.replay(plan)
+    assert chronos.runs == ["redo"]
+    assert chronos.job(redo_id).missed_run_at is None
+
+
+@pytest.mark.parametrize("another_miss", [False, True])
+async def test_a_run_is_not_sent_again_when_the_older_miss_expires(chronos, another_miss):
+    """Chronos stops after the redo has run; at the next start the stop is too old to be replayed."""
+    stop_id = chronos.add_job("stop", minutes_ago(50), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(40), TaskType.PIPELINE_REDO)
+    chronos.start()
+    run_on_schedule(chronos, redo_id)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, stop_id).missed_run_at = minutes_ago(65)
+        db.commit()
+    if another_miss:
+        chronos.add_job("query", minutes_ago(5), QUERY)
+    plan = chronos.start()
+    if plan:  # the app starts no catch-up without one
+        await chronos.replay(plan)
+    assert chronos.runs == ["redo"] + ["query"] * another_miss
+    assert chronos.job(redo_id).missed_run_at is None
+
+
+@pytest.mark.parametrize("redo_fire", [30, -30], ids=["missed before the stop", "not missed"])
+@pytest.mark.parametrize("stop_between", [False, True])
+async def test_a_scheduled_run_later_than_the_waiting_stop_stays_the_last(
+        module, chronos, monkeypatch, redo_fire, stop_between):
+    redo_id = chronos.add_job("redo", minutes_ago(redo_fire), TaskType.PIPELINE_REDO)
+    chronos.add_job("stop", minutes_ago(15), STOP)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    if stop_between:
+        with monkeypatch.context() as stopping:
+            stopping.setattr(module, "is_stopping", lambda: "stop" in chronos.runs)
+            await chronos.replay(plan)
+        plan = chronos.start()
+    await chronos.replay(plan)
+    assert chronos.runs == ["redo", "stop", "redo"]
+    assert chronos.start() == []
+
+
+async def test_a_job_sent_again_is_followed_by_the_later_ones_it_undoes(chronos):
+    """The stop of p1 undoes the first redo, which in turn undoes the second on p2."""
+    chronos.add_job("stop", minutes_ago(15), STOP)
+    first_id = chronos.add_job("first", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    second_id = chronos.add_job("second", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, second_id).pipeline_id = "p2"
+        db.add(ChainedJobEvent(parent_job_id=first_id, position=0, task_type=START, pipeline_id="p2"))
+        db.commit()
+    plan = chronos.start()
+    run_on_schedule(chronos, first_id)
+    run_on_schedule(chronos, second_id)
+    await chronos.replay(plan)
+    assert chronos.runs == ["first", "second", "stop", "first", "second"]
+
+
+@pytest.mark.parametrize("stored_miss", [None, 40])
+async def test_an_enter_due_during_the_run_of_an_exit_is_still_replayed(chronos, monkeypatch, stored_miss):
+    """The job load has not reached the enter yet. Of the two, the enter was due last."""
+    enter_id = chronos.add_job("enter", minutes_ago(3), missed_run_at=stored_miss and minutes_ago(stored_miss))
+    exit_id = chronos.add_job("exit", minutes_ago(-60), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, enter_id).cron_expression = "* * * * *"
+        db.commit()
+        service = job_service.JobService(db)
+        began = minutes_ago(2) + timedelta(seconds=30)
+        service._drop_undone_replays(db.get(ScheduledJob, exit_id), None, began)
+        db.commit()
+    plan = chronos.start()
+    assert [run.job_id for run in plan] == [enter_id]
+    assert plan[0].fire_time > began
+
+
+@pytest.fixture
+def chain_until_waited_for(module, chronos, monkeypatch):
+    """The chained events of the jobs in slow_jobs end once a replay waits for them."""
+    waited_for = threading.Event()
+    slow_jobs = []
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            if "waits for the run in progress" in record.getMessage():
+                waited_for.set()
+
+    async def execute_chain(parent, db):
+        if parent.id in slow_jobs:
+            assert waited_for.wait(10)
+            chronos.runs.append("chain")
+
+    handler = Handler()
+    previous_level = module.logger.level
+    module.logger.setLevel(logging.INFO)
+    module.logger.addHandler(handler)
+    monkeypatch.setattr(chain_execution_service, "execute_chain", execute_chain)
+    yield SimpleNamespace(slow_jobs=slow_jobs, waited_for=waited_for)
+    module.logger.removeHandler(handler)
+    module.logger.setLevel(previous_level)
+
+
+async def test_a_job_is_sent_again_after_the_chained_events_of_the_older_replay(chronos, chain_until_waited_for):
+    """The older job stops the pipeline through a chained event that takes a while."""
+    older_id = chronos.add_job("older", minutes_ago(10), QUERY)
+    redo_id = chronos.add_job("redo", minutes_ago(5), TaskType.PIPELINE_REDO)
+    with chronos.session_factory() as db:
+        db.add(ChainedJobEvent(parent_job_id=older_id, position=0, task_type=STOP, pipeline_id="p1"))
+        db.commit()
+    chain_until_waited_for.slow_jobs.append(older_id)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    await chronos.replay(plan)
+    assert chronos.runs == ["redo", "older", "chain", "redo"]
+
+
+async def test_a_replay_not_needed_any_more_does_not_hold_back_the_others(chronos, chain_until_waited_for):
+    """The chained events of the run that took its place are still in progress."""
+    query_id = chronos.add_job("query", minutes_ago(10), QUERY)
+    chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    chain_until_waited_for.slow_jobs.append(query_id)
+    plan = chronos.start()
+    run_on_schedule(chronos, query_id)
+    await chronos.replay(plan)
+    assert chronos.runs == ["query", "exit"]
+    assert not chain_until_waited_for.waited_for.is_set()
+    chain_until_waited_for.waited_for.set()
+
+
+async def test_a_replay_does_not_wait_for_the_runs_that_begin_meanwhile(module, chronos, monkeypatch):
+    """A job that fires while its previous run or chained events are in progress would hold it back forever."""
+    job_id = chronos.add_job("job", minutes_ago(5))
+    plan = chronos.start()
+    first, second = runs_in_progress.start_job_run(job_id), None
+    still_waiting = module.SchedulerService._still_waiting
+
+    def begin_the_second(service, run):
+        nonlocal second
+        if second is None:
+            second = runs_in_progress.start_job_run(job_id)
+            runs_in_progress.end_job_run(first)
+        return still_waiting(service, run)
+
+    monkeypatch.setattr(module.SchedulerService, "_still_waiting", begin_the_second)
+    await asyncio.wait_for(chronos.replay(plan), 10)
+    runs_in_progress.end_job_run(second)
+    assert chronos.runs == ["job"]
+
+
+async def test_a_stop_does_not_wait_for_the_run_a_replay_waits_for(module, chronos, monkeypatch):
+    """The chained events of a run can take an hour."""
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("job", fire)
+    plan = chronos.start()
+    looks = []
+    monkeypatch.setattr(module, "is_stopping", lambda: len(looks) > 0)
+    still_waiting = module.SchedulerService._still_waiting
+
+    def look(service, run):
+        looks.append(run)
+        return still_waiting(service, run)
+
+    monkeypatch.setattr(module.SchedulerService, "_still_waiting", look)
+    with runs_in_progress.track_job_run(job_id):
+        await asyncio.wait_for(chronos.replay(plan), 10)
+    assert chronos.runs == []
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
+
+
+async def test_a_run_during_the_replay_of_its_job_is_still_sent_again(chronos):
+    """The end of the replay leaves the note of the later run, which the stop undoes."""
+    redo_id = chronos.add_job("redo", minutes_ago(10), TaskType.PIPELINE_REDO)
+    chronos.add_job("stop", minutes_ago(5), STOP)
+    plan = chronos.start()
+    chronos.blocked_job = "redo"
+    catchup = asyncio.create_task(chronos.replay(plan))
+    assert await asyncio.to_thread(chronos.started.wait, 10)
+    await asyncio.to_thread(run_on_schedule, chronos, redo_id)
+    chronos.release.set()
+    await catchup
+    assert chronos.runs == ["redo", "redo", "stop", "redo"]
+
+
+async def test_a_run_is_not_sent_again_when_a_stop_prevented_the_older_replay(chronos, monkeypatch):
+    """The stop job is disabled before the next start."""
+    stop_id = chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(5), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+
+    def leave(service, job, **kwargs):
+        raise job_service.RunLeftToNextStart("stopping")
+
+    with monkeypatch.context() as stopping:
+        stopping.setattr(job_service.JobService, "_execute_job_logic", leave)
+        await chronos.replay(plan)
+    with chronos.session_factory() as db:
+        job_service.JobService(db).toggle_job_status(stop_id, False)
+    assert chronos.start() == []
+    assert chronos.runs == ["redo"]
+
+
+async def test_a_job_is_sent_again_after_an_older_replay_that_failed(chronos):
+    """A command that timed out, or was applied in part, looks the same as one that Core Hub refused."""
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(5), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    chronos.failing_job = "stop"
+    await chronos.replay(plan)
+    assert chronos.runs == ["redo", "stop", "redo"]
+
+
+def set_columns(chronos, job_id, **columns):
+    with chronos.session_factory() as db:
+        for name, value in columns.items():
+            setattr(db.get(ScheduledJob, job_id), name, value)
+        db.commit()
+
+
+@pytest.mark.parametrize("by_hand", ["another stop", "the missed stop"])
+async def test_a_job_sent_again_does_not_undo_a_later_run_by_hand(chronos, by_hand):
+    """Someone stops the pipeline after the redo, while the older stop still waits."""
+    missed_id = chronos.add_job("missed stop", minutes_ago(10), STOP)
+    other_id = chronos.add_job("other stop", minutes_ago(-60), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    run_by_hand(chronos, other_id if by_hand == "another stop" else missed_id)
+    await chronos.replay(plan)
+    assert chronos.runs[-1].endswith("stop"), chronos.runs
+    assert chronos.start() == []
+
+
+@pytest.mark.parametrize("before_the_load", [False, True])
+async def test_a_run_by_hand_without_a_miss_stays_the_last(chronos, before_the_load):
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    plan = None if before_the_load else chronos.start()
+    run_by_hand(chronos, redo_id)
+    await chronos.replay(chronos.start() if before_the_load else plan)
+    assert chronos.runs == ["redo", "stop", "redo"]
+    assert chronos.job(redo_id).missed_run_at is None
+
+
+async def test_a_run_by_hand_of_a_disabled_job_is_not_noted(chronos):
+    """Nothing sends a disabled job, and enabling it later must not find a miss."""
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO, enabled=False)
+    chronos.start()
+    run_by_hand(chronos, redo_id)
+    assert chronos.job(redo_id).missed_run_at is None
+
+
+ENTITY_STOP, ENTITY_REDO = TaskType.ENTITY_STOP, TaskType.ENTITY_REDO
+GROUP_STOP, GROUP_REDO = TaskType.GROUP_STOP, TaskType.GROUP_REDO
+
+
+@pytest.mark.parametrize("older, newer, again", [
+    ((ENTITY_STOP, {"entity_ids": '["a"]'}), (ENTITY_REDO, {"entity_ids": '["b"]'}), False),
+    ((ENTITY_STOP, {"entity_ids": '["a", "b"]'}), (ENTITY_REDO, {"entity_ids": '["b"]'}), True),
+    ((GROUP_STOP, {"group_ids": '["a"]'}), (GROUP_REDO, {"group_ids": '["b"]'}), False),
+    ((GROUP_STOP, {"group_ids": '["a"]'}), (GROUP_REDO, {"group_ids": '["a"]'}), True),
+    ((GROUP_STOP, {"group_ids": '["a"]'}), (ENTITY_REDO, {"entity_ids": '["b"]'}), True),  # b may be in group a
+    ((STOP, {"entity_ids": '["a"]'}), (ENTITY_REDO, {"entity_ids": '["b"]'}), True),
+    ((ENTITY_STOP, {"entity_ids": "not json"}), (ENTITY_REDO, {"entity_ids": '["b"]'}), True),
+    ((ENTITY_STOP, {}), (ENTITY_REDO, {"entity_ids": '["b"]'}), True),
+], ids=["other entity", "shared entity", "other group", "same group", "group entity", "pipeline entity", "unreadable",
+        "no entity"])
+async def test_a_job_is_sent_again_only_when_the_targets_may_overlap(chronos, older, newer, again):
+    chronos.add_job("older", minutes_ago(10), older[0], **older[1])
+    newer_id = chronos.add_job("newer", minutes_ago(-30), newer[0], **newer[1])
+    plan = chronos.start()
+    run_on_schedule(chronos, newer_id)
+    await chronos.replay(plan)
+    assert chronos.runs == ["newer", "older"] + ["newer"] * again
+
+
+@pytest.mark.parametrize("missed", [False, True])
+async def test_a_fire_queued_after_the_catchup_is_not_a_missed_run(chronos, missed):
+    """All the threads are busy: the stop is due, and has not begun."""
+    if missed:
+        chronos.add_job("query", minutes_ago(10), QUERY)
+    stop_id = chronos.add_job("stop", minutes_ago(-30), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    start_id = chronos.add_job("start", minutes_ago(-30), START)
+    plan = chronos.start()
+    if plan:
+        await chronos.replay(plan)
+    due = minutes_ago(0)
+    set_columns(chronos, stop_id, next_run=due)
+    run_on_schedule(chronos, redo_id)
+    run_on_schedule(chronos, start_id)
+    assert chronos.job(redo_id).missed_run_at is None
+    assert chronos.job(stop_id).next_run.replace(tzinfo=UTC) == due
+
+
+@pytest.mark.parametrize("chained_pipeline", ["p1", "p2"])
+async def test_an_exit_keeps_what_the_chained_events_of_an_enter_did(chronos, chained_pipeline):
+    """The enter also stopped a pipeline, which the older redo starts again."""
+    set_columns(chronos, chronos.add_job("redo", minutes_ago(10), TaskType.PIPELINE_REDO), pipeline_id=chained_pipeline)
+    enter_id = chronos.add_job("enter", minutes_ago(-30))
+    exit_id = chronos.add_job("exit", minutes_ago(-30), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    with chronos.session_factory() as db:
+        db.add(ChainedJobEvent(parent_job_id=enter_id, position=0, task_type=STOP, pipeline_id=chained_pipeline))
+        db.commit()
+    plan = chronos.start()
+    run_on_schedule(chronos, enter_id)
+    run_on_schedule(chronos, exit_id)
+    await chronos.replay(plan)
+    assert chronos.runs == ["enter", "exit", "redo", "enter", "exit"]
+    assert chronos.start() == []
+
+
+async def test_an_exit_drops_the_note_of_an_enter_that_ran(chronos, caplog):
+    """Nothing is left of the enter, so it is not sent again."""
+    chronos.add_job("snapshot", minutes_ago(10), TaskType.PIPELINE_SNAPSHOT)
+    enter_id = chronos.add_job("enter", minutes_ago(-30))
+    exit_id = chronos.add_job("exit", minutes_ago(-30), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    plan = chronos.start()
+    run_on_schedule(chronos, enter_id)
+    with caplog.at_level("INFO"):
+        run_on_schedule(chronos, exit_id)
+    assert "'enter' is not replayed" not in caplog.text, "it has run"
+    await chronos.replay(plan)
+    assert chronos.runs == ["enter", "exit", "snapshot", "exit"]
+
+
+@pytest.mark.parametrize("run", [run_on_schedule, run_by_hand])
+async def test_a_run_during_the_older_replay_does_not_cancel_the_one_after_it(chronos, run):
+    """The stop may take effect after the redo that ran beside it."""
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    chronos.blocked_job = "stop"
+    catchup = asyncio.create_task(chronos.replay(plan))
+    assert await asyncio.to_thread(chronos.started.wait, 10)
+    await asyncio.to_thread(run, chronos, redo_id)
+    chronos.release.set()
+    await catchup
+    assert chronos.runs == ["redo", "stop", "redo", "redo"]
+    assert chronos.start() == []
+
+
+async def test_a_job_rescheduled_after_its_run_is_still_sent_again(chronos):
+    """A new schedule forgets the fires that were missed; this one was not."""
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    with chronos.session_factory() as db:
+        job_service.JobService(db).update_job(redo_id, JobUpdate(cron_expression="0 0 1 1 *"))
+    await chronos.replay(plan)
+    assert chronos.runs == ["redo", "stop", "redo"]
+
+
+async def test_a_job_disabled_after_its_run_is_not_sent_again(chronos):
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    with chronos.session_factory() as db:
+        job_service.JobService(db).update_job(redo_id, JobUpdate(enabled=False))
+        job_service.JobService(db).update_job(redo_id, JobUpdate(enabled=True))
+    assert chronos.job(redo_id).missed_run_at is None
+    await chronos.replay(plan)
+    assert chronos.runs == ["redo", "stop"]
+
+
+def change_job(chronos, job_id, **changes):
+    with chronos.session_factory() as db:
+        job_service.JobService(db).update_job(job_id, JobUpdate(**changes))
+
+
+def test_every_task_type_is_known_to_change_the_state_of_a_pipeline_or_not():
+    """One that is in neither set would be taken for one that changes nothing, and never be sent again."""
+    changes_nothing = {
+        TaskType.PIPELINE_AUDIT_PURGE, TaskType.QUERY_STUDIO, TaskType.AI_AGENT_RUN, TaskType.ENTITY_VALIDATE,
+        TaskType.BRAIN_REINDEX, TaskType.VISUALIZE_REFRESH, TaskType.CORE_HUB_BACKUP,
+    }
+    assert STATE_TASK_TYPES | changes_nothing == set(TaskType)
+    assert not STATE_TASK_TYPES & changes_nothing
+
+
+def test_zero_is_not_the_same_action_as_nothing():
+    assert job_service._comparable("audit_older_than_days", 0) == 0
+    assert job_service._comparable("with_snapshot", False) is None
+
+
+CHAINED_STOP = {"task_type": "pipeline_stop", "pipeline_id": "p1"}
+
+
+@pytest.mark.parametrize("changes", [
+    {"task_type": STOP}, {"task_type": STOP, "cron_expression": "0 0 1 1 *"}, {"pipeline_id": "p2"},
+    {"entity_ids": ["e1"]}, {"with_snapshot": True}, {"chained_events": [CHAINED_STOP]},
+], ids=["task type", "task type and schedule", "pipeline", "entities", "snapshot", "chained events"])
+@pytest.mark.parametrize("when", ["after its run", "during its run", "during the older replay"])
+async def test_a_job_whose_action_changed_is_not_sent_again(chronos, changes, when):
+    """Its new action was never due."""
+    chronos.add_job("snapshot", minutes_ago(10), TaskType.PIPELINE_SNAPSHOT)
+    start_id = chronos.add_job("start", minutes_ago(-30), TaskType.PIPELINE_START)
+    plan = chronos.start()
+    if when == "during its run":
+        async with run_in_progress(chronos, "start", run_on_schedule, start_id):
+            change_job(chronos, start_id, **changes)
+    else:
+        run_on_schedule(chronos, start_id)
+    if when == "after its run":
+        change_job(chronos, start_id, **changes)
+    if when == "during the older replay":
+        async with catchup_in_progress(chronos, "snapshot", plan):
+            change_job(chronos, start_id, **changes)
+    else:
+        await chronos.replay(plan)
+    assert chronos.runs == ["start", "snapshot"]
+    assert chronos.start() == []
+
+
+@contextlib.asynccontextmanager
+async def catchup_in_progress(chronos, name, plan):
+    """The replay of this job is in progress during the block; the whole catch-up has ended after it."""
+    chronos.blocked_job = name
+    chronos.started.clear()
+    chronos.release.clear()
+    catchup = asyncio.create_task(chronos.replay(plan))
+    try:
+        assert await asyncio.to_thread(chronos.started.wait, 10)
+        yield
+    finally:
+        chronos.release.set()
+        await catchup
+
+
+@pytest.mark.parametrize("changes", [
+    {"name": "redo"}, {"cron_expression": "0 0 1 1 *"},
+    # a form that sends every field
+    {"cron_expression": "0 0 1 1 *", "task_type": TaskType.PIPELINE_REDO, "pipeline_id": "p1", "entity_ids": [],
+     "group_ids": None, "with_snapshot": False, "chained_events": [CHAINED_STOP]},
+], ids=["name", "schedule", "every field"])
+@pytest.mark.parametrize("when", ["after its run", "during its run", "during the older replay"])
+async def test_a_job_that_still_does_the_same_is_sent_again(chronos, changes, when):
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    if "chained_events" in changes:
+        change_job(chronos, redo_id, chained_events=[CHAINED_STOP])
+    plan = chronos.start()
+    if when == "during its run":
+        async with run_in_progress(chronos, "redo", run_on_schedule, redo_id):
+            change_job(chronos, redo_id, **changes)
+    else:
+        run_on_schedule(chronos, redo_id)
+    if when == "after its run":
+        change_job(chronos, redo_id, **changes)
+    if when == "during the older replay":
+        async with catchup_in_progress(chronos, "stop", plan):
+            change_job(chronos, redo_id, **changes)
+    else:
+        await chronos.replay(plan)
+    assert chronos.runs == ["redo", "stop", "redo"]
+
+
+async def test_a_job_edited_as_its_run_ends_is_not_sent_again(chronos, monkeypatch):
+    """The run ends after the edit is stored and before its new chained events are."""
+    chronos.add_job("snapshot", minutes_ago(10), TaskType.PIPELINE_SNAPSHOT)
+    start_id = chronos.add_job("start", minutes_ago(-30), TaskType.PIPELINE_START)
+    plan = chronos.start()
+    replace_chained_events = job_service.JobService._replace_chained_events
+
+    def run_then_replace(*args):
+        run_on_schedule(chronos, start_id)
+        replace_chained_events(*args)
+
+    monkeypatch.setattr(job_service.JobService, "_replace_chained_events", run_then_replace)
+    change_job(chronos, start_id, chained_events=[CHAINED_STOP])
+    await chronos.replay(plan)
+    assert chronos.runs == ["start", "snapshot"]
+
+
+async def test_a_job_saved_with_its_entities_in_another_order_is_sent_again(chronos):
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    start_id = chronos.add_job("start", minutes_ago(-30), TaskType.ENTITY_START, entity_ids='["e1", "e2"]')
+    plan = chronos.start()
+    run_on_schedule(chronos, start_id)
+    change_job(chronos, start_id, entity_ids=["e2", "e1"])
+    await chronos.replay(plan)
+    assert chronos.runs == ["start", "stop", "start"]
+
+
+async def test_a_stop_before_another_older_replay_keeps_a_job_to_be_sent_again(chronos, monkeypatch):
+    """The first older replay was sent and undid the job; the stop comes before the second one is."""
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    chronos.add_job("snapshot", minutes_ago(5), TaskType.PIPELINE_SNAPSHOT)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    execute = chronos.module.SchedulerService._execute_job
+    with monkeypatch.context() as stopping:
+        stopping.setattr(chronos.module.SchedulerService, "_execute_job", lambda service, job_id, name, due=None: (
+            name != "snapshot" and execute(service, job_id, name, due)))
+        await chronos.replay(plan)
+    assert chronos.runs == ["redo", "stop"]
+    assert [run.job_name for run in chronos.start()] == ["snapshot", "redo"]
+
+
+@pytest.mark.parametrize("last_fire", ["ran since", "missed since"])
+def test_an_exit_before_the_job_load_reports_an_enter_missed_only_when_it_was(chronos, reported, last_fire):
+    """The job runner ran the enter after its miss; one that fires every minute has missed a later fire since."""
+    enter_id = chronos.add_job("enter", minutes_ago(10))
+    exit_id = chronos.add_job("exit", minutes_ago(-30), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    run_with_the_job_runner(chronos, enter_id)
+    if last_fire == "missed since":
+        with chronos.session_factory() as db:
+            job = db.get(ScheduledJob, enter_id)
+            job.cron_expression, job.last_run = "* * * * *", minutes_ago(5)
+            db.commit()
+    run_by_hand(chronos, exit_id)
+    missed = [("missed", "enter", False)] if last_fire == "missed since" else []
+    assert [event for event in reported if event[0] == "missed"] == missed
+    assert chronos.start() == []
+
+
+def test_a_job_that_the_job_runner_ran_before_the_job_load_does_not_wait(chronos):
+    """No replay of it will undo the later run."""
+    stop_id = chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    run_with_the_job_runner(chronos, stop_id)
+    run_by_hand(chronos, redo_id)
+    assert chronos.job(redo_id).missed_run_at is None
+
+
+@pytest.fixture
+def run_during(chronos, monkeypatch):
+    """Run a job on schedule while a job is sent after the replay of "stop": {the job sent: the one to run}."""
+    to_run = {}
+    execute = chronos.execute
+
+    def execute_and_run(service, job, **kwargs):
+        result = execute(service, job, **kwargs)
+        if "stop" in chronos.runs and job.name in to_run and not getattr(running, "nested", False):
+            assert len(chronos.runs) < 30, "the catch-up goes on without an end"
+
+            def run():
+                running.nested = True
+                run_on_schedule(chronos, to_run[job.name])
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            thread.join(10)
+        return result
+
+    running = threading.local()
+    monkeypatch.setattr(chronos, "execute", execute_and_run)
+    return to_run
+
+
+async def test_two_jobs_do_not_have_each_other_sent_again_forever(chronos, run_during):
+    """Each fires again while it is sent again, as jobs with long chained events may."""
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    jobs = {name: chronos.add_job(name, minutes_ago(-30), TaskType.PIPELINE_REDO) for name in ("x", "y")}
+    plan = chronos.start()
+    for job_id in jobs.values():
+        run_on_schedule(chronos, job_id)
+    run_during.update(jobs)
+    await chronos.replay(plan)
+    assert chronos.runs == ["x", "y", "stop", "x", "x", "y", "y"]
+    assert chronos.start() == []
+
+
+async def test_a_first_run_during_the_older_replay_is_not_sent_again(chronos):
+    """It is the last one sent: a second full snapshot would be for nothing."""
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    async with catchup_in_progress(chronos, "stop", plan):
+        await asyncio.to_thread(run_on_schedule, chronos, redo_id)
+    assert chronos.runs == ["stop", "redo"]
+    assert chronos.start() == []
+
+
+async def test_a_job_that_runs_while_another_is_sent_again_is_sent_again_too(chronos, run_during):
+    """Else the pipeline is not left stopped."""
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    last_id = chronos.add_job("last stop", minutes_ago(-30), STOP)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    run_on_schedule(chronos, last_id)
+    run_during["redo"] = last_id
+    await chronos.replay(plan)
+    assert chronos.runs == ["redo", "last stop", "stop", "redo", "last stop", "last stop"]
+
+
+async def test_a_missed_run_undoes_a_job_that_was_sent_again_already(chronos, run_during):
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO, missed_run_at=minutes_ago(7),
+                              missed_run_succeeded=True)
+    chronos.add_job("snapshot", minutes_ago(5), TaskType.PIPELINE_SNAPSHOT)
+    run_during["redo"] = redo_id
+    plan = chronos.start()
+    await chronos.replay(plan)
+    assert chronos.runs[:5] == ["stop", "redo", "redo", "snapshot", "redo"]
+
+
+async def test_a_job_sent_again_is_not_logged_or_counted_as_missed(module, chronos, monkeypatch, caplog):
+    replayed = MagicMock()
+    monkeypatch.setattr(module.chronos_metrics, "record_missed_run_replayed", replayed)
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    await chronos.stop_during_replay_of("stop", plan)
+    with caplog.at_level("INFO"):
+        await chronos.replay(chronos.start())
+    assert chronos.runs == ["redo", "stop", "redo"]
+    assert "'redo' missed" not in caplog.text
+    assert "'redo', which ran at" in caplog.text
+    assert replayed.call_count == 1, "the stop"
+
+
+async def test_a_run_by_hand_of_a_job_edited_meanwhile_leaves_its_missed_run(chronos):
+    """The missed run is still due, with the new action; a later replay may undo the run by hand."""
+    start_id = chronos.add_job("start", minutes_ago(10), TaskType.PIPELINE_START)
+    snapshot_id = chronos.add_job("snapshot", minutes_ago(5), TaskType.PIPELINE_SNAPSHOT)
+    chronos.start()
+    async with run_in_progress(chronos, "start", run_by_hand, start_id):
+        change_job(chronos, start_id, with_snapshot=True)
+    assert [run.job_id for run in chronos.start()] == [start_id, snapshot_id]
+
+
+async def test_an_enter_with_chained_events_is_sent_again_after_an_exit_during_the_older_replay(chronos, reported):
+    chronos.add_job("redo", minutes_ago(10), TaskType.PIPELINE_REDO)
+    enter_id = chronos.add_job("enter", minutes_ago(-30))
+    exit_id = chronos.add_job("exit", minutes_ago(-30), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    change_job(chronos, enter_id, chained_events=[CHAINED_STOP])
+    plan = chronos.start()
+    run_on_schedule(chronos, enter_id)
+    async with catchup_in_progress(chronos, "redo", plan):
+        await asyncio.to_thread(run_on_schedule, chronos, exit_id)
+    assert chronos.runs == ["enter", "redo", "exit", "enter", "exit"]
+    assert [event for event in reported if event[0] == "missed"] == [("missed", "redo", True)]
+
+
+@pytest.mark.parametrize("later", ["no fire", "a later fire missed", "too long ago"])
+async def test_a_job_sent_again_by_the_next_start_is_not_reported_missed(chronos, reported, later):
+    """A stop came after the older replay, before the job was sent again."""
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    await chronos.stop_during_replay_of("stop", plan)
+    if later != "no fire":
+        with chronos.session_factory() as db:
+            job = db.get(ScheduledJob, redo_id)
+            job.missed_run_at = minutes_ago(70 if later == "too long ago" else 8)
+            if later == "a later fire missed":
+                fire = minutes_ago(5)
+                job.cron_expression, job.next_run = f"{fire.minute} {fire.hour} * * *", fire
+                job.last_run = minutes_ago(8)
+            db.commit()
+    plan = chronos.start()
+    chronos.start()  # a start that did not come to the replay
+    await chronos.replay(plan)
+    assert chronos.runs == ["redo", "stop"] + ["redo"] * (later != "too long ago")
+    assert [event for event in reported if event[0] == "missed"] == [
+        ("missed", "stop", True)] + [("missed", "redo", True)] * (later == "a later fire missed")
+    assert chronos.job(redo_id).missed_run_at is None
+    assert chronos.start() == []
+
+
+@pytest.mark.parametrize("chained", [False, True])
+async def test_a_dropped_miss_is_reported_though_an_earlier_run_took_place(chronos, reported, chained):
+    """An earlier start noted the run; a later fire was missed, and the job load has not come to it."""
+    chronos.add_job("redo", minutes_ago(55), TaskType.PIPELINE_REDO)
+    enter_id = chronos.add_job("enter", minutes_ago(5), missed_run_at=minutes_ago(50), missed_run_succeeded=True)
+    exit_id = chronos.add_job("exit", minutes_ago(-30), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    if chained:
+        with chronos.session_factory() as db:
+            db.add(ChainedJobEvent(parent_job_id=enter_id, position=0, task_type=STOP, pipeline_id="p1"))
+            db.commit()
+    run_by_hand(chronos, exit_id)
+    assert [event for event in reported if event[0] == "missed"] == [("missed", "enter", False)]
+    await chronos.replay(chronos.start())
+    assert chronos.runs == ["exit", "redo"] + ["enter"] * chained + ["exit"]
+
+
+@pytest.mark.parametrize("load", ["no jobs", "fails"])
+def test_the_catchup_ends_when_the_load_finds_nothing_to_replay(chronos, monkeypatch, load):
+    if load == "fails":
+        monkeypatch.setattr(app_module, "_load_enabled_jobs", MagicMock(side_effect=RuntimeError("boom")))
+    assert chronos.start() == []
+    assert catch_up_ended.is_set()
+
+
+def test_the_catchup_does_not_end_at_a_load_that_found_a_miss(chronos):
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    assert chronos.start()
+    assert not catch_up_ended.is_set()
+
+
+@pytest.fixture
+def reported(monkeypatch):
+    """The run events sent to Core Hub, as (event, job, catchUp)."""
+    events = []
+    monkeypatch.setattr(run_events.reporter, "report", lambda body: events.append(
+        (body["event"], body["run"]["name"], body.get("catchUp"))))
+    return events
+
+
+async def test_a_job_sent_again_is_not_reported_missed(chronos, reported):
+    """Its fire was not missed: it ran, and runs once more."""
+    chronos.add_job("stop", minutes_ago(10), STOP)
+    redo_id = chronos.add_job("redo", minutes_ago(-30), TaskType.PIPELINE_REDO)
+    plan = chronos.start()
+    run_on_schedule(chronos, redo_id)
+    await chronos.replay(plan)
+    assert chronos.runs == ["redo", "stop", "redo"]
+    assert [event for event in reported if event[0] == "missed"] == [("missed", "stop", True)]
+    assert reported.count(("started", "redo", None)) == 2
+
+
+@pytest.mark.parametrize("enter", ["has run", "waits", "is not loaded yet"])
+async def test_a_dropped_replay_is_reported_missed_unless_the_job_has_run(chronos, reported, enter):
+    chronos.add_job("snapshot", minutes_ago(10), TaskType.PIPELINE_SNAPSHOT)
+    enter_id = chronos.add_job("enter", minutes_ago(-30 if enter == "has run" else 5))
+    exit_id = chronos.add_job("exit", minutes_ago(-30), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    if enter != "is not loaded yet":
+        chronos.start()
+    if enter == "has run":
+        run_on_schedule(chronos, enter_id)
+    run_on_schedule(chronos, exit_id)
+    missed = [] if enter == "has run" else [("missed", "enter", False)]
+    assert [event for event in reported if event[0] == "missed"] == missed
+
+
+async def test_an_exit_drops_both_marks_of_an_enter_not_loaded_yet(chronos):
+    """An earlier start left missed_run_at, and a later fire has passed since."""
+    chronos.add_job("enter", minutes_ago(10), missed_run_at=minutes_ago(40))
+    exit_id = chronos.add_job("exit", minutes_ago(-60), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    run_by_hand(chronos, exit_id)
+    assert chronos.start() == []
+
+
+async def test_an_exit_before_the_load_reaches_its_enter_drops_it(chronos):
+    exit_id = chronos.add_job("exit", minutes_ago(-60), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    enter_id = chronos.add_job("enter", minutes_ago(5))
+    run_by_hand(chronos, exit_id)
+    assert chronos.start() == []
+    assert chronos.job(enter_id).next_run.replace(tzinfo=UTC) > datetime.now(UTC)
+
+
+@pytest.mark.parametrize("newer, runs", [
+    (TaskType.PIPELINE_EXIT_MAINTENANCE, ["newer"]),
+    (TaskType.PIPELINE_REDO, ["newer", "enter", "newer"]),
+], ids=["exit", "redo"])
+async def test_a_job_saved_before_the_job_load_still_waits(chronos, scheduler, newer, runs):
+    """The save puts it in the scheduler, and keeps its next_run as the evidence of the miss."""
+    enter_id = chronos.add_job("enter", minutes_ago(5))
+    newer_id = chronos.add_job("newer", minutes_ago(-60), newer)
+    with chronos.session_factory() as db:
+        job_service.JobService(db).update_job(enter_id, JobUpdate(name="enter"))
+    assert scheduler.next_fire_time(enter_id) is not None
+    run_on_schedule(chronos, newer_id)
+    await chronos.replay(chronos.start())
+    assert chronos.runs == runs
+
+
+@pytest.mark.usefixtures("scheduler")
+async def test_an_exit_leaves_the_next_run_of_a_scheduled_enter_that_fires(chronos):
+    """Its next_run stays due until its run in progress has ended."""
+    exit_id = chronos.add_job("exit", minutes_ago(-60), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    enter_id = chronos.add_job("enter", minutes_ago(-30))
+    chronos.start()
+    fire = minutes_ago(0)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, enter_id).next_run = fire
+        db.commit()
+    with runs_in_progress.track_job_run(enter_id):
+        run_by_hand(chronos, exit_id)
+    assert chronos.job(enter_id).next_run.replace(tzinfo=UTC) == fire
+
+
+@pytest.mark.parametrize("unreadable", ["older", "job"])
+@pytest.mark.usefixtures("release_when_waited_for")
+async def test_a_job_whose_pipelines_cannot_be_read_may_change_any(chronos, monkeypatch, unreadable):
+    """Else a failed read would leave the pipeline as the older stop left it."""
+    ids = {"older": chronos.add_job("older", minutes_ago(10), STOP),
+           "job": chronos.add_job("job", minutes_ago(5), TaskType.PIPELINE_REDO)}
+    chained_events_of = pipeline_changes._chained_events_of
+
+    def fail_for_one(db, job_id):
+        if job_id == ids[unreadable]:
+            raise RuntimeError("database is locked")
+        return chained_events_of(db, job_id)
+
+    monkeypatch.setattr(pipeline_changes, "_chained_events_of", fail_for_one)
+    async with run_in_progress(chronos, "job", run_on_schedule, ids["job"]):
+        await chronos.replay(chronos.start())
+    assert chronos.runs == ["job", "older", "job"]
+
+
+@pytest.mark.usefixtures("release_when_waited_for")
+async def test_a_run_in_progress_at_the_job_load_that_fails_is_replayed(chronos, monkeypatch):
+    """It began before Core Hub was reachable."""
+    job_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    execute = chronos.execute
+
+    def fail_the_first(service, job, **kwargs):
+        first = not chronos.runs
+        result = execute(service, job, **kwargs)
+        return (False, "Failed to connect", {}) if first else result
+
+    monkeypatch.setattr(chronos, "execute", fail_the_first)
+    async with run_in_progress(chronos, "exit", run_on_schedule, job_id):
+        await chronos.replay(chronos.start())
+    assert chronos.runs == ["exit", "exit"]
+
+
+@pytest.mark.usefixtures("release_when_waited_for")
+async def test_a_replay_does_not_overlap_a_run_by_hand_in_progress(chronos, monkeypatch):
+    """Started after the plan, it cancels nothing: an older replay may undo it."""
+    job_id = chronos.add_job("job", minutes_ago(5))
+    plan = chronos.start()
+    last_runs = []
+    execute = chronos.execute
+
+    def note_the_last_run(service, job, **kwargs):
+        last_runs.append(chronos.job(job_id).last_run)
+        return execute(service, job, **kwargs)
+
+    monkeypatch.setattr(chronos, "execute", note_the_last_run)
+    async with run_in_progress(chronos, "job", run_by_hand, job_id):
+        await chronos.replay(plan)
+    assert chronos.runs == ["job", "job"]
+    assert last_runs[1] is not None, "the run by hand had ended"
+
+
+async def test_a_run_killed_after_the_job_load_is_still_missed(chronos):
+    """The load moves next_run on: the miss has to stay stored until the result of the run is."""
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("job", fire)
+    async with run_in_progress(chronos, "job", run_on_schedule, job_id):
+        chronos.start()
+        # What a kill at this point leaves in the database is what the next start reads
+        assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
+
+
+@pytest.mark.usefixtures("release_when_waited_for")
+async def test_the_replays_after_a_run_in_progress_wait_for_its_end(chronos, monkeypatch):
+    """A stop sent during the redo could take effect before it."""
+    redo_id = chronos.add_job("redo", minutes_ago(10), TaskType.PIPELINE_REDO)
+    chronos.add_job("stop", minutes_ago(5), STOP)
+    redo_ended = []
+    execute = chronos.execute
+
+    def note_the_redo(service, job, **kwargs):
+        if job.name == "stop":
+            redo_ended.append(chronos.job(redo_id).last_run is not None)
+        return execute(service, job, **kwargs)
+
+    monkeypatch.setattr(chronos, "execute", note_the_redo)
+    async with run_in_progress(chronos, "redo", run_by_hand, redo_id):
+        await chronos.replay(chronos.start())
+    assert chronos.runs == ["redo", "stop", "redo"], "the redo began after the stop was due"
+    assert redo_ended == [True]
+
+
+def test_a_scheduled_run_is_noted_before_it_opens_the_database(module, monkeypatch):
+    noted = []
+
+    def get_db():
+        noted.append([run.job_id for run in runs_in_progress.job_runs_in_progress()] == [1])
+        yield SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr(database, "get_db", get_db)
+    monkeypatch.setattr(module.SchedulerService, "_run_and_record", lambda *args: True)
+    module.SchedulerService.get_instance()._execute_job(1, "job")
+    assert noted == [True]
+    assert not runs_in_progress.job_runs_in_progress()
+
+
+@pytest.mark.usefixtures("release_when_waited_for")
+async def test_a_miss_is_replayed_after_a_run_in_progress_that_left_no_result(chronos, monkeypatch):
+    job_id = chronos.add_job("job", minutes_ago(5))
+    execute = chronos.execute
+
+    def fail_the_first(service, job, **kwargs):
+        first = not chronos.runs
+        result = execute(service, job, **kwargs)
+        if first:
+            raise RuntimeError("boom")  # rolls back last_run
+        return result
+
+    async def replay_during_the_run():
+        async with run_in_progress(chronos, "job", run_by_hand, job_id):
+            await chronos.replay(chronos.start())
+
+    monkeypatch.setattr(chronos, "execute", fail_the_first)
+    with pytest.raises(HTTPException, match="boom"):
+        await replay_during_the_run()
+    assert chronos.runs == ["job", "job"]
+    assert chronos.start() == []
+
+
+@pytest.mark.usefixtures("release_when_waited_for")
+async def test_a_stop_while_a_replay_waits_leaves_it_to_the_next_start(module, chronos, monkeypatch):
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("job", fire)
+
+    def stop(service, job, **kwargs):
+        chronos.execute(service, job, **kwargs)
+        monkeypatch.setattr(module, "is_stopping", lambda: True)
+        raise job_service.RunLeftToNextStart("stopping")
+
+    monkeypatch.setattr(job_service.JobService, "_execute_job_logic", stop)
+    async with run_in_progress(chronos, "job", run_on_schedule, job_id):
+        await chronos.replay(chronos.start())
+    assert chronos.runs == ["job"]
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
+
+
 def edit(chronos, job_id, change):
     with chronos.session_factory() as db:
         service = job_service.JobService(db)
@@ -1591,9 +2723,9 @@ async def test_a_run_by_hand_that_ends_while_the_job_is_rescheduled_does_not_kee
     job_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
     start_from_now = job_service.JobService._start_schedule_from_now
 
-    def after_the_run(service, job):
+    def after_the_run(service, job, was_enabled):
         in_the_meantime(lambda: run_by_hand(chronos, job_id))
-        start_from_now(service, job)
+        start_from_now(service, job, was_enabled)
 
     monkeypatch.setattr(job_service.JobService, "_start_schedule_from_now", after_the_run)
     edit(chronos, job_id, "reschedule")

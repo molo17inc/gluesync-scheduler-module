@@ -67,6 +67,20 @@ WITH_SNAPSHOT_DESCRIPTION = (
     "entity_redo and pipeline_redo always run one"
 )
 
+
+# The actions that change the state of a pipeline, or part of it, so that the last one counts.
+# A redo restarts its target, a snapshot stops it first.
+STATE_TASK_TYPES = frozenset({
+    TaskType.ENTITY_START, TaskType.ENTITY_STOP,
+    TaskType.PIPELINE_START, TaskType.PIPELINE_STOP,
+    TaskType.GROUP_START, TaskType.GROUP_STOP,
+    TaskType.ENTITY_SNAPSHOT, TaskType.PIPELINE_SNAPSHOT, TaskType.GROUP_SNAPSHOT,
+    TaskType.ENTITY_REDO, TaskType.PIPELINE_REDO, TaskType.GROUP_REDO,
+    TaskType.PIPELINE_ENTER_MAINTENANCE, TaskType.PIPELINE_EXIT_MAINTENANCE,
+    TaskType.PIPELINE_AUDIT_START, TaskType.PIPELINE_AUDIT_STOP,
+    TaskType.PIPELINE_AUDIT_GROUP_START, TaskType.PIPELINE_AUDIT_GROUP_STOP,
+})
+
 QUERY_STUDIO_SQL_PREVIEW_LEN = 200
 
 
@@ -201,6 +215,18 @@ class ScheduledJob(Base):
     # Fire time of a run missed while Chronos was down, until its replay has run (see plan_missed_runs). Stored by
     # the job load, or by a run before it that would hide the miss (see JobService._keep_missed_run)
     missed_run_at = Column(UTCDateTime, nullable=True)
+    # True: missed_run_at is when a later run began that succeeded. It is sent again only if the replay of an
+    # older missed run, which still waits, undoes it
+    missed_run_succeeded = Column(Boolean, nullable=True)
+    # True, with missed_run_succeeded: that replay is sent, so the job is to be sent again
+    missed_run_undone = Column(Boolean, nullable=True)
+
+    def forget_missed_run(self) -> None:
+        for column, value in NO_MISSED_RUN.items():
+            setattr(self, column, value)
+
+
+NO_MISSED_RUN = {"missed_run_at": None, "missed_run_succeeded": None, "missed_run_undone": None}
 
 
 class ExecutionMode(enum.Enum):
