@@ -1334,6 +1334,97 @@ async def test_a_job_loaded_while_it_is_ended_is_not_left_scheduled(
     assert job is None if change == "delete" else job.missed_run_at is None
 
 
+def new_job(name="exit", **fields):
+    return JobCreate(name=name, task_type=TaskType.PIPELINE_EXIT_MAINTENANCE, pipeline_id="p1",
+                     cron_expression="0 0 1 1 *", timezone_name="UTC", **fields)
+
+
+def create(chronos, **fields):
+    with chronos.session_factory() as db:
+        return job_service.JobService(db).create_job(new_job(**fields)).id
+
+
+@pytest.mark.parametrize("change", ["disable", "delete", "visualization gone", "FIRE_ONCE"])
+@pytest.mark.parametrize("request_type", ["create", "update"])
+async def test_a_job_ended_while_it_is_saved_is_not_left_scheduled(
+        chronos, scheduler, monkeypatch, in_the_meantime, request_type, change):
+    """The request has stored the job as enabled and is about to schedule it."""
+    monkeypatch.setenv("FIRE_ONCE", str(change == "FIRE_ONCE"))
+    job_id = 1 if request_type == "create" else chronos.add_job("exit", minutes_ago(-120))
+    call_once(monkeypatch, scheduler, f"{request_type}_job", job_id, before=lambda: in_the_meantime(
+        lambda: end_job(chronos, scheduler, job_id, change)))
+
+    if request_type == "create":
+        assert create(chronos) == job_id
+    else:
+        edit(chronos, job_id, "reschedule")
+    await asyncio.to_thread(in_the_meantime.end)
+
+    job = chronos.job(job_id)
+    assert job is None if change == "delete" else not job.enabled
+    assert not is_scheduled(scheduler, job_id)
+
+
+async def test_an_update_starts_from_the_row_as_it_is_stored_now(chronos, scheduler):
+    """The caller read the job before a thread disabled it."""
+    job_id = chronos.add_job("exit", minutes_ago(-120))
+    with chronos.session_factory() as db:
+        read_before = db.get(ScheduledJob, job_id)
+        edit(chronos, job_id, "disable")
+        job_service.JobService(db).update_job(job_id, JobUpdate(enabled=True))
+        assert read_before.enabled
+    assert chronos.job(job_id).enabled
+    assert is_scheduled(scheduler, job_id)
+
+
+@pytest.mark.parametrize("request_type", ["create", "update"])
+async def test_the_webhooks_of_a_saved_job_do_not_hold_up_other_changes(
+        chronos, scheduler, monkeypatch, request_type):
+    """They wait for Core Hub, or for the event loop, where the job load may wait for the other change."""
+    other_id = chronos.add_job("other", minutes_ago(-120))
+    changed = []
+
+    def webhooks(*_args):
+        other = threading.Thread(target=lambda: edit(chronos, other_id, "disable"))
+        other.start()
+        other.join(10)
+        changed.append(not other.is_alive())
+
+    monkeypatch.setattr(chain_execution_service, "sync_register_webhooks_for_events", webhooks)
+    monkeypatch.setattr(chain_execution_service, "sync_delete_webhooks_for_events", webhooks)
+    events = [{"task_type": TaskType.PIPELINE_START, "pipeline_id": "p1"}]
+
+    if request_type == "create":
+        create(chronos, chained_events=events)
+    else:
+        job_id = chronos.add_job("job", minutes_ago(-120))
+        with chronos.session_factory() as db:
+            for _ in range(2):  # the second one also deletes the webhooks of the first
+                job_service.JobService(db).update_job(job_id, JobUpdate(chained_events=events))
+
+    assert changed == [True] * (1 if request_type == "create" else 3)
+
+
+@pytest.mark.parametrize("change, kept", [("enable", True), ("rename", True), ("reschedule", False)])
+async def test_a_due_fire_the_scheduler_has_not_started_yet(chronos, scheduler, monkeypatch, change, kept):
+    """The job load holds the event loop: a fire that comes due after the turn of its job starts when it ends."""
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    monkeypatch.setattr(app_module, "datetime", SimpleNamespace(now=lambda tz: fire - timedelta(seconds=1)))
+    assert chronos.start() == []
+
+    if change == "enable":
+        with chronos.session_factory() as db:
+            job_service.JobService(db).toggle_job_status(job_id, True)
+    else:
+        edit(chronos, job_id, change)
+
+    assert (scheduler.next_fire_time(job_id) == fire) == kept
+    assert chronos.job(job_id).command == f"Scheduled job ID: job_{job_id}"
+    if change == "rename":
+        assert list(scheduler.scheduler.get_job(f"job_{job_id}").args) == [job_id, "renamed"]
+
+
 @pytest.fixture
 def failing_load(chronos):
     """The job load cannot store missed_run_at; what comes after it can write again."""

@@ -715,13 +715,15 @@ class JobService:
             )
 
             db_job.cron_job_identifier = f"gluesync_job_{uuid.uuid4().hex[:8]}"
-            self.db.add(db_job)
-            self.db.commit()
-            self.db.refresh(db_job)
+            with job_changes:
+                self.db.add(db_job)
+                self.db.commit()
+                self.db.refresh(db_job)
 
-            if db_job.enabled:
-                self._schedule_new_job(db_job)
+                if db_job.enabled:
+                    self._schedule_new_job(db_job)
 
+            # Not under job_changes: it registers webhooks in Core Hub
             self._persist_new_chained_events(db_job, job_data.chained_events)
 
             result = Job.from_orm(db_job)
@@ -944,9 +946,11 @@ class JobService:
 
     def _sync_scheduler_after_job_update(self, db_job: ScheduledJob, from_now: bool) -> None:
         if db_job.enabled:
-            scheduled_id = self.scheduler_service.update_job(db_job)
             if from_now:
+                scheduled_id = self.scheduler_service.update_job(db_job)
                 self._store_next_run_of_scheduler(db_job)
+            else:
+                scheduled_id = self.scheduler_service.keep_job(db_job)
             db_job.command = f"Scheduled job ID: {scheduled_id}"
             self.db.commit()
             self.db.refresh(db_job)
@@ -993,6 +997,85 @@ class JobService:
             return False, None
         return True, update_data.pop("timezone_name") or self._get_configured_timezone()
 
+    def _update_and_schedule(self, job_id: int, job_data: JobUpdate) -> ScheduledJob:
+        """Store the update and bring the scheduler in line with it; the caller holds job_changes."""
+        db_job = self.db.query(ScheduledJob).populate_existing().filter(ScheduledJob.id == job_id).first()
+        if not db_job:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Job with ID {job_id} not found"
+            )
+
+        update_data = job_data.dict(exclude_unset=True)
+        self._normalize_update_json_fields(update_data)
+
+        final_task_type = update_data.get("task_type", db_job.task_type)
+        final_group_ids = update_data.get("group_ids", db_job.group_ids)
+        self._validate_group_ids_for_update(final_task_type, final_group_ids)
+
+        final_agent_id = update_data.get(QUERY_STUDIO_AGENT_ID, db_job.agent_id)
+        final_query_sql = update_data.get(QUERY_STUDIO_SQL, db_job.query_sql)
+        final_saved_query_id = update_data.get(QUERY_STUDIO_SAVED_ID, db_job.saved_query_id)
+        _validate_query_studio_chain(
+            final_task_type, final_agent_id, final_query_sql,
+            final_saved_query_id, job_data.chained_events,
+        )
+        require_ai_agent_run_fields(
+            final_task_type,
+            update_data.get("agent_alias", db_job.agent_alias),
+            update_data.get("prompt_template", db_job.prompt_template),
+            update_data.get("payload_allow_list", db_job.payload_allow_list),
+            update_data.get("agent_input", db_job.agent_input),
+            update_data.get("idempotency_key", db_job.idempotency_key),
+        )
+        if job_data.chained_events:
+            for ce in job_data.chained_events:
+                require_ai_agent_run_fields(
+                    ce.task_type,
+                    getattr(ce, "agent_alias", None),
+                    getattr(ce, "prompt_template", None),
+                    getattr(ce, "payload_allow_list", None),
+                    getattr(ce, "agent_input", None),
+                    getattr(ce, "idempotency_key", None),
+                )
+        _validate_entity_validation_chain(
+            final_task_type,
+            update_data.get("entity_ids", db_job.entity_ids),
+            job_data.chained_events,
+        )
+        require_validation_mode_reconcile(
+            final_task_type,
+            update_data.get(VALIDATION_MODE, validation_mode_of(db_job)),
+            update_data.get(VALIDATION_RECONCILE, db_job.validation_reconcile),
+        )
+        require_visualize_refresh_fields(
+            final_task_type, update_data.get("viz_id", db_job.viz_id),
+        )
+        if job_data.chained_events:
+            for ce in job_data.chained_events:
+                require_visualize_refresh_fields(ce.task_type, ce.viz_id)
+
+        timezone_given, new_timezone = self._pop_update_timezone(update_data)
+
+        schedule_before = self._schedule_of(db_job)
+        was_enabled = db_job.enabled
+        cron_updated = self._apply_schedule_to_update_data(update_data)
+        self._apply_update_fields_to_job(db_job, update_data)
+
+        if cron_updated or timezone_given:
+            # Without an explicit timezone_name a schedule change adopts the
+            # global timezone setting (behaviour before per-job timezones).
+            db_job.timezone_name = new_timezone or self._get_configured_timezone()
+
+        from_now = self._starts_from_now(db_job, was_enabled, schedule_before)
+        if from_now:
+            self._start_schedule_from_now(db_job)
+
+        self.db.commit()
+        self.db.refresh(db_job)
+        self._sync_scheduler_after_job_update(db_job, from_now)
+        return db_job
+
     def update_job(self, job_id: int, job_data: JobUpdate) -> Job:
         """
         Update an existing job
@@ -1007,83 +1090,11 @@ class JobService:
         Raises:
             HTTPException: If job not found or error updating
         """
-        db_job = self.db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
-        if not db_job:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Job with ID {job_id} not found"
-            )
-
         try:
-            update_data = job_data.dict(exclude_unset=True)
-            self._normalize_update_json_fields(update_data)
+            with job_changes:
+                db_job = self._update_and_schedule(job_id, job_data)
 
-            final_task_type = update_data.get("task_type", db_job.task_type)
-            final_group_ids = update_data.get("group_ids", db_job.group_ids)
-            self._validate_group_ids_for_update(final_task_type, final_group_ids)
-
-            final_agent_id = update_data.get(QUERY_STUDIO_AGENT_ID, db_job.agent_id)
-            final_query_sql = update_data.get(QUERY_STUDIO_SQL, db_job.query_sql)
-            final_saved_query_id = update_data.get(QUERY_STUDIO_SAVED_ID, db_job.saved_query_id)
-            _validate_query_studio_chain(
-                final_task_type, final_agent_id, final_query_sql,
-                final_saved_query_id, job_data.chained_events,
-            )
-            require_ai_agent_run_fields(
-                final_task_type,
-                update_data.get("agent_alias", db_job.agent_alias),
-                update_data.get("prompt_template", db_job.prompt_template),
-                update_data.get("payload_allow_list", db_job.payload_allow_list),
-                update_data.get("agent_input", db_job.agent_input),
-                update_data.get("idempotency_key", db_job.idempotency_key),
-            )
-            if job_data.chained_events:
-                for ce in job_data.chained_events:
-                    require_ai_agent_run_fields(
-                        ce.task_type,
-                        getattr(ce, "agent_alias", None),
-                        getattr(ce, "prompt_template", None),
-                        getattr(ce, "payload_allow_list", None),
-                        getattr(ce, "agent_input", None),
-                        getattr(ce, "idempotency_key", None),
-                    )
-            _validate_entity_validation_chain(
-                final_task_type,
-                update_data.get("entity_ids", db_job.entity_ids),
-                job_data.chained_events,
-            )
-            require_validation_mode_reconcile(
-                final_task_type,
-                update_data.get(VALIDATION_MODE, validation_mode_of(db_job)),
-                update_data.get(VALIDATION_RECONCILE, db_job.validation_reconcile),
-            )
-            require_visualize_refresh_fields(
-                final_task_type, update_data.get("viz_id", db_job.viz_id),
-            )
-            if job_data.chained_events:
-                for ce in job_data.chained_events:
-                    require_visualize_refresh_fields(ce.task_type, ce.viz_id)
-
-            timezone_given, new_timezone = self._pop_update_timezone(update_data)
-
-            schedule_before = self._schedule_of(db_job)
-            was_enabled = db_job.enabled
-            cron_updated = self._apply_schedule_to_update_data(update_data)
-            self._apply_update_fields_to_job(db_job, update_data)
-
-            if cron_updated or timezone_given:
-                # Without an explicit timezone_name a schedule change adopts the
-                # global timezone setting (behaviour before per-job timezones).
-                db_job.timezone_name = new_timezone or self._get_configured_timezone()
-
-            from_now = self._starts_from_now(db_job, was_enabled, schedule_before)
-            if from_now:
-                self._start_schedule_from_now(db_job)
-
-            self.db.commit()
-            self.db.refresh(db_job)
-            self._sync_scheduler_after_job_update(db_job, from_now)
-
+            # Not under job_changes: it changes webhooks in Core Hub
             if "chained_events" in job_data.dict(exclude_unset=True):
                 self._replace_chained_events(db_job, job_data.chained_events)
 
@@ -1145,10 +1156,11 @@ class JobService:
                 if hasattr(job, 'timezone_name') and job.timezone_name:
                     logger.info(f"Job timezone: {job.timezone_name}")
                 
-                if not was_enabled:
+                if was_enabled:
+                    scheduler_job_id = self.scheduler_service.keep_job(job)
+                else:
                     self._start_schedule_from_now(job)  # else a start could replay a fire of the disabled period
-                scheduler_job_id = self.scheduler_service.create_job(job)
-                if not was_enabled:
+                    scheduler_job_id = self.scheduler_service.create_job(job)
                     self._store_next_run_of_scheduler(job)
                 job.command = f"Scheduled job ID: {scheduler_job_id}"
                 logger.info(f"Job enabled with scheduler ID: {scheduler_job_id}")

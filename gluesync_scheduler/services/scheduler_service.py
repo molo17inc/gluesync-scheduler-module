@@ -28,6 +28,7 @@ import sys
 from typing import Iterable, List, NamedTuple, Optional
 from datetime import datetime, timezone, timedelta
 from apscheduler.events import EVENT_JOB_MISSED
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
@@ -388,6 +389,20 @@ class SchedulerService:
             logger.error(f"Error updating scheduled job: {str(e)}")
             raise RuntimeError(f"Error updating scheduled job: {str(e)}")
     
+    def keep_job(self, job: ScheduledJob) -> str:
+        """
+        Schedule a job whose schedule did not change, unless it is scheduled already; returns the job ID.
+
+        Creating it again would move it to the fire after now, and drop one that is due but not started
+        yet: the job load holds the event loop the scheduler fires on.
+        """
+        job_id = f"job_{job.id}"
+        try:
+            self.scheduler.modify_job(job_id, args=[job.id, job.name])
+            return job_id
+        except JobLookupError:
+            return self.create_job(job)
+
     def next_fire_time(self, job_id: int) -> Optional[datetime]:
         """When the scheduler fires the job next, or None when it is not scheduled."""
         scheduled = self.scheduler.get_job(f"job_{job_id}")
