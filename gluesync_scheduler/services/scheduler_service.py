@@ -38,7 +38,7 @@ from sqlalchemy.orm import Session
 from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.models.models import ScheduledJob, TaskType
 from gluesync_scheduler.core.runs_in_progress import track_run
-from gluesync_scheduler.core.stop_signal import is_stopping
+from gluesync_scheduler.core.stop_signal import RunLeftToNextStart, is_stopping
 from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone
 
 logger = logging.getLogger(__name__)
@@ -424,17 +424,18 @@ class SchedulerService:
 
     def _replay(self, run: MissedRun) -> bool:
         """Replay one missed run; returns False, leaving it to the next start, when Chronos is stopping."""
-        # A run reaches Core Hub through the HTTP server of Chronos, which a stop closes first
         if is_stopping():
             return False
         logger.info("Replaying run of job %s '%s' missed at %s", run.job_id, run.job_name, run.fire_time.isoformat())
-        chronos_metrics.record_missed_run_replayed()
+        ran = True  # a run that raises counts too
         try:
-            self._execute_job(run.job_id, run.job_name, due=run.fire_time)
+            ran = self._execute_job(run.job_id, run.job_name, due=run.fire_time)
         finally:
-            # In this thread, which goes on when a stop cancels run_missed. A failed run counts too
-            self._forget_missed_run(run)
-        return True
+            if ran:
+                chronos_metrics.record_missed_run_replayed()
+                # In this thread, which goes on when a stop cancels run_missed
+                self._forget_missed_run(run)
+        return ran
 
     def _forget_missed_run(self, run: MissedRun) -> None:
         """Clear the missed_run_at of a run that was replayed, also when it raised before it was recorded."""
@@ -448,7 +449,7 @@ class SchedulerService:
             logger.exception("Could not clear the missed run of job %s", run.job_id)
 
     @track_run()
-    def _execute_job(self, job_id: int, job_name: str, due: Optional[datetime] = None) -> None:
+    def _execute_job(self, job_id: int, job_name: str, due: Optional[datetime] = None) -> bool:
         """
         Execute a job
         
@@ -456,7 +457,15 @@ class SchedulerService:
             job_id: The ID of the job to execute
             job_name: The name of the job (for logging)
             due: The fire time of a missed run that is replayed, None for a scheduled run
+
+        Returns:
+            False when Chronos is stopping: the job did not run and its fire stays due, so the
+            next start replays it
         """
+        # A run reaches Core Hub through the HTTP server of Chronos, which a stop closes first
+        if is_stopping():
+            logger.info("Chronos is stopping: job %s '%s' did not run, it is left to the next start", job_id, job_name)
+            return False
         try:
             cron_log_dir = os.getenv('CRON_LOG_DIR', './logs')
             log_file = os.path.join(cron_log_dir, f"job_{job_id}.log")
@@ -476,7 +485,7 @@ class SchedulerService:
             db = next(get_db())
             
             try:
-                self._run_and_record(db, job_id, due, log_file, error_file)
+                return self._run_and_record(db, job_id, due, log_file, error_file)
             
             except Exception as e:
                 error_message = f"Exception occurred while executing job {job_id}: {str(e)}"
@@ -508,12 +517,22 @@ class SchedulerService:
             raise
 
     def _run_and_record(self, db: Session, job_id: int, due: Optional[datetime], log_file: str,
-                        error_file: str) -> None:
-        """Run the job and write its outcome to its logs."""
+                        error_file: str) -> bool:
+        """Run the job and write its outcome to its logs; returns what _execute_job does."""
         from gluesync_scheduler.services.job_service import JobService  # job_service imports this module
 
-        result = JobService(db).run_job(job_id, due=due)
-        self._store_next_run(db, job_id)
+        try:
+            result = JobService(db).run_job(job_id, due=due)
+        except RunLeftToNextStart as e:
+            logger.info("%s: its run is left to the next start", e)
+            with open(log_file, 'a') as f:
+                f.write(f"[{datetime.now(timezone.utc)}] Chronos is stopping: run left to the next start\n")
+            return False
+
+        # Not after a replay: the job load has just stored next_run, and a stop may have left out
+        # that fire since
+        if due is None:
+            self._store_next_run(db, job_id)
 
         success = result.get('success', False)
         message = result.get('message', 'Unknown result')
@@ -528,20 +547,30 @@ class SchedulerService:
 
         if not success:
             self._record_failure(db, job_id, message, error_file)
-            return
+            return True
         logger.info("Successfully executed job %s: %s", job_id, message)
         if os.getenv('FIRE_ONCE', 'False').lower() in ('true', '1', 't'):
             self._disable_after_first_run(db, job_id, log_file)
+        return True
 
     def _store_next_run(self, db: Session, job_id: int) -> None:
-        """Persist the next scheduled fire time, so that the list views stay accurate."""
+        """Persist the next scheduled fire time, for the list views and so that the next start does not
+        take a fire skipped during this run for a missed one."""
         try:
             sched_job = self.scheduler.get_job(f"job_{job_id}")
-            if sched_job and sched_job.next_run_time:
-                job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
-                if job:
-                    job.next_run = sched_job.next_run_time
-                    db.commit()
+            stopped = not self.scheduler.running  # read after the job: a stop empties the scheduler
+            job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
+            if not job:
+                return
+            if sched_job:
+                next_run = sched_job.next_run_time
+            elif stopped and job.enabled:
+                next_run = _trigger_for_job(job)[0].get_next_fire_time(None, datetime.now(timezone.utc))
+            else:
+                return
+            if next_run:
+                job.next_run = next_run
+                db.commit()
         except Exception:
             logger.warning("Failed to refresh next_run for job %s", job_id, exc_info=True)
 

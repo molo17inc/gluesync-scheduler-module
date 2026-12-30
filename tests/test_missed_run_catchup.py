@@ -333,6 +333,7 @@ async def test_run_missed_executes_in_order_and_survives_failures(module, monkey
         calls.append((job_id, job_name, threading.current_thread() is threading.main_thread()))
         if job_id == 2:
             raise RuntimeError("boom")
+        return True
 
     monkeypatch.setattr(service, "_execute_job", fake_execute)
     fire = datetime(2026, 6, 10, 12, 30, tzinfo=UTC)
@@ -372,7 +373,7 @@ def run_with_result(chronos, monkeypatch, tmp_path, success, message):
     monkeypatch.setattr(job_service.JobService, "_execute_job_logic", lambda *args, **kwargs: (success, message, {}))
     job_id = chronos.add_job("job", minutes_ago(10))
     chronos.start()
-    chronos.module.SchedulerService.get_instance()._execute_job(job_id, "job")
+    assert chronos.module.SchedulerService.get_instance()._execute_job(job_id, "job") is True
 
     def log(name):
         path = tmp_path / name

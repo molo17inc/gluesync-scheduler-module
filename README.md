@@ -976,22 +976,32 @@ at the next tick.
 
 ### Stopping Chronos
 
-On a stop of the Linux images (`docker stop`, SIGTERM) Chronos first
-waits for the HTTP requests in progress, with no time limit of its own.
-Most job runs are such a request, from Chronos to its own API. Then it stops firing jobs
-and the health check, waits up to 5 seconds for the runs still in
-progress, and disconnects from CoreHub, waiting up to 3 seconds for the
-answer. When a run is still in progress after those 5 seconds, the
+On a stop of the Linux images (`docker stop`, SIGTERM) Chronos starts no
+more scheduled runs, from the signal on. It closes its port and waits for
+the HTTP requests in progress, with no time limit of its own. Most job
+runs are such a request, from Chronos to its own API. Then it stops the
+scheduler and the health check, waits up to 5 seconds for the runs still
+in progress, and disconnects from CoreHub, waiting up to 3 seconds for
+the answer. When a run is still in progress after those 5 seconds, the
 connection stays open for it until the process ends.
+
+A job that comes due after the signal does not run. The next start
+replays it as a missed run, when it is at most one hour late (an exit
+from maintenance whatever its age). A job that comes due while its own
+previous scheduled run is still in progress skips that fire, as it does
+when Chronos is not stopping.
+
+There is no time limit on the requests because cutting one off does not
+take back the command it already sent to CoreHub: the run would look as
+if it never happened, and the next start would send the command again.
 
 Docker kills the container when all this takes longer than its grace
 period (10 seconds by default). A scheduled run killed before its result
-is recorded counts as missed: the next start replays it when it is at
-most one hour late (an exit from maintenance whatever its age), so its
-action may be sent to CoreHub twice. These are not replayed: a job that
-needs Chronos's own API and fires while Chronos waits for the HTTP
-requests (it is recorded as failed; a group job calls CoreHub directly
-and runs), and the chained events of a run that already ended.
+is recorded counts as missed: the next start replays it within the same
+limits, so its action may be sent to CoreHub twice. For long runs, give
+the container a longer grace period (`stop_grace_period` in Compose,
+`docker stop -t`). The chained events of a run that already ended are not
+replayed.
 
 A stop can also come while Chronos replays the runs it missed while it
 was down. The replay in progress ends like any other run. The ones not
