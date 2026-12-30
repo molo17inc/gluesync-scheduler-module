@@ -155,7 +155,7 @@ def test_the_command_sends_core_hub_what_the_schedule_sends(runner, hub, interna
 
 
 @pytest.mark.parametrize("with_snapshot", [False, True])
-def test_a_chained_group_redo_follows_its_with_snapshot(hub, internal_api, with_snapshot):
+def test_a_chained_group_redo_follows_its_with_snapshot(hub, internal_api, caplog, with_snapshot):
     from gluesync_scheduler.models.models import ExecutionMode
     from gluesync_scheduler.services.chain_execution_service import ExecutableEvent, chain_execution_service
 
@@ -166,6 +166,7 @@ def test_a_chained_group_redo_follows_its_with_snapshot(hub, internal_api, with_
     assert asyncio.run(chain_execution_service._execute_chained_event(event)) is True
     redo = [params for _, path, params in hub.calls if path.endswith("/redo-group")]
     assert [params["withSnapshot"] for params in redo] == [str(with_snapshot).lower()]
+    assert ("runs without a snapshot" in caplog.text) is not with_snapshot
 
 
 @pytest.mark.parametrize("task_type", [

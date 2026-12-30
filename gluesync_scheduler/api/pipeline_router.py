@@ -447,6 +447,12 @@ async def redo_groups(
             detail="group_ids must be provided for group redo operations"
         )
 
+    if not with_snapshot:
+        logger.warning(
+            "group_redo of groups %s in pipeline %s runs without a snapshot (with_snapshot is off): "
+            "changes made while the groups are stopped are not copied", group_ids, pipeline_id,
+        )
+
     logger.info(f"Received group redo request for pipeline {pipeline_id} | groups={group_ids}")
     logger.info(f"With snapshot: {with_snapshot} | snapshot_write_method={snapshot_write_method}")
     if cron_job_identifier:
