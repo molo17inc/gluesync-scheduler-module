@@ -32,6 +32,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from gluesync_scheduler.core import metrics as chronos_metrics
+from gluesync_scheduler.core import run_context
+from gluesync_scheduler.services import run_events
 from gluesync_scheduler.models.models import ExecutionMode, TaskType, TriggerFlow, TriggerFlowEvent, TriggerFlowExecutionLog, require_query_studio_fields, query_read_only_of
 from gluesync_scheduler.models.ai_agent_run import ai_agent_run_orm_kwargs, require_ai_agent_run_fields
 from gluesync_scheduler.models.entity_validation import entity_validation_orm_kwargs, require_entity_validation_fields
@@ -52,6 +54,12 @@ from gluesync_scheduler.services.origin_routing import (
     filter_events_for_routing,
     normalize_routing,
 )
+
+class FireSkipped(str):
+    """The second value of fire() when the flow was deliberately not run (a loop guard): the reason."""
+
+
+CHAIN_STOPPED_EARLY_MESSAGE = "Chain stopped early — one or more sync events failed or timed out"
 
 logger = logging.getLogger(__name__)
 
@@ -346,6 +354,11 @@ class TriggerFlowService:
             .all()
         )
 
+        skip_reason = self._loop_guard_reason(flow_id, source, event_payload)
+        if skip_reason:
+            self._record_execution_log(flow_id, "skipped", source, skip_reason, datetime.now(tz=timezone.utc).timestamp())
+            return True, FireSkipped(skip_reason)
+
         routing = flow.routing or ROUTING_BROADCAST
         if source == "platform_event":
             events = filter_events_for_routing(
@@ -363,14 +376,24 @@ class TriggerFlowService:
         self.db.commit()
 
         start_time = now.timestamp()
+        run = run_events.context_for_flow(flow, source, events, event_payload)
+        timer = run_events.RunTimer()
+        run_events.report_started(run)
         try:
-            success = await chain_execution_service.execute_trigger_flow(
-                flow_id,
-                events,
-                source=source,
-                event_payload=event_payload,
-            )
+            with run_context.use(run):
+                success = await chain_execution_service.execute_trigger_flow(
+                    flow_id,
+                    events,
+                    source=source,
+                    event_payload=event_payload,
+                )
+        except asyncio.CancelledError:
+            # Cancelled (the caller's timeout): the run did not finish here, its commands may still apply
+            run_events.report_finished(run, False, timer.elapsed_ms(), "Trigger flow cancelled before it finished",
+                                       may_still_apply=True)
+            raise
         except Exception as exc:
+            run_events.report_finished(run, False, timer.elapsed_ms(), str(exc))
             logger.exception("TriggerFlow %d raised an unhandled exception: %s", flow_id, exc)
             success = False
             self._record_error(flow_id, str(exc))
@@ -380,6 +403,7 @@ class TriggerFlowService:
             )
             return False, str(exc)
 
+        self._report_chain_finished(run, success, timer)
         chronos_metrics.record_trigger_fire(
             source,
             chronos_metrics.OUTCOME_SUCCESS if success else chronos_metrics.OUTCOME_FAILURE,
@@ -394,10 +418,38 @@ class TriggerFlowService:
                 self.db.commit()
             self._record_execution_log(flow_id, "success", source, None, start_time)
         else:
-            self._record_error(flow_id, "Chain stopped early — one or more sync events failed or timed out")
-            self._record_execution_log(flow_id, "failed", source, "Chain stopped early — one or more sync events failed or timed out", start_time)
+            self._record_error(flow_id, CHAIN_STOPPED_EARLY_MESSAGE)
+            self._record_execution_log(flow_id, "failed", source, CHAIN_STOPPED_EARLY_MESSAGE, start_time)
 
         return success, "" if success else "Chain stopped early"
+
+    @staticmethod
+    def _loop_guard_reason(flow_id: int, source: str, event_payload: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Loop guard (GS-1495): why this platform event must not fire the flow, else None.
+
+        Chronos's own events and events this flow caused never fire it; a chain of flows starting each
+        other (A stops what B starts...) stops after the causation cap, with no Core Hub call.
+        """
+        if source != "platform_event":
+            return None
+        skip_reason = run_events.platform_event_skip_reason(flow_id, event_payload)
+        if skip_reason:
+            logger.info("TriggerFlow %d not fired: %s", flow_id, skip_reason)
+            return skip_reason
+        loop_reason = run_events.causation_depth_skip_reason(event_payload)
+        if loop_reason:
+            logger.warning("TriggerFlow %d not fired: %s", flow_id, loop_reason)
+        return loop_reason
+
+    @staticmethod
+    def _report_chain_finished(run, success: bool, timer) -> None:
+        """Report the finished run to Core Hub (best effort; never changes the result)."""
+        failure_message = None if success else CHAIN_STOPPED_EARLY_MESSAGE
+        reason, status_code = None, None
+        if not success:
+            from gluesync_scheduler.core.play_pause import recent_core_hub_failure
+            reason, status_code = recent_core_hub_failure(run.pipeline_id, timer.wall)
+        run_events.report_finished(run, success, timer.elapsed_ms(), failure_message, reason, status_code)
 
     def _record_error(self, flow_id: int, message: str) -> None:
         flow = self.db.query(TriggerFlow).filter(TriggerFlow.id == flow_id).first()

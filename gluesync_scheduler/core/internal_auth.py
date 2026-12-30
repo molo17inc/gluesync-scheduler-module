@@ -103,8 +103,10 @@ def internal_http_timeout_seconds() -> int:
 
 
 def internal_headers() -> Dict[str, str]:
-    """Headers for a call to the internal pipeline API."""
-    return {"Content-Type": "application/json", INTERNAL_TOKEN_HEADER: internal_token()}
+    """Headers for a call to the internal pipeline API, with the initiator of the run in progress (GS-1495)."""
+    from gluesync_scheduler.core.run_context import initiator_headers
+
+    return {"Content-Type": "application/json", INTERNAL_TOKEN_HEADER: internal_token(), **initiator_headers()}
 
 
 def is_internal_token(provided: Optional[str]) -> bool:

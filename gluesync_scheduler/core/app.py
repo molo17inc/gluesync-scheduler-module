@@ -450,7 +450,10 @@ def _load_enabled_jobs(db, engine):
 
     logger.info(f"Found {len(enabled_jobs)} enabled job(s) to load into scheduler")
     # Work out the missed runs first: scheduling refreshes next_run, the evidence of a missed fire
-    missed_runs = plan_missed_runs(enabled_jobs)
+    skipped_runs = []
+    missed_runs = plan_missed_runs(enabled_jobs, skipped=skipped_runs)
+    from gluesync_scheduler.services.run_events import report_skipped_runs
+    report_skipped_runs(enabled_jobs, skipped_runs)
     for job in enabled_jobs:
         _schedule_job(db, job)
     logger.info("Successfully loaded existing jobs into scheduler")
@@ -577,6 +580,13 @@ async def shutdown_event():
     # Stop the Core Hub link if it is still connecting
     if _corehub_link_task is not None and not _corehub_link_task.done():
         _corehub_link_task.cancel()
+
+    # Drop the run events still queued for Core Hub (best effort, GS-1495)
+    try:
+        from gluesync_scheduler.core.run_reporter import reporter as run_event_reporter
+        run_event_reporter.shutdown()
+    except Exception:
+        logger.exception("Error stopping the run event reporter")
 
     # Stop the CoreHub health check
     try:

@@ -286,7 +286,8 @@ def test_a_failed_async_step_stops_the_chain_at_once(task_type):
     hub = Hub()
     events = _event(0, task_type, ASYNC, entity_ids=["e1"]), _event(1, TaskType.PIPELINE_STOP)
     errors, sent = _run(hub, _job(TaskType.QUERY_STUDIO), *events, execute=fail)
-    assert errors == ["Chained event pos=1 (TaskType.PIPELINE_STOP) did not run: the step before it failed"]
+    assert errors == ["Chained event pos=1 (TaskType.PIPELINE_STOP) did not run: the step before it failed",
+                      "An async event failed or timed out"]
     assert sent == [(0, 0)]
 
 

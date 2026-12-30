@@ -244,7 +244,8 @@ def test_a_failed_async_group_step_stops_the_chain(raises):
 
     events = [_step(0, ExecutionMode.ASYNC, TaskType.GROUP_STOP), _step(1, ExecutionMode.SYNC, TaskType.PIPELINE_START)]
     errors, sent = _run(Hub(_status()), _job(TaskType.PIPELINE_STOP), events, fail)
-    assert len(errors) == 1
+    assert errors == ["Chained event pos=1 (TaskType.PIPELINE_START) did not run: the step before it failed",
+                      "An async event failed: down" if raises else "An async event failed or timed out"]
     assert 1 not in [pos for pos, _ in sent]
 
 

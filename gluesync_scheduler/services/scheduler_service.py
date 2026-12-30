@@ -27,6 +27,7 @@ import os
 import sys
 from typing import Iterable, List, NamedTuple, Optional
 from datetime import datetime, timezone, timedelta
+from apscheduler.events import EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
@@ -209,11 +210,13 @@ class MissedRun(NamedTuple):
     job_name: str
 
 
-def plan_missed_runs(jobs: Iterable[ScheduledJob], now: Optional[datetime] = None) -> List[MissedRun]:
+def plan_missed_runs(jobs: Iterable[ScheduledJob], now: Optional[datetime] = None,
+                     skipped: Optional[List[MissedRun]] = None) -> List[MissedRun]:
     """
     The runs to replay at startup: for each job its latest missed fire time when it is within
     MISFIRE_GRACE_SECONDS, ordered by fire time across jobs. Older misses are only logged,
-    except for pipeline_exit_maintenance jobs, which are replayed whatever the age.
+    except for pipeline_exit_maintenance jobs, which are replayed whatever the age. The older misses
+    are appended to skipped when it is given (reported as missed runs, GS-1495).
     """
     now = _as_utc(now) if now is not None else datetime.now(timezone.utc)
     plan: List[MissedRun] = []
@@ -231,6 +234,8 @@ def plan_missed_runs(jobs: Iterable[ScheduledJob], now: Optional[datetime] = Non
                     logger.warning(
                         f"Skipping missed run of job {job.id} '{job.name}' due at {missed.isoformat()}: "
                         f"{int(age)}s ago, beyond the {MISFIRE_GRACE_SECONDS}s catch-up window")
+                    if skipped is not None:
+                        skipped.append(MissedRun(missed, job.id, job.name))
                     continue
                 logger.warning(
                     f"Job {job.id} '{job.name}' (exit maintenance) missed its run due at {missed.isoformat()}, "
@@ -279,6 +284,7 @@ class SchedulerService:
             )
             
             # Start the scheduler
+            self.scheduler.add_listener(self._on_job_missed, EVENT_JOB_MISSED)
             self.scheduler.start()
             logger.info("APScheduler initialized and started")
             
@@ -402,9 +408,28 @@ class SchedulerService:
                 logger.info(f"Replaying run of job {run.job_id} '{run.job_name}' missed at {run.fire_time.isoformat()}")
                 # _execute_job is blocking (APScheduler runs it in a thread), keep the loop free
                 chronos_metrics.record_missed_run_replayed()
-                await loop.run_in_executor(None, self._execute_job, run.job_id, run.job_name)
+                # The replay is the run of the missed fire: reported missed (catch-up), then started
+                from gluesync_scheduler.core.run_context import run_with
+                from gluesync_scheduler.services.run_events import catch_up_placeholder
+                await loop.run_in_executor(
+                    None, run_with, catch_up_placeholder(run.job_id, run.fire_time),
+                    self._execute_job, run.job_id, run.job_name,
+                )
             except Exception as e:
                 logger.exception(f"Replay of missed run of job {run.job_id} '{run.job_name}' failed: {e}")
+
+    @staticmethod
+    def _on_job_missed(event) -> None:
+        """A fire APScheduler skipped (over MISFIRE_GRACE_SECONDS late): reported as a missed run (GS-1495)."""
+        try:
+            job_id = int(str(event.job_id).removeprefix("job_"))
+        except ValueError:
+            logger.warning("Missed fire of unknown scheduler job %s", event.job_id)
+            return
+        logger.warning("Job %s missed its run due at %s: beyond the %ss misfire grace time",
+                       job_id, event.scheduled_run_time, MISFIRE_GRACE_SECONDS)
+        from gluesync_scheduler.services.run_events import report_missed_fire
+        report_missed_fire(job_id, event.scheduled_run_time)
 
     def _execute_job(self, job_id: int, job_name: str) -> None:
         """
