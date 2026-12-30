@@ -1168,6 +1168,24 @@ class JobService:
                            waiting.id, waiting.name, waiting.missed_run_at, job.id, job.name)
             waiting.missed_run_at = None
 
+    def _start_chained_events(self, parent_job_id: int) -> None:
+        """Fire the chained events of the job in the background (non-blocking)."""
+        import threading
+        import asyncio as _asyncio
+        from gluesync_scheduler.services.chain_execution_service import chain_execution_service
+        from gluesync_scheduler.db.database import SessionLocal
+
+        def _run_chain():
+            chain_db = SessionLocal()
+            try:
+                parent = chain_db.query(ScheduledJob).filter(ScheduledJob.id == parent_job_id).first()
+                if parent:
+                    _asyncio.run(chain_execution_service.execute_chain(parent, chain_db))
+            finally:
+                chain_db.close()
+
+        threading.Thread(target=_run_chain, daemon=True).start()
+
     def _targets(self, job: ScheduledJob) -> List[set]:
         return [set(ids or ()) for ids in self._parse_job_entity_and_group_ids(job)]
 
@@ -1261,31 +1279,15 @@ class JobService:
             # In the commit of the outcome. A run by hand and a scheduled run that failed keep the waiting
             # replay: else the next start could replay an older enter and not the exit that follows it
             if due is not None or (success and not manual):
-                job.missed_run_at = None
+                # Not through the job read before the run: the job load may have stored the miss since
+                self.db.query(ScheduledJob).filter(ScheduledJob.id == job_id).update(
+                    {"missed_run_at": None}, synchronize_session=False)
 
             # Save the updated job status
             self.db.commit()
 
-            # Fire chained events in the background (non-blocking)
             if success:
-                import threading
-                import asyncio as _asyncio
-                from gluesync_scheduler.services.chain_execution_service import chain_execution_service
-                from gluesync_scheduler.db.database import SessionLocal
-
-                def _run_chain(parent_job_id: int):
-                    chain_db = SessionLocal()
-                    try:
-                        parent = chain_db.query(ScheduledJob).filter(
-                            ScheduledJob.id == parent_job_id
-                        ).first()
-                        if parent:
-                            _asyncio.run(chain_execution_service.execute_chain(parent, chain_db))
-                    finally:
-                        chain_db.close()
-
-                t = threading.Thread(target=_run_chain, args=(job_id,), daemon=True)
-                t.start()
+                self._start_chained_events(job_id)
 
             # Return an extremely minimal response structure to avoid any possible recursion
             # Only use primitive types (strings, numbers, booleans)

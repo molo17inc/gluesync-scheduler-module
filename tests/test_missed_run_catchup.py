@@ -606,6 +606,22 @@ async def test_a_scheduled_run_that_fails_keeps_the_waiting_replays(module, chro
     assert [run.job_id for run in chronos.start()] == [enter_id, exit_id]
 
 
+async def test_a_scheduled_run_in_progress_at_the_job_load_is_not_replayed(module, chronos):
+    """The run has read its job before the load stores the miss."""
+    job_id = chronos.add_job("job", minutes_ago(5))
+    chronos.blocked_job = "job"
+    run = threading.Thread(target=module.SchedulerService.get_instance()._execute_job, args=(job_id, "job"))
+    run.start()
+    try:
+        assert chronos.started.wait(10)
+        chronos.start()
+    finally:
+        chronos.release.set()
+        run.join(10)
+    assert chronos.job(job_id).missed_run_at is None
+    assert chronos.start() == []
+
+
 async def test_a_replay_that_fails_is_not_repeated(module, chronos, monkeypatch):
     chronos.add_job("job", minutes_ago(5))
     chronos.failing_job = "job"
