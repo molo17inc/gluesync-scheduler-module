@@ -448,19 +448,24 @@ def _load_enabled_jobs(db, engine):
         logger.warning("scheduled_jobs table does not exist yet. No jobs to load.")
         return []
 
-    enabled_jobs = db.query(ScheduledJob).filter(ScheduledJob.enabled == True).all()
-    if not enabled_jobs:
+    job_ids = [job_id for job_id, in db.query(ScheduledJob.id).filter(ScheduledJob.enabled == True).all()]
+    if not job_ids:
         logger.info("No enabled jobs found to load into scheduler")
         return []
 
-    logger.info(f"Found {len(enabled_jobs)} enabled job(s) to load into scheduler")
-    # Work out the missed runs first: scheduling refreshes next_run, the evidence of a missed fire
-    missed_runs = plan_missed_runs(enabled_jobs)
-    missed_run_at = {run.job_id: run.fire_time for run in missed_runs}
-    for job in enabled_jobs:
-        _schedule_job(db, job, missed_run_at.get(job.id))
+    logger.info(f"Found {len(job_ids)} enabled job(s) to load into scheduler")
+    missed_runs = []
+    for job_id in job_ids:
+        # Read right before it is scheduled: the API answers during the load, and may have changed it
+        job = db.get(ScheduledJob, job_id, populate_existing=True)
+        if job is None or not job.enabled:
+            continue
+        # Work out the missed run first: scheduling refreshes next_run, the evidence of a missed fire
+        missed = plan_missed_runs([job])
+        _schedule_job(db, job, missed[0].fire_time if missed else None)
+        missed_runs += missed
     logger.info("Successfully loaded existing jobs into scheduler")
-    return missed_runs
+    return sorted(missed_runs, key=lambda run: run.fire_time)
 
 
 def _load_existing_jobs():

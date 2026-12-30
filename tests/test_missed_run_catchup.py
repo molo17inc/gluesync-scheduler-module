@@ -534,6 +534,7 @@ async def test_disabling_a_job_drops_its_waiting_replay(chronos, change):
     ({"cron_expression": "0 0 1 1 *"}, False),
     ({"timezone_name": "Asia/Tokyo"}, False),
     ({"day_or": False}, False),
+    ({"timezone_name": "utc"}, True),
     ({"name": "renamed"}, True),
     ("same schedule", True),  # a form that sends every field
     ("same schedule, global timezone", True),
@@ -552,6 +553,33 @@ async def test_a_new_schedule_drops_the_waiting_replay(chronos, monkeypatch, cha
         job_service.JobService(db).update_job(job_id, JobUpdate(**change))
     assert (chronos.job(job_id).missed_run_at is not None) == kept
     assert [run.job_id for run in chronos.start()] == ([job_id] if kept else [])
+
+
+@pytest.mark.parametrize("change", ["disabled", "rescheduled", "deleted"])
+async def test_job_changed_during_the_job_load_is_not_replayed(chronos, monkeypatch, change):
+    """The API answers during the load: the user changes the second job while the first is scheduled."""
+    first_id = chronos.add_job("first", minutes_ago(10))
+    second_id = chronos.add_job("second", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    scheduler = app_module.scheduler_service
+    create_job = scheduler.create_job
+
+    def create_then_change(job):
+        if job.id == first_id:
+            with chronos.session_factory() as db:
+                service = job_service.JobService(db)
+                if change == "disabled":
+                    service.toggle_job_status(second_id, False)
+                elif change == "rescheduled":
+                    service.update_job(second_id, JobUpdate(cron_expression="0 0 1 1 *"))
+                else:
+                    service.delete_job(second_id)
+        return create_job(job)
+
+    monkeypatch.setattr(scheduler, "create_job", create_then_change)
+    assert [run.job_id for run in chronos.start()] == [first_id]
+    if change != "deleted":
+        assert chronos.job(second_id).missed_run_at is None
+    assert (scheduler.scheduler.get_job(f"job_{second_id}") is not None) == (change == "rescheduled")
 
 
 def test_waiting_replay_follows_the_catchup_window(module):

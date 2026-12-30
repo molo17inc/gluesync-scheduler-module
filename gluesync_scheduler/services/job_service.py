@@ -835,7 +835,8 @@ class JobService:
 
     def _schedule_of(self, job: ScheduledJob) -> tuple:
         """What decides when the job fires; a job without a timezone fires in the global one."""
-        return job.cron_expression, job.timezone_name or self._get_configured_timezone(), job.day_or
+        timezone_name = job.timezone_name or self._get_configured_timezone()
+        return job.cron_expression, timezone_name.casefold(), job.day_or
 
     def _apply_schedule_to_update_data(self, update_data: dict) -> bool:
         """Convert schedule/cron fields in update_data. Returns whether cron was updated."""
