@@ -56,6 +56,9 @@ logging.basicConfig(
     ],
     force=True  # Apply even if the root logger is already configured
 )
+# At DEBUG the websockets library logs the headers and frames of the SDK handshake, which carry the
+# licence and the sign-in token: keep it at INFO, or at LOG_LEVEL when that is higher.
+logging.getLogger("websockets").setLevel(max(log_level, logging.INFO))
 logger = logging.getLogger(__name__)
 
 
