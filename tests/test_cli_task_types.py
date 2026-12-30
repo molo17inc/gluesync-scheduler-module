@@ -58,6 +58,8 @@ def hub(monkeypatch):
 
     def fake_fetch(self, path, method="GET", body=None, params=None, **kwargs):
         state.calls.append((method, path, params))
+        if method == "GET":  # the entities a redo waits for
+            return {"status": "success", "status_code": 200, "entities": []}
         return state.answer
 
     monkeypatch.setenv("GLUESYNC_HOST", "http://core-hub.test:1717")
