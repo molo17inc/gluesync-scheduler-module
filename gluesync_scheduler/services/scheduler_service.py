@@ -37,6 +37,7 @@ from croniter import croniter
 from sqlalchemy.orm import Session
 
 from gluesync_scheduler.core import metrics as chronos_metrics
+from gluesync_scheduler.core.job_changes import job_changes
 from gluesync_scheduler.models.models import ScheduledJob, TaskType
 from gluesync_scheduler.core.runs_in_progress import track_run
 from gluesync_scheduler.core.stop_signal import RunLeftToNextStart, is_stopping
@@ -299,12 +300,13 @@ class SchedulerService:
             logger.error(f"Error initializing scheduler: {str(e)}")
             raise RuntimeError(f"Error initializing scheduler: {str(e)}")
     
-    def create_job(self, job: ScheduledJob) -> str:
+    def create_job(self, job: ScheduledJob, after: Optional[datetime] = None) -> str:
         """
         Create a new scheduled job
         
         Args:
             job: The scheduled job to create
+            after: Schedule the fires later than this time, one that has just passed included (default: now)
             
         Returns:
             The job ID
@@ -331,7 +333,7 @@ class SchedulerService:
             logger.info(f"Using timezone {tz.key} for job {job_id}")
             
             _validate_next_run(trigger, job_id, job.cron_expression, cron_dow, use_or, tz)
-            self._add_job_to_scheduler(job, job_id, trigger)
+            self._add_job_to_scheduler(job, job_id, trigger, after or datetime.now(timezone.utc))
             
             logger.info(f"Created scheduled job: {job_id} with expression: {job.cron_expression}")
             return job_id
@@ -340,11 +342,13 @@ class SchedulerService:
             logger.exception(f"Error creating scheduled job: {str(e)}")
             raise RuntimeError(f"Error creating scheduled job: {str(e)}") from e
 
-    def _add_job_to_scheduler(self, job: ScheduledJob, job_id: str, trigger) -> None:
-        """Add the job to the scheduler; the trigger naturally determines the next run time."""
+    def _add_job_to_scheduler(self, job: ScheduledJob, job_id: str, trigger, after: datetime) -> None:
+        """Add the job to the scheduler; its first run is the first fire time of the trigger later than after."""
         self.scheduler.add_job(
             self._execute_job,
             trigger=trigger,
+            # The trigger returns a fire at the very time it is given, which plan_missed_runs counts as missed
+            next_run_time=trigger.get_next_fire_time(None, after + timedelta(microseconds=1)),
             id=job_id,
             replace_existing=True,
             args=[job.id, job.name],
@@ -633,13 +637,14 @@ class SchedulerService:
     def _disable_after_first_run(self, db: Session, job_id: int, log_file: str) -> None:
         """FIRE_ONCE: disable the job after its first successful execution."""
         logger.info("FIRE_ONCE is enabled. Disabling job %s after first execution", job_id)
-        job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
-        if not job:
-            return
-        job.enabled = False
-        job.updated_at = datetime.now(timezone.utc)
-        db.commit()
-        self.remove_job(job_id)
+        with job_changes:
+            job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
+            if not job:
+                return
+            job.enabled = False
+            job.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            self.remove_job(job_id)
         with open(log_file, 'a') as f:
             f.write(f"[{datetime.now(timezone.utc)}] Job disabled due to FIRE_ONCE setting\n")
 

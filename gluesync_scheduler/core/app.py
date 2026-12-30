@@ -46,6 +46,7 @@ from gluesync_scheduler.api.trigger_router import router as trigger_router
 from gluesync_scheduler.api.query_studio_router import router as query_studio_router
 from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
 from gluesync_scheduler.core.health import router as health_router
+from gluesync_scheduler.core.job_changes import job_changes
 from gluesync_scheduler.core.metrics import router as metrics_router
 from gluesync_scheduler.core.path_resolver import resolve_gluesync_file
 from gluesync_scheduler.core.run_reporter import reporter as run_event_reporter
@@ -55,7 +56,7 @@ from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.services.job_service import JobService
 from gluesync_scheduler.services.scheduler_service import scheduler_service, plan_missed_runs
 from gluesync_scheduler.models.models import ScheduledJob
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker, Session
 
 # Ensure Gluesync file paths resolve to supported locations
@@ -422,26 +423,45 @@ def _start_health_check():
         logger.warning(f"Failed to start CoreHub health check (non-fatal): {e}")
 
 
-def _schedule_job(db, job, missed_run_at):
-    """Schedule the job; missed_run_at is the fire time of its run to replay, or None."""
-    row_id, name = job.id, job.name  # after a rollback, reading them from a deleted job raises
+def _schedule_job(db, job, missed_run_at, now):
+    """Schedule the job's fires after now; missed_run_at is the fire time of its run to replay, or None."""
+    job_id = scheduler_service.create_job(job, after=now)
+    logger.info("Loaded job '%s' (ID: %s) into scheduler with scheduler ID: %s", job.name, job.id, job_id)
+
+    # Update the command field to store the scheduler job ID
+    job.command = f"Scheduled job ID: {job_id}"
+
+    # The persisted next_run may be a fire time that passed while Chronos was down
+    next_run = scheduler_service.next_fire_time(job.id)
+    if next_run is not None:
+        job.next_run = next_run
+    # In the same commit: from here on this is the evidence of the miss, until the replay has run
+    job.missed_run_at = missed_run_at
+    db.commit()
+
+
+def _load_job(db, job_id):
+    """Schedule one job as it is stored now; returns its run to replay, if any. Never raises: the others follow."""
+    from gluesync_scheduler.services.run_events import report_skipped_runs
+    missed_runs = []
     try:
-        job_id = scheduler_service.create_job(job)
-        logger.info(f"Loaded job '{job.name}' (ID: {job.id}) into scheduler with scheduler ID: {job_id}")
-
-        # Update the command field to store the scheduler job ID
-        job.command = f"Scheduled job ID: {job_id}"
-
-        # The persisted next_run may be a fire time that passed while Chronos was down
-        scheduled = scheduler_service.scheduler.get_job(job_id)
-        if scheduled is not None and scheduled.next_run_time:
-            job.next_run = scheduled.next_run_time
-        # In the same commit: from here on this is the evidence of the miss, until the replay has run
-        job.missed_run_at = missed_run_at
-        db.commit()
+        with job_changes:
+            # An API request may have changed or deleted the job since the load began
+            job = db.get(ScheduledJob, job_id, populate_existing=True)
+            if job is None or not job.enabled:
+                logger.info("Not loading job %s: it was disabled or deleted since the load began", job_id)
+                return []
+            # Just before scheduling, which refreshes next_run, the evidence of a missed fire. A fire that came
+            # due since the load began is missed too: the load holds the loop the scheduler fires on
+            now = datetime.now(timezone.utc)
+            skipped = []
+            missed_runs = plan_missed_runs([job], now, skipped=skipped)
+            report_skipped_runs([job], skipped)
+            _schedule_job(db, job, missed_runs[0].fire_time if missed_runs else None, now)
     except Exception:
-        db.rollback()  # else the session refuses the jobs after this one, and no missed run is replayed
-        logger.exception("Failed to load job '%s' (ID: %s) into scheduler", name, row_id)
+        db.rollback()  # else the session refuses the jobs after this one
+        logger.exception("Failed to load job %s into scheduler", job_id)
+    return missed_runs
 
 
 def _load_enabled_jobs(db, engine):
@@ -451,27 +471,16 @@ def _load_enabled_jobs(db, engine):
         logger.warning("scheduled_jobs table does not exist yet. No jobs to load.")
         return []
 
-    job_ids = [job_id for job_id, in db.query(ScheduledJob.id).filter(ScheduledJob.enabled == True).all()]
+    job_ids = db.scalars(select(ScheduledJob.id).where(ScheduledJob.enabled.is_(True))).all()
     if not job_ids:
         logger.info("No enabled jobs found to load into scheduler")
         return []
 
-    logger.info("Found %d enabled job(s) to load into scheduler", len(job_ids))
-    from gluesync_scheduler.services.run_events import report_skipped_runs
-    missed_runs = []
-    for job_id in job_ids:
-        # Read right before it is scheduled: the API answers during the load, and may have changed it
-        job = db.get(ScheduledJob, job_id, populate_existing=True)
-        if job is None or not job.enabled:
-            continue
-        # Work out the missed run first: scheduling refreshes next_run, the evidence of a missed fire
-        skipped = []
-        missed = plan_missed_runs([job], skipped=skipped)
-        report_skipped_runs([job], skipped)
-        _schedule_job(db, job, missed[0].fire_time if missed else None)
-        missed_runs += missed
-    logger.info("Successfully loaded existing jobs into scheduler")
-    return sorted(missed_runs, key=lambda run: run.fire_time)
+    logger.info("Found %s enabled job(s) to load into scheduler", len(job_ids))
+    missed_runs = [run for job_id in job_ids for run in _load_job(db, job_id)]
+    missed_runs.sort(key=lambda run: run.fire_time)  # across jobs: an enter precedes its exit
+    logger.info("Finished loading existing jobs into scheduler")
+    return missed_runs
 
 
 def _load_existing_jobs():
