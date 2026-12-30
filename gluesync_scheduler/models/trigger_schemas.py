@@ -95,7 +95,11 @@ class TriggerEventBase(
     pipeline_id: str = Field("", description="Pipeline ID to operate on. Optional for ai_agent_run, brain_reindex, visualize_refresh, and corehub_backup.")
     entity_ids: Optional[List[str]] = Field(None, description="Entity IDs (required for entity operations)")
     group_ids: Optional[List[str]] = Field(None, description="Group IDs (required for group operations)")
-    with_snapshot: bool = Field(False, description="Whether to include a snapshot")
+    with_snapshot: bool = Field(
+        False,
+        description="Whether to include a snapshot. group_redo runs one only when this is true; "
+                    "entity_redo and pipeline_redo always run one",
+    )
     snapshot_write_method: str = Field(
         "UPSERT",
         description="Snapshot write method: UPSERT or INSERT",

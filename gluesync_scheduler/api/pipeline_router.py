@@ -420,7 +420,7 @@ async def redo_pipeline(
 @router.post(
     "/{pipeline_id}/redo-group",
     response_model=OperationResponse,
-    summary="Trigger redo (snapshot + CDC restart) for specific groups"
+    summary="Trigger redo (CDC restart, after a snapshot when with_snapshot is true) for specific groups"
 )
 async def redo_groups(
     request: Request,
