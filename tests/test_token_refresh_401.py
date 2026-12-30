@@ -331,6 +331,80 @@ async def test_failed_relogin_is_reported_until_a_login_succeeds(clean_sdk_and_c
 
 
 @pytest.mark.asyncio
+async def test_failed_relogin_survives_another_failed_login(clean_sdk_and_client, corehub_env):
+    """A plain login that fails too must not stop the health check from trying again."""
+    sdk = _sdk_with({"connected": True})
+    broken = FakeSdkClient(sdk, connect_error=GluesyncLicenseError("no licence"))
+
+    with patch('gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', return_value=broken):
+        for force_reconnect in (True, False):
+            with pytest.raises(GluesyncLicenseError):
+                await sdk.initialize(force_reconnect=force_reconnect)
+
+    assert sdk.relogin_failed
+
+
+@pytest.mark.asyncio
+async def test_sdk_reconnection_clears_a_failed_relogin(clean_sdk_and_client):
+    sdk = _sdk_with({"connected": True})
+    sdk._relogin_failed = True
+
+    await sdk._on_connected("fresh_token")
+    await sdk._on_disconnected("connection lost")
+
+    assert not sdk.relogin_failed
+
+
+class DiscoveringSdkClient(FakeSdkClient):
+    """In UDP discovery the SDK has no connection yet: a disconnect() then stops nothing."""
+
+    def __init__(self, sdk):
+        super().__init__(sdk)
+        self.discovering = asyncio.Event()
+        self.discovered = asyncio.Event()
+
+    async def connect(self):
+        self.discovering.set()
+        await self.discovered.wait()
+        self.is_connected = True
+        if self.on_connected:
+            await self.on_connected("token_of_the_discarded_client")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced_by", ["forced login", "shutdown"])
+async def test_client_discarded_during_discovery_does_not_stay_connected(
+    clean_sdk_and_client, corehub_env, monkeypatch, replaced_by
+):
+    monkeypatch.setenv("GLUESYNC_HOST", "")
+    sdk = GluesyncSDKClient.get_instance()
+    first = DiscoveringSdkClient(sdk)
+    second = FakeSdkClient(sdk)
+
+    with patch(
+        'gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', side_effect=[first, second]
+    ):
+        startup = asyncio.create_task(sdk.initialize())
+        await first.discovering.wait()
+        if replaced_by == "shutdown":
+            await sdk.shutdown()
+        else:
+            await sdk.initialize(force_reconnect=True)
+        first.discovered.set()
+        # Ends at once and without an error: the failure, if any, is the newer login's.
+        await asyncio.wait_for(startup, 0.4)
+
+    assert not first.is_connected
+    if replaced_by == "shutdown":
+        assert sdk.token is None
+        assert not sdk.is_initialized
+    else:
+        assert sdk._client is second
+        assert second.is_connected
+        assert sdk.token == "fresh_token"
+
+
+@pytest.mark.asyncio
 async def test_forced_login_replaces_one_still_connecting(clean_sdk_and_client, corehub_env):
     """The replaced login stops retrying: on the new client it would open a second connection."""
     sdk = GluesyncSDKClient.get_instance()

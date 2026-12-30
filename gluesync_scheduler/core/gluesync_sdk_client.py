@@ -184,7 +184,6 @@ class GluesyncSDKClient:
             return
 
         self._initializing = True
-        self._relogin_failed = False
         client = None
         try:
             if self._is_initialized and self._token:
@@ -223,10 +222,11 @@ class GluesyncSDKClient:
             protocol = 'https' if ssl_enabled else 'http'
             await self._connect_with_retry(host, port, protocol)
 
-            await self._wait_for_token()
+            await self._wait_for_token(client)
         except Exception:
             if client is None or self._client is client:
-                self._relogin_failed = force_reconnect
+                # Only a login that succeeds clears it (_on_connected).
+                self._relogin_failed = self._relogin_failed or force_reconnect
             raise
         finally:
             # A login that a newer one replaced leaves the newer one's state alone.
@@ -249,6 +249,11 @@ class GluesyncSDKClient:
         client.on_connected = None
         client.on_disconnected = None
         client.on_error = None
+        await self._disconnect_quietly(client)
+
+    @staticmethod
+    async def _disconnect_quietly(client):
+        """Disconnect a client nobody uses any more; an error is logged, not raised."""
         logger.info("Disconnecting the SDK client from CoreHub...")
         try:
             await client.disconnect()
@@ -388,6 +393,11 @@ class GluesyncSDKClient:
                 logger.exception(f"{type(e).__name__}: {e}")
                 raise
 
+        if self._client is not client:
+            # Discarded during UDP discovery, the SDK had no connection to stop yet: it connected
+            # anyway. For a client that is not connected this does nothing.
+            await self._disconnect_quietly(client)
+
     async def _connect_direct(self, client, host, port, protocol, retry_count, cycle_count):
         """Connect using a known host and port."""
         if retry_count == 0:
@@ -410,18 +420,25 @@ class GluesyncSDKClient:
         else:
             raise GluesyncConnectionError("UDP discovery did not find a CoreHub")
 
-    async def _wait_for_token(self):
-        """Wait for the SDK token to arrive after connection, with a timeout."""
+    async def _wait_for_token(self, client):
+        """Wait for the SDK token to arrive after connection, with a timeout.
+
+        When a newer login replaced this one, its token is what the caller gets; the state and any
+        failure belong to that login.
+        """
         connection_timeout = 10
         token_check_interval = 0.5
         total_wait = 0
 
-        while total_wait < connection_timeout and not self._token:
+        # No client at all: shut down, no token will come
+        while total_wait < connection_timeout and not self._token and self._client is not None:
             await asyncio.sleep(token_check_interval)
             total_wait += token_check_interval
             logger.debug(f"Waiting for token... ({total_wait}s/{connection_timeout}s)")
 
-        if self._token:
+        if self._client is not client:
+            logger.info("This login to CoreHub was replaced by a newer one or by a shutdown")
+        elif self._token:
             self._is_initialized = True
             logger.info("Gluesync SDK client initialized successfully with token")
         else:
@@ -442,6 +459,7 @@ class GluesyncSDKClient:
         """
         if token:
             self._token = token
+            self._relogin_failed = False
             self._is_initialized = True  # Mark as initialized when connected
             logger.info(f"Connected to CoreHub successfully! Token received and stored.")
             logger.debug(f"Token length: {len(token) if token else 0} characters")
