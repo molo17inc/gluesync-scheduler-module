@@ -604,20 +604,21 @@ class SchedulerService:
         """Persist the next scheduled fire time, for the list views and so that the next start does not
         take a fire skipped during this run for a missed one."""
         try:
-            sched_job = self.scheduler.get_job(f"job_{job_id}")
-            stopped = not self.scheduler.running  # read after the job: a stop empties the scheduler
-            job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
-            if not job:
-                return
-            if sched_job:
-                next_run = sched_job.next_run_time
-            elif stopped and job.enabled:
-                next_run = _trigger_for_job(job)[0].get_next_fire_time(None, datetime.now(timezone.utc))
-            else:
-                return
-            if next_run:
-                job.next_run = next_run
-                db.commit()
+            with job_changes:  # else a reschedule in between is overwritten with the old fire
+                sched_job = self.scheduler.get_job(f"job_{job_id}")
+                stopped = not self.scheduler.running  # read after the job: a stop empties the scheduler
+                job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
+                if not job:
+                    return
+                if sched_job:
+                    next_run = sched_job.next_run_time
+                elif stopped and job.enabled:
+                    next_run = _trigger_for_job(job)[0].get_next_fire_time(None, datetime.now(timezone.utc))
+                else:
+                    return
+                if next_run:
+                    job.next_run = next_run
+                    db.commit()
         except Exception:
             logger.warning("Failed to refresh next_run for job %s", job_id, exc_info=True)
 
