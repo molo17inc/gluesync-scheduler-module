@@ -249,6 +249,19 @@ def _query_studio_execute_succeeded(response, pipeline_id, agent_id) -> bool:
 class CoreHubRejected(Exception):
     """Core Hub refused a request with a 4xx: asking again gives the same answer."""
 
+    def __init__(self, status_code: int, body: Any):
+        try:
+            message = json.loads(body)["message"]
+        except (TypeError, ValueError, KeyError):
+            message = body
+        super().__init__(f"Core Hub answered {status_code}: {str(message)[:200]}")
+        self.status_code = status_code
+
+
+# 4xx answers that may change when asked again. A 401 left after the token refresh is one: the SDK gets a new token
+# when it connects again.
+_TRANSIENT_4XX = (401, 408, 425, 429)
+
 
 class CoreHubClient:
     """Client for interacting with the Gluesync Core Hub API"""
@@ -1008,16 +1021,13 @@ class CoreHubClient:
         return group_entity_ids
 
     def _get_list(self, path: str) -> Optional[List[Any]]:
-        """The JSON array Core Hub answers to a GET; None when asking again may work. Raises CoreHubRejected on a 4xx.
-
-        A 401 left after the token refresh is not final: the SDK gets a new token when it connects again.
-        """
+        """The JSON array Core Hub answers to a GET; None when asking again may work, else raises CoreHubRejected."""
         response = self.fetch_core_hub(path, timeout=30)
         if not isinstance(response, dict):
             return None
         code = response.get('status_code') or 0
-        if 400 <= code < 500 and code != 401:
-            raise CoreHubRejected(f"Core Hub answered {code}: {str(response.get('message'))[:200]}")
+        if 400 <= code < 500 and code not in _TRANSIENT_4XX:
+            raise CoreHubRejected(code, response.get('message'))
         entries = response.get('entities') if response.get('status') == 'success' else None
         return entries if isinstance(entries, list) else None
 
@@ -1026,10 +1036,16 @@ class CoreHubClient:
 
         ``_get_group_entity_ids`` hides a failed read, and its ``/config/entities`` route is a 404 on Core Hub.
         """
-        entries = self._get_list(f'/pipelines/{pipeline_id}/entities')
-        if entries is None:
+        try:
+            entities = self._get_list(f'/pipelines/{pipeline_id}/entities-summary')
+        except CoreHubRejected as exc:
+            if exc.status_code != 404:
+                raise
+            # Before 2.3.3 only the full list exists, which can be very large.
+            entries = self._get_list(f'/pipelines/{pipeline_id}/entities')
+            entities = None if entries is None else [entry['entity'] for entry in entries]
+        if entities is None:
             return None
-        entities = [entry['entity'] for entry in entries]
         return {entity['entityId'] for entity in entities if entity.get('groupId') in group_ids}
 
     def read_entity_statuses(self, pipeline_id: str) -> Optional[List[Dict[str, Any]]]:

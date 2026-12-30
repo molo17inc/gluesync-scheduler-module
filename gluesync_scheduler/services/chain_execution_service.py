@@ -1074,6 +1074,7 @@ class ChainExecutionService:
     ) -> None:
         """Wait at most ``timeout`` for ``preceding`` to be sent and over; raises PrecedingStepError otherwise."""
         deadline = time.monotonic() + timeout
+        logger.info("Waiting up to %d s for the end of %s on groups %s", timeout, preceding.task_type, preceding.group_ids)
         try:
             if sent is not None:
                 # Not sent yet, the step would be judged by the status of the entities before it.
@@ -1084,6 +1085,7 @@ class ChainExecutionService:
                     raise PrecedingStepError("the group step before it failed")
             if preceding.task_type in _GROUP_SNAPSHOT_TASK_TYPES:
                 await self._wait_for_group_step(preceding, deadline)
+            logger.info("%s on groups %s is over", preceding.task_type, preceding.group_ids)
         except TimeoutError as exc:
             chronos_metrics.record_chain_sync_wait_timeout()
             raise PrecedingStepError(f"the group step before it did not end within {timeout} s: {exc}") from exc

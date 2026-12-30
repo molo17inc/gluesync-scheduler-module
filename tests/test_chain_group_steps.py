@@ -3,6 +3,7 @@
 group's snapshot is over from the entity status."""
 
 import asyncio
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -19,9 +20,13 @@ from gluesync_scheduler.services.chain_execution_service import ChainExecutionSe
 
 SNAPSHOT_STEPS = [TaskType.GROUP_START, TaskType.GROUP_SNAPSHOT, TaskType.GROUP_REDO]
 GROUP_STEPS = [*SNAPSHOT_STEPS, TaskType.GROUP_STOP]
-UNREADABLE = {"status": "error", "status_code": 500, "message": "down"}
-EXPIRED = {"status": "error", "status_code": 401, "message": "expired"}
 yield_to_loop = asyncio.sleep
+
+
+def _error(code, message="down"):
+    """What fetch_core_hub returns for an error: ``message`` is Core Hub's whole answer."""
+    body = json.dumps({"notificationId": "5b0c", "exceptionMessage": f"{message}{'.' * 200}", "message": message})
+    return {"status": "error", "status_code": code, "error": "request_failed", "message": body}
 
 
 def _answer(entries):
@@ -29,11 +34,11 @@ def _answer(entries):
     return {"status": "success", "status_code": 200, "entities": entries}
 
 
-ENTITIES = _answer([
-    {"entity": {"entityId": "a1", "entityName": "small", "groupId": "g1"}},
-    {"entity": {"entityId": "a2", "entityName": "large", "groupId": "g1"}},
-    {"entity": {"entityId": "b1", "entityName": "other", "groupId": "g2"}},
-    {"entity": {"entityId": "n1", "entityName": "never started", "groupId": "g1"}},
+SUMMARY = _answer([
+    {"entityId": "a1", "entityName": "small", "groupId": "g1"},
+    {"entityId": "a2", "entityName": "large", "groupId": "g1"},
+    {"entityId": "b1", "entityName": "other", "groupId": "g2"},
+    {"entityId": "n1", "entityName": "never started", "groupId": "g1"},
 ])
 
 
@@ -49,8 +54,8 @@ def _status(*migrating, idle=(), error=None):
 class Hub:
     """Answers the entity list, then the given status answers in order (the last one repeats)."""
 
-    def __init__(self, *statuses, entities=(ENTITIES,)):
-        self.answers = {"entities": list(entities), "entities-status": list(statuses)}
+    def __init__(self, *statuses, summary=(SUMMARY,), entities=()):
+        self.answers = {"entities-summary": list(summary), "entities": list(entities), "entities-status": list(statuses)}
         self.calls = []
 
     def fetch(self, path, *_args, **_kwargs):
@@ -112,7 +117,7 @@ def test_a_sync_event_waits_for_the_last_entity_of_the_group(task_type):
     errors, sent = _run(hub, _job(task_type), [_after()])
     assert errors == []
     assert sent == [(0, 4)]
-    assert hub.calls == ["entities"] + ["entities-status"] * 3
+    assert hub.calls == ["entities-summary"] + ["entities-status"] * 3
 
 
 def test_every_group_of_the_step_is_waited_for():
@@ -126,9 +131,17 @@ def test_the_snapshot_of_another_group_does_not_hold_the_chain():
 
 
 def test_an_unreadable_status_is_not_taken_for_the_end_of_the_snapshot():
-    hub = Hub(_status("a1"), UNREADABLE, None, EXPIRED, _status(), entities=(UNREADABLE, ENTITIES))
+    unreadable = [_error(code) for code in (401, 408, 425, 429, 500, 504)]
+    hub = Hub(_status("a1"), None, *unreadable, _status(), summary=(_error(500), SUMMARY))
     errors, sent = _run(hub, _job(TaskType.GROUP_SNAPSHOT), [_after(timeout=60)])
-    assert (errors, sent) == ([], [(0, 7)])
+    assert (errors, sent) == ([], [(0, 11)])
+
+
+def test_a_core_hub_without_the_entity_summary_is_asked_for_the_full_list():
+    full = _answer([{"entity": entity} for entity in SUMMARY["entities"]])
+    hub = Hub(_status("a2"), _status(), summary=(_error(404),), entities=(full,))
+    errors, sent = _run(hub, _job(TaskType.GROUP_SNAPSHOT), [_after()])
+    assert (errors, sent) == ([], [(0, 4)])
 
 
 @pytest.mark.parametrize("task_type", [TaskType.GROUP_START, TaskType.GROUP_REDO])
@@ -158,11 +171,10 @@ def test_a_group_still_snapshotting_at_the_timeout_fails_the_event():
 
 
 def test_a_refused_read_fails_the_event_at_once():
-    refused = {"status": "error", "status_code": 404, "message": "Pipeline with id p not found"}
-    hub = Hub(refused)
+    hub = Hub(_error(404, "Pipeline with id p not found"))
     errors, sent = _run(hub, _job(TaskType.GROUP_SNAPSHOT), [_after()])
-    assert "Core Hub answered 404: Pipeline with id p not found" in errors[0]
-    assert (sent, hub.calls) == ([], ["entities", "entities-status"])
+    assert errors[0].endswith("cannot be read (Core Hub answered 404: Pipeline with id p not found)")
+    assert (sent, hub.calls) == ([], ["entities-summary", "entities-status"])
 
 
 def test_the_groups_waited_for_are_those_of_the_preceding_chained_event():

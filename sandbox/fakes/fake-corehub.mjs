@@ -323,11 +323,14 @@ const syncCommand = (p, action, q, tag) => {
     }, e.snapshotMs);
     snapshotTimers.set(e, timer);
   };
+  if (verb === 'redo' && targets.length && targets.every(e => e.active || e.migrating)) {
+    return json(409, { message: `Re-sync skipped: ${targets.map(e => e.id).join(', ')} are still running. Stop them first, then run the re-sync again.` });
+  }
   targets.forEach(e => {
     if (verb === 'stop') {
       if (halt(e)) report('ENTITY_CDC_STOPPED', e);
     } else if (verb === 'redo') {
-      halt(e);
+      if (e.active || e.migrating) return; // left as it is
       if (withSnapshot) snapshot(e, true);
       else e.active = true;
     } else if (e.active || e.migrating) {
@@ -432,6 +435,7 @@ const coreHub = async (req, path, q, body, who) => {
 
     if (rest === '' && m === 'GET') return json(200, { id: p.id, name: p.name, inMaintenance: p.maintenance, entities: p.entities.length });
     if (rest === 'entities' && m === 'GET') return json(200, p.entities.map(entityJson));
+    if (rest === 'entities-summary' && m === 'GET') return json(200, p.entities.map(e => entityJson(e).entity));
     if (seg[2] === 'entities' && seg.length === 4 && m === 'GET') {
       const e = p.entities.find(x => x.id === seg[3]);
       return e ? json(200, entityJson(e)) : json(404, { message: `Entity ${seg[3]} not found` });
