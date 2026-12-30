@@ -76,7 +76,8 @@ if db_url.startswith('sqlite:'):
     engine = create_engine(
         db_uri,
         connect_args={"check_same_thread": False},
-        pool_pre_ping=True
+        pool_pre_ping=True,
+        hide_parameters=True,  # errors are logged, and the bound values can hold a trigger flow token
     )
     
     # Enable foreign key constraints for SQLite
@@ -87,7 +88,7 @@ if db_url.startswith('sqlite:'):
         cursor.close()
 else:
     # For other database types
-    engine = create_engine(db_url, pool_pre_ping=True)
+    engine = create_engine(db_url, pool_pre_ping=True, hide_parameters=True)
 
 # Create SessionLocal class
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

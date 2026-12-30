@@ -411,7 +411,7 @@ class CoreHubClient:
                         current_token = gluesync_sdk_client.token
                         logger.info(f"SDK token available: {current_token is not None}")
                         if current_token:
-                            logger.info(f"Successfully retrieved token from SDK: {current_token[:20]}...")
+                            logger.info("Successfully retrieved token from SDK")
                             return current_token, True  # Return tuple: (token, from_sdk)
                         else:
                             logger.warning("SDK client token is None")
@@ -531,8 +531,6 @@ class CoreHubClient:
             logger.error("Token retrieval result: FAILED (no token available)")
 
         if current_token:
-            tail = current_token[-10:] if len(current_token) > 30 else ''
-            logger.info(f"Using token: {current_token[:20]}...{tail}")
             return current_token
 
         logger.warning("No authentication token available - proceeding with unauthenticated request")
@@ -568,7 +566,10 @@ class CoreHubClient:
             return
         logger.debug(f"Sending request to: {url}")
         logger.debug(f"Method: {method}")
-        logger.debug(f"Headers: {headers}")
+        logged_headers = dict(headers)
+        if logged_headers.get('Authorization'):
+            logged_headers['Authorization'] = '<redacted>'
+        logger.debug("Headers: %s", logged_headers)
         logger.debug(f"Body: {body}")
         logger.debug(f"Params: {params}")
 
