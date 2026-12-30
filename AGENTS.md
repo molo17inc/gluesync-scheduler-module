@@ -72,7 +72,8 @@ These rules apply to every review, human or AI, of the merge request and of the 
   from the database and the latest missed fire per job is replayed once (`plan_missed_runs`), within
   `MISFIRE_GRACE_SECONDS` (one hour) except for `pipeline_exit_maintenance`, whose miss is replayed whatever its age
   (!46, !48). A change to `next_run`, `last_run`, the job load or the catch-up keeps that: the persisted `next_run` is
-  the evidence that a fire was due, and replays run in fire-time order so an enter precedes its exit.
+  the evidence that a fire was due, `missed_run_at` takes over from the job load until the replay has run, and replays
+  run in fire-time order so an enter precedes its exit.
 - **The scheduler ids stay `job_<id>` with `replace_existing`.** Startup loads jobs in a background task after the Core
   Hub link (!57), so a job created or updated in that window must not be scheduled twice; `max_instances=1` and
   `coalesce=True` stay on every job.

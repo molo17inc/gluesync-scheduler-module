@@ -49,6 +49,7 @@ from gluesync_scheduler.core.health import router as health_router
 from gluesync_scheduler.core.metrics import router as metrics_router
 from gluesync_scheduler.core.path_resolver import resolve_gluesync_file
 from gluesync_scheduler.core.runs_in_progress import runs_ended, runs_in_progress
+from gluesync_scheduler.core.stop_signal import watch_stop_signals
 from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.services.job_service import JobService
 from gluesync_scheduler.services.scheduler_service import scheduler_service, plan_missed_runs
@@ -420,7 +421,8 @@ def _start_health_check():
         logger.warning(f"Failed to start CoreHub health check (non-fatal): {e}")
 
 
-def _schedule_job(db, job):
+def _schedule_job(db, job, missed_run_at):
+    """Schedule the job; missed_run_at is the fire time of its run to replay, or None."""
     try:
         job_id = scheduler_service.create_job(job)
         logger.info(f"Loaded job '{job.name}' (ID: {job.id}) into scheduler with scheduler ID: {job_id}")
@@ -432,6 +434,8 @@ def _schedule_job(db, job):
         scheduled = scheduler_service.scheduler.get_job(job_id)
         if scheduled is not None and scheduled.next_run_time:
             job.next_run = scheduled.next_run_time
+        # In the same commit: from here on this is the evidence of the miss, until the replay has run
+        job.missed_run_at = missed_run_at
         db.commit()
     except Exception as job_error:
         logger.exception(f"Failed to load job '{job.name}' (ID: {job.id}) into scheduler: {job_error}")
@@ -452,8 +456,9 @@ def _load_enabled_jobs(db, engine):
     logger.info(f"Found {len(enabled_jobs)} enabled job(s) to load into scheduler")
     # Work out the missed runs first: scheduling refreshes next_run, the evidence of a missed fire
     missed_runs = plan_missed_runs(enabled_jobs)
+    missed_run_at = {run.job_id: run.fire_time for run in missed_runs}
     for job in enabled_jobs:
-        _schedule_job(db, job)
+        _schedule_job(db, job, missed_run_at.get(job.id))
     logger.info("Successfully loaded existing jobs into scheduler")
     return missed_runs
 
@@ -559,6 +564,7 @@ async def startup_event():
     global _corehub_link_task
     _print_version_banner()
     logger.info("Starting Gluesync Chronos module...")
+    watch_stop_signals()
 
     _ensure_runtime_dirs()
     db_url = _resolve_db_url()

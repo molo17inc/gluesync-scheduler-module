@@ -15,6 +15,7 @@ import maintenance from './maintenance.mjs';
 import queryStudio from './query-studio.mjs';
 import restartCatchup from './restart-catchup.mjs';
 import settings from './settings.mjs';
+import stopDuringCatchup from './stop-during-catchup.mjs';
 import taskTypes from './task-types.mjs';
 import triggers from './triggers.mjs';
 import upgradeFromGa from './upgrade-from-ga.mjs';
@@ -44,6 +45,7 @@ export const scenarios = [
   dstSpringforward,
   dstNextRun,
   restartCatchup,
+  stopDuringCatchup,
   upgradeFromGa,
   upgradeFromPreUtc,
 ];

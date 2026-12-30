@@ -36,6 +36,7 @@ MIGRATIONS = [
     ("migrate_add_visualize_refresh_fields", "add_visualize_refresh_fields"),
     ("migrate_add_audit_purge_fields", "add_audit_purge_fields"),
     ("migrate_add_day_or", "add_day_or_column"),
+    ("migrate_add_missed_run_at", "add_missed_run_at_column"),
     ("migrate_next_run_to_utc", "convert_next_run_to_utc"),
 ]
 

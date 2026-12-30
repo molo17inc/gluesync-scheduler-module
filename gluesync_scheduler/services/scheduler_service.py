@@ -38,6 +38,7 @@ from sqlalchemy.orm import Session
 from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.models.models import ScheduledJob, TaskType
 from gluesync_scheduler.core.runs_in_progress import track_run
+from gluesync_scheduler.core.stop_signal import is_stopping
 from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone
 
 logger = logging.getLogger(__name__)
@@ -210,6 +211,18 @@ class MissedRun(NamedTuple):
     job_name: str
 
 
+def _fire_to_replay(job: ScheduledJob, now: datetime) -> Optional[datetime]:
+    """
+    The latest fire time of the job that never ran: one that passed since the persisted next_run, or
+    missed_run_at, which an earlier start planned to replay and did not before it stopped.
+    """
+    missed = latest_missed_fire(_trigger_for_job(job)[0], job.next_run, job.last_run, now)
+    waiting, last_run = _as_utc(job.missed_run_at), _as_utc(job.last_run)
+    if waiting is None or (last_run is not None and waiting <= last_run):
+        return missed
+    return waiting if missed is None else max(missed, waiting)
+
+
 def plan_missed_runs(jobs: Iterable[ScheduledJob], now: Optional[datetime] = None) -> List[MissedRun]:
     """
     The runs to replay at startup: for each job its latest missed fire time when it is within
@@ -220,8 +233,7 @@ def plan_missed_runs(jobs: Iterable[ScheduledJob], now: Optional[datetime] = Non
     plan: List[MissedRun] = []
     for job in jobs:
         try:
-            trigger = _trigger_for_job(job)[0]
-            missed = latest_missed_fire(trigger, job.next_run, job.last_run, now)
+            missed = _fire_to_replay(job, now)
             if missed is None:
                 continue
             age = (now - missed).total_seconds()
@@ -396,16 +408,46 @@ class SchedulerService:
             raise RuntimeError(f"Error removing scheduled job: {str(e)}")
     
     async def run_missed(self, plan: List[MissedRun]) -> None:
-        """Replay the missed runs one after the other, oldest first; a failing run does not stop the rest."""
+        """
+        Replay the missed runs one after the other, oldest first; a failing run does not stop the rest.
+
+        A stop does: the runs not started keep their missed_run_at, and the next start replays them.
+        """
         loop = asyncio.get_running_loop()
         for run in plan:
             try:
-                logger.info(f"Replaying run of job {run.job_id} '{run.job_name}' missed at {run.fire_time.isoformat()}")
-                # _execute_job is blocking (APScheduler runs it in a thread), keep the loop free
-                chronos_metrics.record_missed_run_replayed()
-                await loop.run_in_executor(None, self._execute_job, run.job_id, run.job_name)
+                # _replay is blocking, keep the loop free
+                if not await loop.run_in_executor(None, self._replay, run):
+                    logger.info("Chronos is stopping: the missed runs not replayed yet are left to the next start")
+                    return
             except Exception as e:
                 logger.exception(f"Replay of missed run of job {run.job_id} '{run.job_name}' failed: {e}")
+
+    def _replay(self, run: MissedRun) -> bool:
+        """Replay one missed run; returns False, leaving it to the next start, when Chronos is stopping."""
+        # A run reaches Core Hub through the HTTP server of Chronos, which a stop closes first
+        if is_stopping():
+            return False
+        logger.info("Replaying run of job %s '%s' missed at %s", run.job_id, run.job_name, run.fire_time.isoformat())
+        chronos_metrics.record_missed_run_replayed()
+        try:
+            self._execute_job(run.job_id, run.job_name)
+        finally:
+            # In this thread, which goes on when a stop cancels run_missed. A failed run counts too
+            self._forget_missed_run(run)
+        return True
+
+    def _forget_missed_run(self, run: MissedRun) -> None:
+        """Clear the missed_run_at of a run that was replayed."""
+        from gluesync_scheduler.db.database import SessionLocal  # opens the database, see dr_guard
+
+        try:
+            with SessionLocal() as db:
+                db.query(ScheduledJob).filter(ScheduledJob.id == run.job_id).update({"missed_run_at": None})
+                db.commit()
+        except Exception:
+            # The last_run of the replay, when recorded, still tells the next start that it ran
+            logger.exception("Could not clear the missed run of job %s", run.job_id)
 
     @track_run()
     def _execute_job(self, job_id: int, job_name: str) -> None:

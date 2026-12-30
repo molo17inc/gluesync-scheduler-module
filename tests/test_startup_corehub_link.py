@@ -15,6 +15,7 @@ def _patch_startup_steps(init_sdk, calls):
     """Replace every startup step so the test touches no database, file or network."""
     return [
         patch.object(app_module, "_print_version_banner", MagicMock()),
+        patch.object(app_module, "watch_stop_signals", MagicMock()),
         patch.object(app_module, "_ensure_runtime_dirs", MagicMock()),
         patch.object(app_module, "_resolve_db_url", MagicMock(return_value="sqlite://")),
         patch.object(app_module, "_init_database", MagicMock()),

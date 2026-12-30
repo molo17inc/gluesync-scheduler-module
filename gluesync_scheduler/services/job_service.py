@@ -1041,6 +1041,8 @@ class JobService:
 
             cron_updated = self._apply_schedule_to_update_data(update_data)
             self._apply_update_fields_to_job(db_job, update_data)
+            if not db_job.enabled:
+                db_job.missed_run_at = None  # else enabling it much later would replay the old miss
 
             if cron_updated or timezone_given:
                 # Without an explicit timezone_name a schedule change adopts the
@@ -1114,6 +1116,7 @@ class JobService:
             else:
                 logger.info(f"Disabling job {job_id}")
                 self.scheduler_service.remove_job(job.id)
+                job.missed_run_at = None  # else enabling it much later would replay the old miss
                 # Ensure command is not NULL when disabling
                 if not job.command:
                     job.command = "disabled"

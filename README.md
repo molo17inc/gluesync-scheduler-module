@@ -991,8 +991,12 @@ most one hour late (an exit from maintenance whatever its age), so its
 action may be sent to CoreHub twice. These are not replayed: a job that
 needs Chronos's own API and fires while Chronos waits for the HTTP
 requests (it is recorded as failed; a group job calls CoreHub directly
-and runs), a missed run whose replay the stop interrupts, and the
-chained events of a run that already ended.
+and runs), and the chained events of a run that already ended.
+
+A stop can also come while Chronos replays the runs it missed while it
+was down. The replay in progress ends like any other run. The ones not
+started wait for the next start, which replays them within the same
+limits. A job disabled before that start is not replayed.
 
 ## Disaster recovery
 

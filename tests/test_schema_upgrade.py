@@ -38,6 +38,8 @@ SCHEMAS_DIR = Path(__file__).resolve().parent / "data" / "schemas"
 
 # None is a fresh install (empty database).
 BASELINES = [None] + sorted(p.name for p in SCHEMAS_DIR.glob("*.sql"))
+# The releases whose jobs still have to be given a day_or
+BEFORE_DAY_OR = [name for name in BASELINES[1:] if "day_or" not in (SCHEMAS_DIR / name).read_text()]
 BASELINE_IDS = ["fresh-install"] + [name[: -len(".sql")] for name in BASELINES[1:]]
 
 
@@ -184,18 +186,20 @@ _LEGACY_JOB_INSERT = (
 
 def _insert_legacy_jobs(engine, names):
     with sqlite3.connect(engine.url.database) as conn:
-        has_query_read_only = any(
-            row[1] == "query_read_only" for row in conn.execute("PRAGMA table_info(scheduled_jobs)")
-        )
+        # What the baseline requires beyond the columns above: flags, all of them
+        required = [
+            name for _, name, _, not_null, default, is_key in conn.execute("PRAGMA table_info(scheduled_jobs)")
+            if not_null and default is None and not is_key and f"{name}," not in _LEGACY_JOB_INSERT.replace(")", ",")
+        ]
         statement = _LEGACY_JOB_INSERT.format(
-            extra_column=", query_read_only" if has_query_read_only else "",
-            extra_value=", 1" if has_query_read_only else "",
+            extra_column="".join(f", {name}" for name in required),
+            extra_value=", 1" * len(required),
         )
         for name in names:
             conn.execute(statement, (name, f"gluesync_job_{name}"))
 
 
-@pytest.mark.parametrize("baseline", BASELINES[1:], ids=BASELINE_IDS[1:])
+@pytest.mark.parametrize("baseline", BEFORE_DAY_OR)
 def test_day_or_migration_keeps_existing_jobs_on_and(engine, baseline, caplog):
     _load_baseline(engine, baseline)
     _insert_legacy_jobs(engine, ["first", "second"])
@@ -208,7 +212,7 @@ def test_day_or_migration_keeps_existing_jobs_on_and(engine, baseline, caplog):
     assert _migration_errors(caplog) == []
 
 
-@pytest.mark.parametrize("baseline", BASELINES[1:], ids=BASELINE_IDS[1:])
+@pytest.mark.parametrize("baseline", BEFORE_DAY_OR)
 def test_day_or_migration_clears_stored_next_run(engine, baseline):
     """The stored next_run was computed with croniter's OR default: it is recomputed on read."""
     _load_baseline(engine, baseline)
@@ -233,7 +237,7 @@ def test_day_or_migration_works_without_a_next_run_column(engine):
     assert _scheduled_job_rows(engine) == [("legacy", 0)]
 
 
-@pytest.mark.parametrize("baseline", BASELINES[1:], ids=BASELINE_IDS[1:])
+@pytest.mark.parametrize("baseline", BEFORE_DAY_OR)
 def test_day_or_migration_new_jobs_default_to_or_and_rerun_is_a_no_op(engine, baseline):
     _load_baseline(engine, baseline)
     _insert_legacy_jobs(engine, ["legacy"])
@@ -255,3 +259,14 @@ def test_day_or_migration_new_jobs_default_to_or_and_rerun_is_a_no_op(engine, ba
     prepare_database()
 
     assert _scheduled_job_rows(engine) == [("legacy", 0), ("created-after", 1)]
+
+
+@pytest.mark.parametrize("baseline", BASELINES[1:], ids=BASELINE_IDS[1:])
+def test_missed_run_at_migration_leaves_no_run_waiting(engine, baseline):
+    _load_baseline(engine, baseline)
+    _insert_legacy_jobs(engine, ["legacy"])
+
+    prepare_database()
+
+    with sqlite3.connect(engine.url.database) as conn:
+        assert conn.execute("SELECT name, missed_run_at FROM scheduled_jobs").fetchall() == [("legacy", None)]
