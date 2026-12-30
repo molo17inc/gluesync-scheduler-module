@@ -71,13 +71,15 @@ from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone, n
 
 logger = logging.getLogger(__name__)
 
-# The task whose waiting replay is pointless once the other one has run
-_UNDONE_BY = {
-    TaskType.PIPELINE_EXIT_MAINTENANCE: TaskType.PIPELINE_ENTER_MAINTENANCE,
-    TaskType.PIPELINE_START: TaskType.PIPELINE_STOP,
-    TaskType.ENTITY_START: TaskType.ENTITY_STOP,
-    TaskType.GROUP_START: TaskType.GROUP_STOP,
-}
+_MAINTENANCE = (TaskType.PIPELINE_ENTER_MAINTENANCE, TaskType.PIPELINE_EXIT_MAINTENANCE)
+# Tasks that undo each other: of two runs, the one that was due last decides the state of the target
+_OPPOSITES = [
+    _MAINTENANCE,
+    (TaskType.PIPELINE_STOP, TaskType.PIPELINE_START),
+    (TaskType.ENTITY_STOP, TaskType.ENTITY_START),
+    (TaskType.GROUP_STOP, TaskType.GROUP_START),
+]
+_OPPOSITE_OF = {task: other for pair in _OPPOSITES for task, other in (pair, pair[::-1])}
 
 _DOW_MAP = {
     "sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3,
@@ -1150,17 +1152,17 @@ class JobService:
             )
 
     def _drop_undone_replays(self, job: ScheduledJob, due: datetime) -> None:
-        """After an exit from maintenance or a start, drop the waiting enter or stop of the same target that
-        was due before it: replayed at the next start, it would leave the target in maintenance or stopped."""
-        undone = _UNDONE_BY.get(job.task_type)
-        if undone is None:
+        """Drop the waiting replays of the opposite task on the same target that were due before this run:
+        the next start would undo it with them, and leave a pipeline in maintenance after its exit, say."""
+        opposite = _OPPOSITE_OF.get(job.task_type)
+        if opposite is None:
             return
         for waiting in self.db.query(ScheduledJob).filter(
-            ScheduledJob.task_type == undone,
+            ScheduledJob.task_type == opposite,
             ScheduledJob.pipeline_id == job.pipeline_id,
             ScheduledJob.missed_run_at < due,
         ):
-            if undone != TaskType.PIPELINE_ENTER_MAINTENANCE and self._targets(waiting) != self._targets(job):
+            if opposite not in _MAINTENANCE and self._targets(waiting) != self._targets(job):
                 continue
             logger.warning("Job %s '%s' is not replayed for its run due at %s: job %s '%s' has run since",
                            waiting.id, waiting.name, waiting.missed_run_at, job.id, job.name)
@@ -1222,10 +1224,6 @@ class JobService:
             # Update last run time
             now = datetime.now(timezone.utc)
             job.last_run = now
-            if not manual:
-                # In the commit of the outcome. A run by hand keeps the waiting replay: without it, the
-                # next start could replay an older enter and not the exit that follows it
-                job.missed_run_at = None
             
             # Log job execution
             logger.info(f"Running job {job_id}: {job.name}")
@@ -1260,6 +1258,11 @@ class JobService:
                 job.last_run_error_time = now
                 logger.error(f"Job {job_id} execution failed: {message}")
             
+            # In the commit of the outcome. A run by hand and a scheduled run that failed keep the waiting
+            # replay: else the next start could replay an older enter and not the exit that follows it
+            if due is not None or (success and not manual):
+                job.missed_run_at = None
+
             # Save the updated job status
             self.db.commit()
 

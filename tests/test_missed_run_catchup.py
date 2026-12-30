@@ -579,6 +579,41 @@ async def test_the_replay_of_an_exit_keeps_the_later_enter(chronos, rescheduled)
     assert [run.job_id for run in chronos.start()] == [enter_id]
 
 
+@pytest.mark.parametrize("older, newer", [
+    (TaskType.PIPELINE_EXIT_MAINTENANCE, TaskType.PIPELINE_ENTER_MAINTENANCE),
+    (TaskType.PIPELINE_START, TaskType.PIPELINE_STOP),
+])
+@pytest.mark.parametrize("missed_as_well", [False, True])
+@pytest.mark.parametrize("manual", [False, True])
+async def test_an_older_waiting_exit_does_not_undo_an_enter(module, chronos, older, newer, missed_as_well, manual):
+    older_id = chronos.add_job("older", minutes_ago(10), older)
+    newer_id = chronos.add_job("newer", minutes_ago(5) if missed_as_well else datetime.now(UTC) + timedelta(hours=1), newer)
+    chronos.start()
+    if manual:
+        with chronos.session_factory() as db:
+            job_service.JobService(db).run_job(newer_id, manual=True)
+    else:
+        module.SchedulerService.get_instance()._execute_job(newer_id, "newer")
+    assert older_id not in [run.job_id for run in chronos.start()]
+
+
+async def test_a_scheduled_run_that_fails_keeps_the_waiting_replays(module, chronos):
+    enter_id = chronos.add_job("enter", minutes_ago(10))
+    exit_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    chronos.start()
+    chronos.failing_job = "exit"
+    module.SchedulerService.get_instance()._execute_job(exit_id, "exit")
+    assert [run.job_id for run in chronos.start()] == [enter_id, exit_id]
+
+
+async def test_a_replay_that_fails_is_not_repeated(module, chronos, monkeypatch):
+    chronos.add_job("job", minutes_ago(5))
+    chronos.failing_job = "job"
+    monkeypatch.setattr(module.SchedulerService, "_forget_missed_run", lambda self, run: None)
+    await chronos.replay(chronos.start())
+    assert chronos.start() == []
+
+
 async def test_an_exit_on_schedule_drops_an_enter_due_after_its_own_miss(module, chronos):
     exit_id = chronos.add_job("exit", minutes_ago(10), TaskType.PIPELINE_EXIT_MAINTENANCE)
     chronos.add_job("enter", minutes_ago(5))
