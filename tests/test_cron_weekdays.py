@@ -146,8 +146,9 @@ def test_the_scheduler_accepts_the_job(module, field, days):
 @pytest.mark.parametrize("field", ["5#2", "l5", "8", "6-1", "1-5/0", "?", "r", "R(1-3)", "someday"])
 def test_a_weekday_that_cannot_be_scheduled_is_refused(module, field):
     """5#2 (the second Friday) is one: croniter reads it, and as every Friday when asked for its weekdays."""
+    job = make_job(f"0 9 * * {field}")
     with pytest.raises(ValueError):
-        module._trigger_for_job(make_job(f"0 9 * * {field}"))
+        module._trigger_for_job(job)
 
 
 def test_the_fire_day_of_a_range_raises_no_warning(module, caplog):
