@@ -229,6 +229,16 @@ class ScheduledJob(Base):
 NO_MISSED_RUN = {"missed_run_at": None, "missed_run_succeeded": None, "missed_run_undone": None}
 
 
+class BegunRun(Base):
+    """A scheduled run in progress whose command must not be sent twice, until its outcome is stored (see killed_runs)."""
+    __tablename__ = "begun_runs"
+
+    id = Column(Integer, primary_key=True)
+    job_id = Column(Integer, ForeignKey("scheduled_jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    began_at = Column(UTCDateTime, nullable=False)
+    due_at = Column(UTCDateTime, nullable=True)  # the fire time that it replays, None when it runs on time
+
+
 class ExecutionMode(enum.Enum):
     ASYNC = "async"
     SYNC = "sync"

@@ -42,7 +42,7 @@ IMAGE_ARCHIVE="$ROOT/sandbox/image/chronos-sandbox-image.tar.gz"
 # is killed with a message; the job's own timeout is 60 minutes. The shards run side by side, so the
 # slowest one sets the pipeline's time: keep them even. dst-fallback-customer (~14 min) is the longest
 # scenario that cannot be split. Within a shard, keep the order of sandbox/scenarios/index.mjs.
-SHARD_1="jobs-crud task-types chains triggers webhooks internal-api settings query-studio ai-agent core-hub-tasks maintenance corehub-faults corehub-outage corehub-slow dst-next-run restart-catchup stop-during-catchup upgrade-from-ga upgrade-from-pre-utc"
+SHARD_1="jobs-crud task-types chains triggers webhooks internal-api settings query-studio ai-agent core-hub-tasks maintenance corehub-faults corehub-outage corehub-slow dst-next-run restart-catchup stop-during-catchup killed-run upgrade-from-ga upgrade-from-pre-utc"
 SHARD_1_BUDGET=1800   # ~15 min
 SHARD_2="dst-fallback-customer"
 SHARD_2_BUDGET=1800   # ~14 min

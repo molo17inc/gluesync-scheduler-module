@@ -1039,16 +1039,27 @@ previous scheduled run is still in progress skips that fire, as it does
 when Chronos is not stopping.
 
 There is no time limit on the requests because cutting one off does not
-take back the command it already sent to CoreHub: the run would look as
-if it never happened, and the next start would send the command again.
+take back the command it already sent to CoreHub: Chronos would not know
+how the run ended, as when it is killed (see below).
 
 Docker kills the container when all this takes longer than its grace
-period (10 seconds by default). A scheduled run killed before its result
-is recorded counts as missed: the next start replays it within the same
-limits, so its action may be sent to CoreHub twice. For long runs, give
-the container a longer grace period (`stop_grace_period` in Compose,
-`docker stop -t`). The chained events of a run that already ended are not
-replayed.
+period (10 seconds by default). What the next start does with a scheduled
+run killed before its result is recorded depends on its task:
+
+- An enter or exit maintenance, a stop, a start without a snapshot, and a
+  start or stop of the audit do no harm when CoreHub gets them twice. The
+  run counts as missed and is replayed, within the same limits.
+- Any other task (a snapshot, a redo, a start with a snapshot, a backup, a
+  query, an AI agent run, a validation, an audit purge and so on) is not
+  sent again. The job shows the run as failed with an unknown outcome:
+  check in CoreHub whether it took place. A snapshot or a redo stops its
+  target first, so the kill can leave it stopped. The chained events of the
+  run do not take place either. A stop of the same target that was due
+  before a killed snapshot, redo or start, and still waited, is dropped.
+
+For long runs, give the container a longer grace period
+(`stop_grace_period` in Compose, `docker stop -t`). The chained events of
+a run that already ended are not replayed.
 
 A stop can also come while Chronos replays the runs it missed while it
 was down. The replay in progress ends like any other run. The ones not

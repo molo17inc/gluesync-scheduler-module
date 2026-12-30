@@ -476,6 +476,9 @@ def _load_enabled_jobs(db, engine):
         logger.warning("scheduled_jobs table does not exist yet. No jobs to load.")
         return []
 
+    from gluesync_scheduler.services.killed_runs import settle_killed_runs
+    settle_killed_runs(db)  # before the missed runs, which a killed run looks like
+
     job_ids = db.scalars(select(ScheduledJob.id).where(ScheduledJob.enabled.is_(True))).all()
     if not job_ids:
         logger.info("No enabled jobs found to load into scheduler")
