@@ -1059,17 +1059,22 @@ class CoreHubClient:
         return self._get_list(f'/pipelines/{pipeline_id}/entities-status')
 
     def get_unfinished_snapshots(self, pipeline_id: str, entity_ids: List[str]) -> Optional[List[str]]:
-        """Which of the entities have a snapshot that did not reach its end; None and CoreHubRejected as in _get_list."""
+        """Which of the entities have a snapshot that did not reach its end; None and CoreHubRejected as in _get_list.
+
+        An entity without progress is one of them: Core Hub stores it with the first page, and with the end of an empty table.
+        """
         unfinished = []
         for start in range(0, len(entity_ids), 100):  # the IDs go in the URL
+            batch = entity_ids[start:start + 100]
             progress = self.fetch_core_hub(f'/pipelines/{pipeline_id}/snapshot-status', timeout=30, raw=True,
-                                           params={'entity': entity_ids[start:start + 100]})
+                                           params={'entity': batch})
             if not isinstance(progress, dict):
                 return None
             _raise_when_rejected(progress)
             if progress.get('status') == 'error':
                 return None
-            unfinished += [e for e, targets in progress.items() if any(not t.get('isCompleted') for t in targets)]
+            unfinished += [e for e in batch
+                           if not progress.get(e) or not all(t.get('isCompleted') for t in progress[e])]
         return unfinished
 
     def start_entity(self, pipeline_id: str, entity_id: str, with_snapshot: bool = False, snapshot_write_method: str = 'UPSERT') -> bool:

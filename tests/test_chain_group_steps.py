@@ -163,11 +163,24 @@ def test_an_entity_that_stays_idle_after_its_snapshot_does_not_hold_the_chain():
     assert (errors, sent) == ([], [(0, 15)])
 
 
+@pytest.mark.parametrize("progress", [[{"isCompleted": False}], []], ids=["half-way", "before its first page"])
 @pytest.mark.parametrize("task_type", SNAPSHOT_STEPS)
-def test_a_snapshot_stopped_before_its_end_fails_the_event(task_type):
-    hub = Hub(_status("a1", "a2"), _status(idle=["a1", "a2"]), snapshot_status={"a2": [{"isCompleted": False}]})
+def test_a_snapshot_stopped_before_its_end_fails_the_event(task_type, progress):
+    hub = Hub(_status("a1", "a2"), _status(idle=["a1", "a2"]), snapshot_status={"a2": progress})
     errors, sent = _run(hub, _job(task_type), [_after()])
     assert errors[0].endswith("did not run: the snapshot of a2 stopped before its end")
+    assert sent == []
+
+
+def test_an_entity_deleted_during_its_snapshot_does_not_fail_the_event():
+    without_a2 = _answer([s for s in _status()["entities"] if s["entityId"] != "a2"])
+    errors, sent = _run(Hub(_status("a2"), without_a2, snapshot_status={"a2": []}), _job(TaskType.GROUP_START), [_after()])
+    assert (errors, len(sent)) == ([], 1)
+
+
+def test_a_timeout_shorter_than_the_wait_for_cdc_says_so():
+    errors, sent = _run(Hub(_status(idle=["a2"])), _job(TaskType.GROUP_START), [_after(timeout=30)])
+    assert "a2 not running CDC yet" in errors[0] and "up to 60 s" in errors[0]
     assert sent == []
 
 

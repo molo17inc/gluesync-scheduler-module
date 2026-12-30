@@ -151,15 +151,17 @@ export default {
       ctx.check(`no Core Hub webhook is registered after ${label}`, eventIds.length > 0 && !eventIds.some(id => hookIds.includes(id)), JSON.stringify(hookIds));
     }
 
-    // ---- a group snapshot stopped half-way fails the event after it
-    const half = await api.createJob(jobSpec('group_snapshot', { name: 'group snapshot stopped', ...group, chained_events: [next] }));
-    const fromHalf = await ctx.mark();
-    await api.runJob(half.json?.id);
-    await sleep(2000);
-    await corehub.post('/__sandbox/stop-snapshot/pl-inventory/' + slowest);
-    await sleep(10000);
-    const halfStatus = (await api.get('chain status after a stopped snapshot', `/api/jobs/${half.json?.id}/chain-status`)).json;
-    const afterHalf = await ctx.calls(fromHalf, { tag: 'chronos', only: /pl-extra\/commands\/sync\/stop/ });
-    ctx.check('a group snapshot stopped half-way fails the sync event after it', String(halfStatus?.chain_error).includes(`the snapshot of ${slowest} stopped before its end`) && afterHalf.length === 0, `chain_error=${halfStatus?.chain_error}; calls ${afterHalf.length}`);
+    // ---- a group snapshot stopped before its end, or before its first page, fails the event after it
+    for (const [when, stopAfter] of [['before its first page', 1500], ['half-way', 5000]]) {
+      const half = await api.createJob(jobSpec('group_snapshot', { name: `group snapshot stopped ${when}`, ...group, chained_events: [next] }));
+      const fromHalf = await ctx.mark();
+      await api.runJob(half.json?.id);
+      await sleep(stopAfter);
+      await corehub.post('/__sandbox/stop-snapshot/pl-inventory/' + slowest);
+      await sleep(8000);
+      const halfStatus = (await api.get('chain status after a stopped snapshot', `/api/jobs/${half.json?.id}/chain-status`)).json;
+      const afterHalf = await ctx.calls(fromHalf, { tag: 'chronos', only: /pl-extra\/commands\/sync\/stop/ });
+      ctx.check(`a group snapshot stopped ${when} fails the sync event after it`, String(halfStatus?.chain_error).includes(`the snapshot of ${slowest} stopped before its end`) && afterHalf.length === 0, `chain_error=${halfStatus?.chain_error}; calls ${afterHalf.length}`);
+    }
   },
 };

@@ -394,9 +394,11 @@ class _GroupStepWatch:
         return self._snapshots_completed() and self._cdc_settled()
 
     def _snapshots_completed(self) -> bool:
-        if not self._snapshotted:
+        # An entity deleted meanwhile has no status any more, and no snapshot to wait for.
+        snapshotted = sorted(self._snapshotted & {s["entityId"] for s in self._statuses})
+        if not snapshotted:
             return True
-        unfinished = self._client.get_unfinished_snapshots(self._step.pipeline_id, sorted(self._snapshotted))
+        unfinished = self._client.get_unfinished_snapshots(self._step.pipeline_id, snapshotted)
         if unfinished:
             raise PrecedingStepError(f"the snapshot of {', '.join(unfinished)} stopped before its end")
         return unfinished is not None
@@ -422,25 +424,16 @@ class _GroupStepWatch:
             if status.get("isMigrationActive"):
                 error = (status.get("errorState") or {}).get("message")
                 snapshotting.append(f"{status['entityId']} ({error})" if error else status["entityId"])
-        return f"still snapshotting {', '.join(snapshotting)}" if snapshotting else "not every entity runs CDC yet"
+        if snapshotting:
+            return f"still snapshotting {', '.join(snapshotting)}"
+        idle = [s["entityId"] for s in self._statuses if not s.get("isSyncActive")]
+        return f"{', '.join(idle)} not running CDC yet (an idle entity is waited for up to {_GROUP_IDLE_SECONDS:.0f} s)"
 
 
 def _follows_group_step(webhook: Dict[str, Any]) -> bool:
     """Whether an older release registered this webhook for a sync event after a group step."""
     return str(webhook.get("id", "")).startswith(_CHRONOS_WEBHOOK_PREFIX) and any(
         str(event).startswith("GROUP_") for event in webhook.get("enabledEvents") or [])
-
-
-def _describe_snapshots(statuses: Optional[List[Dict[str, Any]]]) -> str:
-    """What a group step that did not end in time was last seen doing."""
-    if statuses is None:
-        return "Core Hub's entity status could not be read"
-    entities = []
-    for status in statuses:
-        if status.get("isMigrationActive"):
-            error = (status.get("errorState") or {}).get("message")
-            entities.append(f"{status['entityId']} ({error})" if error else status["entityId"])
-    return f"still snapshotting {', '.join(entities)}" if entities else "its entities are not running yet"
 
 
 # ---------------------------------------------------------------------------

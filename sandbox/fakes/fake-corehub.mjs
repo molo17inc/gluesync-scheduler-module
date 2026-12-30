@@ -288,12 +288,12 @@ const selectEntities = (p, q) => {
   return p.entities;
 };
 
-const snapshotTimers = new WeakMap(); // entity -> its running snapshot
+const snapshotTimers = new WeakMap(); // entity -> the first page and the end of its running snapshot
 
 // Stops what the entity is doing; true when it was doing something.
 const halt = e => {
   if (!e.active && !e.migrating) return false;
-  clearTimeout(snapshotTimers.get(e));
+  snapshotTimers.get(e)?.forEach(clearTimeout);
   e.active = false;
   e.migrating = false;
   return true;
@@ -310,7 +310,8 @@ const syncCommand = (p, action, q, tag) => {
   const report = (event, e) => emit(event, { pipelineId: p.id, entityId: e.id, groupId: e.groupId, tag });
   const snapshot = (e, thenSync) => {
     e.migrating = true;
-    e.snapshotted = false;
+    e.snapshotted = undefined; // no progress until the first page is stored
+    const firstPage = setTimeout(() => { e.snapshotted = false; }, e.snapshotMs / 2);
     e.active = thenSync;
     const timer = setTimeout(() => {
       e.migrating = false;
@@ -323,7 +324,7 @@ const syncCommand = (p, action, q, tag) => {
         report('ENTITY_CDC_STARTED', e);
       }, e.resumeMs);
     }, e.snapshotMs);
-    snapshotTimers.set(e, timer);
+    snapshotTimers.set(e, [firstPage, timer]);
   };
   if (verb === 'redo' && targets.length && targets.every(e => e.active || e.migrating)) {
     return json(409, { message: `Re-sync skipped: ${targets.map(e => e.id).join(', ')} are still running. Stop them first, then run the re-sync again.` });
