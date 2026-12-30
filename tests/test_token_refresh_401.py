@@ -24,6 +24,7 @@ def clean_sdk_and_client():
     GluesyncSDKClient._token = None
     GluesyncSDKClient._client = None
     GluesyncSDKClient._relogin_failed = False
+    GluesyncSDKClient._shut_down = False
     
     CoreHubClient._instance = None
     CoreHubClient._discovered_url = "http://localhost:1717"
@@ -402,6 +403,44 @@ async def test_client_discarded_during_discovery_does_not_stay_connected(
         assert sdk._client is second
         assert second.is_connected
         assert sdk.token == "fresh_token"
+
+
+@pytest.mark.asyncio
+async def test_replaced_login_waits_while_a_newer_one_disconnects(clean_sdk_and_client, corehub_env):
+    """Between two clients there is none for a moment: the token is still on its way."""
+    sdk = GluesyncSDKClient.get_instance()
+    first = DiscoveringSdkClient(sdk)
+    second = FakeSdkClient(sdk, token="second_token")
+    third = FakeSdkClient(sdk, token="third_token")
+    disconnecting = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def slow_disconnect():
+        disconnecting.set()
+        await disconnected.wait()
+        second.is_connected = False
+
+    second.disconnect = slow_disconnect
+
+    with patch(
+        'gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient',
+        side_effect=[first, second, third],
+    ):
+        replaced = asyncio.create_task(sdk.initialize())
+        await first.discovering.wait()
+        await sdk.initialize(force_reconnect=True)
+        newest = asyncio.create_task(sdk.initialize(force_reconnect=True))
+        await disconnecting.wait()
+        first.discovered.set()
+        # Let the replaced login run until it waits for the token.
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not replaced.done()
+
+        disconnected.set()
+        await asyncio.wait_for(asyncio.gather(replaced, newest), 5)
+
+    assert sdk.token == "third_token"
 
 
 @pytest.mark.asyncio

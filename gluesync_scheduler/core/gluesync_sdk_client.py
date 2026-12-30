@@ -93,6 +93,8 @@ class GluesyncSDKClient:
     _initializing = False
     # A forced re-login gave up: the old client is gone, so only a new login brings the link back.
     _relogin_failed = False
+    # shutdown() ran and no login started since.
+    _shut_down = False
     # The event loop the SDK lives on (the app's main loop): its WebSocket and ping task run there.
     _home_loop = None
     
@@ -172,6 +174,7 @@ class GluesyncSDKClient:
                 so a fresh login handshake is performed. This is used by the 401
                 retry path in CoreHubClient to recover from stale/invalidated tokens.
         """
+        self._shut_down = False
         if not force_reconnect and (self._home_loop is None or self._home_loop.is_closed()):
             self._home_loop = asyncio.get_running_loop()
         if force_reconnect:
@@ -414,9 +417,9 @@ class GluesyncSDKClient:
             logger.info("Starting UDP discovery to find CoreHub...")
         await client.connect()
         if client.host:
-            logger.info(f"UDP discovery successful! Found CoreHub at {client.host}:{client.port}")
+            logger.info("UDP discovery successful! Found CoreHub at %s:%s", client.host, client.port)
             corehub_url = self._build_corehub_url(client.host, client.port)
-            logger.info(f"Updated CoreHub URL to {corehub_url}")
+            logger.info("Updated CoreHub URL to %s", corehub_url)
         else:
             raise GluesyncConnectionError("UDP discovery did not find a CoreHub")
 
@@ -430,8 +433,7 @@ class GluesyncSDKClient:
         token_check_interval = 0.5
         total_wait = 0
 
-        # No client at all: shut down, no token will come
-        while total_wait < connection_timeout and not self._token and self._client is not None:
+        while total_wait < connection_timeout and not self._token and not self._shut_down:
             await asyncio.sleep(token_check_interval)
             total_wait += token_check_interval
             logger.debug(f"Waiting for token... ({total_wait}s/{connection_timeout}s)")
@@ -448,6 +450,7 @@ class GluesyncSDKClient:
     
     async def shutdown(self):
         """Shutdown the Gluesync client"""
+        self._shut_down = True
         await self._discard_client()
     
     async def _on_connected(self, token):
