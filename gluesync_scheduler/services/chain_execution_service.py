@@ -72,6 +72,7 @@ from sqlalchemy.orm import Session
 
 from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
+from gluesync_scheduler.models.redo import REDO_TASK_TYPES, redo_http_timeout_seconds
 
 from gluesync_scheduler.models.models import ChainedJobEvent, ExecutionMode, ScheduledJob, TaskType, query_read_only_of, query_studio_http_payload
 from gluesync_scheduler.models.ai_agent_run import (
@@ -1057,6 +1058,8 @@ class ChainExecutionService:
                     timeout,
                     validation_http_timeout_seconds(len(_parse_json_list(event.entity_ids))),
                 )
+            if event.task_type in REDO_TASK_TYPES:
+                timeout = redo_http_timeout_seconds(_parse_json_list(event.entity_ids), _parse_json_list(event.group_ids))
             if event.task_type == TaskType.BRAIN_REINDEX:
                 from gluesync_scheduler.models.brain_reindex import (
                     brain_reindex_http_timeout_seconds,

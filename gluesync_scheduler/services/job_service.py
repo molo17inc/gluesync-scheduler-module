@@ -67,6 +67,7 @@ from gluesync_scheduler.models.transactions_audit import (
 from gluesync_scheduler.models.schemas import JobCreate, JobUpdate, Job, ScheduleConfig, ChainedEventResponse
 from gluesync_scheduler.services.scheduler_service import scheduler_service
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
+from gluesync_scheduler.models.redo import REDO_TASK_TYPES, redo_http_timeout_seconds
 from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone, next_cron_fire
 
 logger = logging.getLogger(__name__)
@@ -1468,6 +1469,8 @@ class JobService:
                         internal_http_timeout,
                         validation_http_timeout_seconds(len(entity_ids)),
                     )
+                if job.task_type in REDO_TASK_TYPES:
+                    internal_http_timeout = redo_http_timeout_seconds(entity_ids, group_ids)
                 if job.task_type == TaskType.PIPELINE_AUDIT_PURGE:
                     internal_http_timeout = max(internal_http_timeout, purge_http_timeout_seconds())
                 if job.task_type == TaskType.BRAIN_REINDEX:

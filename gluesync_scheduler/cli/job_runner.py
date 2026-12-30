@@ -46,6 +46,7 @@ from gluesync_scheduler import dr_guard
 dr_guard.activate(wait=False)
 
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
+from gluesync_scheduler.models.redo import REDO_TASK_TYPES, redo_http_timeout_seconds
 from gluesync_scheduler.db.database import get_db, engine, Base
 from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.models.models import ScheduledJob, TaskType, payload_for_logs
@@ -308,6 +309,8 @@ def _payload_for_job(job: ScheduledJob, entity_ids: list, group_ids: list) -> tu
         )
         json_data = entity_validation_http_payload(job, entity_ids)
         request_timeout = max(request_timeout, validation_http_timeout_seconds(len(entity_ids)))
+    if job.task_type in REDO_TASK_TYPES:
+        request_timeout = redo_http_timeout_seconds(entity_ids, group_ids)
     if job.task_type == TaskType.BRAIN_REINDEX:
         from gluesync_scheduler.models.brain_reindex import brain_reindex_http_timeout_seconds
         request_timeout = max(request_timeout, brain_reindex_http_timeout_seconds())

@@ -175,10 +175,10 @@ Configure the application using environment variables:
 | `CHRONOS_SDK_TOKEN_REFRESH_ON_401`      | Whether to automatically refresh the SDK token on 401 Unauthorized and retry outbound CoreHub calls exactly once                                                                                     | `True`                     |
 | `CHRONOS_COREHUB_TIMEOUT`               | Seconds Chronos waits for Core Hub to answer a request that sets no timeout of its own (pipeline commands)                                                                                           | `300`                      |
 | `CHRONOS_COREHUB_RETRIES`               | How many times a command Core Hub answered with 502 or 503 is sent again (after 1 s, 2 s, ...)                                                                                                       | `2`                        |
-| `SCHEDULER_INTERNAL_HTTP_TIMEOUT`       | Seconds a job waits for Chronos's own internal route; keep it above `CHRONOS_COREHUB_TIMEOUT`                                                                                                        | `900`                      |
+| `SCHEDULER_INTERNAL_HTTP_TIMEOUT`       | Seconds a job waits for Chronos's own internal route; keep it above `CHRONOS_COREHUB_TIMEOUT`. A redo waits `CHRONOS_REDO_PAUSE_TIMEOUT` longer for each entity or group                                                                                                        | `900`                      |
 | `CHRONOS_INTERNAL_TOKEN`                | Token on Chronos's calls to its internal `/api/pipelines/*` API; unset: generated in `<DATA_DIR>/.internal-token`                                                                                    | `_(generated)_`            |
-| `CHRONOS_REDO_PAUSE_TIMEOUT`            | Maximum seconds to wait for entities to leave the Active state (Hold, Error, or Warning accepted) before issuing a redo command. See [Pause before redo](#pause-before-redo).                        | `60`                       |
-| `CHRONOS_REDO_POLL_INTERVAL`            | Seconds between CoreHub `entities-status` checks while polling for entities to leave the Active state (Hold, Error, or Warning accepted) before a redo. See [Pause before redo](#pause-before-redo). | `5`                        |
+| `CHRONOS_REDO_PAUSE_TIMEOUT`            | Maximum seconds, from the stop, to read the entities and wait for them to leave the Active state (Hold, Error, or Warning accepted) before issuing a redo command. See [Pause before redo](#pause-before-redo).                        | `60`                       |
+| `CHRONOS_REDO_POLL_INTERVAL`            | Seconds between CoreHub reads (the entity list until it answers, then `entities-status`) while polling for entities to leave the Active state (Hold, Error, or Warning accepted) before a redo. See [Pause before redo](#pause-before-redo). | `5`                        |
 | `CHRONOS_HEALTH_CHECK_ENABLED`          | Whether the periodic CoreHub connection health check is enabled. See [Connection health check](#connection-health-check).                                                                            | `true`                     |
 | `CHRONOS_HEALTH_CHECK_INTERVAL_SECONDS` | Seconds between CoreHub health check calls (`GET /authentication/me`). See [Connection health check](#connection-health-check).                                                                      | `300`                      |
 | `CHRONOS_HEALTH_CHECK_TIMEOUT_SECONDS`  | HTTP timeout in seconds for each health check call.                                                                                                                                                  | `10`                       |
@@ -939,8 +939,8 @@ The polling behavior is configurable through two environment variables:
 
 | Variable                     | Default | Description                                                                                 |
 | ---------------------------- | ------- | ------------------------------------------------------------------------------------------- |
-| `CHRONOS_REDO_PAUSE_TIMEOUT` | `60`    | Maximum seconds to wait for all target entities to leave the Active state before giving up. |
-| `CHRONOS_REDO_POLL_INTERVAL` | `5`     | Seconds between status checks while polling.                                                |
+| `CHRONOS_REDO_PAUSE_TIMEOUT` | `60`    | Maximum seconds, from the stop, to read the target entities and wait for all of them to leave the Active state before giving up. |
+| `CHRONOS_REDO_POLL_INTERVAL` | `5`     | Seconds between reads of the entity list or of the status while polling. |
 
 ### Connection health check
 
