@@ -17,7 +17,7 @@ def _time_then_expire(*initial, expired=10.0):
     return _now
 
 
-from gluesync_scheduler.core.play_pause import CoreHubClient
+from gluesync_scheduler.core.play_pause import CoreHubClient, recent_core_hub_error
 
 
 HOLD = {"entityId": "e1", "isSyncActive": False, "isMigrationActive": False, "errorState": None}
@@ -127,50 +127,26 @@ def test_entity_status_id(client, entry, expected):
     assert client._entity_status_id(entry) == expected
 
 
-def test_get_pipeline_entities_status_list(client):
-    with patch.object(client, "fetch_core_hub", return_value=[HOLD]):
-        assert client.get_pipeline_entities_status("p1") == [HOLD]
-
-
-def test_get_pipeline_entities_status_wrapped_keys(client):
-    with patch.object(client, "fetch_core_hub", return_value={"entities": [HOLD]}):
-        assert client.get_pipeline_entities_status("p1") == [HOLD]
-    with patch.object(client, "fetch_core_hub", return_value={"statuses": [HOLD]}):
-        assert client.get_pipeline_entities_status("p1") == [HOLD]
-
-
-def test_get_pipeline_entities_status_empty_on_failure(client):
-    with patch.object(client, "fetch_core_hub", return_value=None):
-        assert client.get_pipeline_entities_status("p1") == []
-
-
 def test_wait_for_entities_settled_empty_ids(client):
     assert client._wait_for_entities_settled("p1", []) is True
 
 
 def test_wait_for_entities_settled_already_hold(client):
-    with patch.object(client, "get_pipeline_entities_status", return_value=[HOLD]):
+    with patch.object(client, "read_entity_statuses", return_value=[HOLD]):
         assert client._wait_for_entities_settled("p1", ["e1"], timeout=1, poll_interval=0) is True
 
 
 def test_wait_for_entities_settled_polls_then_hold(client):
     with patch.object(
         client,
-        "get_pipeline_entities_status",
+        "read_entity_statuses",
         side_effect=[[ACTIVE], [HOLD]],
     ), patch("gluesync_scheduler.core.play_pause.time.sleep"):
         assert client._wait_for_entities_settled("p1", ["e1"], timeout=5, poll_interval=0) is True
 
 
 def test_wait_for_entities_settled_times_out(client):
-    with patch.object(client, "get_pipeline_entities_status", return_value=[ACTIVE]), patch(
-        "gluesync_scheduler.core.play_pause.time.sleep"
-    ), patch("gluesync_scheduler.core.play_pause.time.time", side_effect=_time_then_expire(0, 0.1, 10)):
-        assert client._wait_for_entities_settled("p1", ["e1"], timeout=1, poll_interval=0) is False
-
-
-def test_wait_for_entities_settled_missing_entity_is_pending(client):
-    with patch.object(client, "get_pipeline_entities_status", return_value=[]), patch(
+    with patch.object(client, "read_entity_statuses", return_value=[ACTIVE]), patch(
         "gluesync_scheduler.core.play_pause.time.sleep"
     ), patch("gluesync_scheduler.core.play_pause.time.time", side_effect=_time_then_expire(0, 0.1, 10)):
         assert client._wait_for_entities_settled("p1", ["e1"], timeout=1, poll_interval=0) is False
@@ -217,103 +193,12 @@ def test_redo_pipeline_aborts_when_pause_fails(client):
         fetch.assert_not_called()
 
 
-def test_redo_pipeline_aborts_when_hold_times_out(client):
-    with patch.object(client, "stop_pipeline", return_value=True), patch.object(
-        client, "get_pipeline_entities", return_value=[{"id": "e1"}]
-    ), patch.object(client, "_wait_for_entities_settled", return_value=False), patch.object(
-        client, "fetch_core_hub"
-    ) as fetch:
-        assert client.redo_pipeline("p1") is False
-        fetch.assert_not_called()
-
-
-def test_redo_pipeline_proceeds_when_entity_ids_unresolved(client):
-    with patch.object(client, "stop_pipeline", return_value=True), patch.object(
-        client, "get_pipeline_entities", return_value=[]
-    ), patch.object(
-        client, "fetch_core_hub", return_value={"status": "success"}
-    ) as fetch:
-        assert client.redo_pipeline("p1", with_snapshot=True) is True
-        assert fetch.call_args[0][0] == "/pipelines/p1/commands/sync/redo"
-        assert fetch.call_args[1]["params"]["withSnapshot"] == "true"
-
-
 def test_redo_group_aborts_when_pause_fails(client):
     with patch.object(client, "stop_group", return_value=False), patch.object(
         client, "fetch_core_hub"
     ) as fetch:
         assert client.redo_group("p1", "g1") is False
         fetch.assert_not_called()
-
-
-def test_redo_group_posts_redo_group_after_hold(client):
-    with patch.object(client, "stop_group", return_value=True), patch.object(
-        client, "_get_group_entity_ids", return_value=["e1"]
-    ), patch.object(client, "_wait_for_entities_settled", return_value=True), patch.object(
-        client, "fetch_core_hub", return_value={"status": "success"}
-    ) as fetch:
-        assert client.redo_group("p1", "g1", with_snapshot=True) is True
-        assert fetch.call_args[0][0] == "/pipelines/p1/commands/sync/redo-group"
-        assert fetch.call_args[1]["params"]["groupId"] == "g1"
-        assert fetch.call_args[1]["params"]["withSnapshot"] == "true"
-
-
-def test_get_group_entity_ids_filters_by_group(client):
-    entities = [
-        {"id": "e1", "groupId": "g1"},
-        {"entityId": "e2", "groupId": "g2"},
-        {"id": "e3", "groupId": "g1"},
-    ]
-    with patch.object(client, "fetch_core_hub", return_value=entities):
-        assert client._get_group_entity_ids("p1", "g1") == ["e1", "e3"]
-
-def test_get_pipeline_entities_status_data_and_items(client):
-    with patch.object(client, "fetch_core_hub", return_value={"data": [HOLD]}):
-        assert client.get_pipeline_entities_status("p1") == [HOLD]
-    with patch.object(client, "fetch_core_hub", return_value={"items": [HOLD]}):
-        assert client.get_pipeline_entities_status("p1") == [HOLD]
-
-
-def test_get_pipeline_entities_status_bare_dict(client):
-    payload = {"entityId": "e1", "isSyncActive": False}
-    with patch.object(client, "fetch_core_hub", return_value=payload):
-        assert client.get_pipeline_entities_status("p1") == [payload]
-
-
-def test_redo_pipeline_posts_redo_after_hold(client):
-    with patch.object(client, "stop_pipeline", return_value=True), patch.object(
-        client, "get_pipeline_entities", return_value=[{"id": "e1"}]
-    ), patch.object(client, "_wait_for_entities_settled", return_value=True), patch.object(
-        client, "fetch_core_hub", return_value={"status": "success"}
-    ) as fetch:
-        assert client.redo_pipeline("p1", with_snapshot=True) is True
-        assert fetch.call_args[0][0] == "/pipelines/p1/commands/sync/redo"
-        assert fetch.call_args[1]["params"]["withSnapshot"] == "true"
-
-
-def test_redo_group_aborts_when_hold_times_out(client):
-    with patch.object(client, "stop_group", return_value=True), patch.object(
-        client, "_get_group_entity_ids", return_value=["e1"]
-    ), patch.object(client, "_wait_for_entities_settled", return_value=False), patch.object(
-        client, "fetch_core_hub"
-    ) as fetch:
-        assert client.redo_group("p1", "g1") is False
-        fetch.assert_not_called()
-
-
-def test_redo_group_proceeds_when_entity_ids_unresolved(client):
-    with patch.object(client, "stop_group", return_value=True), patch.object(
-        client, "_get_group_entity_ids", return_value=[]
-    ), patch.object(
-        client, "fetch_core_hub", return_value={"status": "success"}
-    ) as fetch:
-        assert client.redo_group("p1", "g1", with_snapshot=True) is True
-        assert fetch.call_args[0][0] == "/pipelines/p1/commands/sync/redo-group"
-
-
-def test_get_group_entity_ids_empty_on_failure(client):
-    with patch.object(client, "fetch_core_hub", return_value=None):
-        assert client._get_group_entity_ids("p1", "g1") == []
 
 
 def test_build_success_response_preserves_json_list():
@@ -344,25 +229,128 @@ def test_build_success_response_preserves_wrapped_list_keys():
     assert out["name"] == "p1"
 
 
-def test_get_pipeline_entities_status_unwraps_sanitized_success_dict(client):
-    # Production fetch_core_hub shape after preserving list keys.
-    payload = {"status": "success", "status_code": 200, "entities": [HOLD]}
-    with patch.object(client, "fetch_core_hub", return_value=payload):
-        assert client.get_pipeline_entities_status("p1") == [HOLD]
+def test_pending_settled_ids_ignores_a_never_started_entity(client):
+    # Core Hub lists only the entities that were started at least once.
+    active = {**ACTIVE, "entityId": "a1"}
+    assert client._pending_settled_ids([HOLD, active], {"e1", "a1", "never-started"}) == {"a1"}
 
 
-def test_pending_settled_ids_missing_or_active(client):
-    hold = {"entityId": "h1", "isSyncActive": False, "isMigrationActive": False, "errorState": None}
-    active = {"entityId": "a1", "isSyncActive": True, "isMigrationActive": False, "errorState": None}
-    pending = client._pending_settled_ids([hold, active], {"h1", "a1", "missing"})
-    assert pending == {"a1", "missing"}
+# --- redo_group and redo_pipeline against the answers of a real Core Hub ---
+
+ENTITIES = [("e1", "g1"), ("n1", "g1"), ("e2", "g2")]  # n1 was never started: it has no status
+SUMMARY = [{"entityId": e, "entityName": e, "groupId": g} for e, g in ENTITIES]
+FULL_LIST = [{"entity": entity} for entity in SUMMARY]
 
 
-def test_get_group_entity_ids_unwraps_sanitized_success_dict(client):
-    payload = {
-        "status": "success",
-        "status_code": 200,
-        "entities": [{"id": "e1", "groupId": "g1"}, {"id": "e2", "groupId": "g2"}],
-    }
-    with patch.object(client, "fetch_core_hub", return_value=payload):
-        assert client._get_group_entity_ids("p1", "g1") == ["e1"]
+def _status(entity_id, active=False):
+    return {"entityId": entity_id, "isSyncActive": active, "isMigrationActive": False, "errorState": None}
+
+
+def _ok(entries):
+    return {"status": "success", "status_code": 200, "entities": entries}
+
+
+def _refused(code):
+    return {"status": "error", "status_code": code, "error": "request_failed", "message": '{"message": "refused"}'}
+
+
+class Hub:
+    """Answers each GET route with its answers in order (the last one repeats) and accepts every command.
+
+    A route without answers is a 404, as /config/entities is on every Core Hub.
+    """
+
+    def __init__(self, **routes):
+        self.routes = {name.replace("_", "-"): list(answers) for name, answers in routes.items()}
+        self.calls = []
+
+    def fetch(self, path, method="GET", **_kwargs):
+        name = path.removeprefix("/pipelines/p1/").removeprefix("commands/sync/")
+        self.calls.append(name)
+        if method == "POST":
+            return {"status": "success", "status_code": 202}
+        answers = self.routes.get(name)
+        if not answers:
+            return _refused(404)
+        return answers.pop(0) if len(answers) > 1 else answers[0]
+
+
+REDOS = [
+    pytest.param("redo_group", ("p1", "g1"), "stop-group", "redo-group", id="group"),
+    pytest.param("redo_pipeline", ("p1",), "stop", "redo", id="pipeline"),
+]
+
+
+def _redo(client, hub, method, args):
+    """Runs the redo on a clock that only sleeping moves, one second per poll."""
+    clock = [1000.0]
+
+    def sleep(_seconds):
+        clock[0] += 1
+
+    with patch.object(client, "fetch_core_hub", side_effect=hub.fetch), patch(
+        "gluesync_scheduler.core.play_pause.time.sleep", side_effect=sleep
+    ), patch("gluesync_scheduler.core.play_pause.time.time", side_effect=lambda: clock[0]):
+        return getattr(client, method)(*args, with_snapshot=True)
+
+
+@pytest.mark.parametrize("method,args,stop,redo", REDOS)
+def test_redo_waits_until_the_entities_are_paused(client, method, args, stop, redo):
+    hub = Hub(entities_summary=[_ok(SUMMARY)],
+              entities_status=[_ok([_status("e1", active=True), _status("e2")]), _ok([_status("e1"), _status("e2")])])
+    assert _redo(client, hub, method, args) is True
+    assert hub.calls == [stop, "entities-summary", "entities-status", "entities-status", redo]
+
+
+@pytest.mark.parametrize("method,args,stop,redo", REDOS)
+def test_redo_is_not_sent_while_an_entity_stays_active(client, method, args, stop, redo):
+    hub = Hub(entities_summary=[_ok(SUMMARY)], entities_status=[_ok([_status("e1", active=True)])])
+    assert _redo(client, hub, method, args) is False
+    assert redo not in hub.calls
+    assert recent_core_hub_error("p1", 0) == "Entities still active 2 s after the stop: e1"
+
+
+@pytest.mark.parametrize("method,args,stop,redo", REDOS)
+def test_redo_reads_the_full_list_of_an_older_core_hub(client, method, args, stop, redo):
+    hub = Hub(entities=[_ok(FULL_LIST)],
+              entities_status=[_ok([_status("e1", active=True)]), _ok([_status("e1")])])
+    assert _redo(client, hub, method, args) is True
+    assert hub.calls == [stop, "entities-summary", "entities", "entities-status", "entities-status", redo]
+
+
+@pytest.mark.parametrize("method,args,stop,redo", REDOS)
+def test_redo_does_not_take_a_failed_status_read_for_paused(client, method, args, stop, redo):
+    hub = Hub(entities_summary=[_ok(SUMMARY)], entities_status=[_refused(500), _refused(403), None, _ok([_status("e1")])])
+    with patch.dict(os.environ, {"CHRONOS_REDO_PAUSE_TIMEOUT": "10"}):
+        assert _redo(client, hub, method, args) is True
+    assert hub.calls == [stop, "entities-summary"] + ["entities-status"] * 4 + [redo]
+
+
+@pytest.mark.parametrize("method,args,stop,redo", REDOS)
+def test_redo_goes_on_when_core_hub_has_no_entity_status(client, method, args, stop, redo):
+    # Core Hub before 2.2.9.
+    hub = Hub(entities=[_ok(FULL_LIST)])
+    assert _redo(client, hub, method, args) is True
+    assert hub.calls == [stop, "entities-summary", "entities", "entities-status", redo]
+
+
+@pytest.mark.parametrize("answer", [_refused(500), _refused(403), None, _ok([])])
+@pytest.mark.parametrize("method,args,stop,redo", REDOS)
+def test_redo_goes_on_when_the_entities_are_unknown(client, method, args, stop, redo, answer):
+    hub = Hub(entities_summary=[answer])
+    assert _redo(client, hub, method, args) is True
+    assert hub.calls == [stop, "entities-summary", redo]
+
+
+def test_redo_group_ignores_the_entities_of_other_groups(client):
+    hub = Hub(entities_summary=[_ok(SUMMARY)], entities_status=[_ok([_status("e1"), _status("e2", active=True)])])
+    assert _redo(client, hub, "redo_group", ("p1", "g1")) is True
+
+
+@pytest.mark.parametrize("value", ["core-hub", "http://core-hub", "http://core-hub:1717"])
+def test_client_completes_the_core_hub_address(monkeypatch, value):
+    monkeypatch.setenv("GLUESYNC_HOST", value)
+    monkeypatch.setenv("SSL_ENABLED", "false")
+    monkeypatch.setattr(CoreHubClient, "_instance", None)
+    monkeypatch.setattr(CoreHubClient, "_discovered_url", None)
+    assert CoreHubClient().base_url == "http://core-hub:1717"

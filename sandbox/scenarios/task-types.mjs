@@ -83,15 +83,14 @@ const table = [
     expect: [cmd('stop', `entity=${E1}`), `GET /pipelines/${P}/entities-status`, cmd('redo', `entity=${E1}`, 'withSnapshot=true', UPSERT)],
   },
   {
-    // Neither redo below finds the entities in Core Hub's answer (404 for the group one), so neither polls their status.
     type: 'pipeline_redo',
     spec: {},
-    expect: [cmd('stop'), `GET /pipelines/${P}/entities`, cmd('redo', 'withSnapshot=true', UPSERT)],
+    expect: [cmd('stop'), `GET /pipelines/${P}/entities-summary`, `GET /pipelines/${P}/entities-status`, cmd('redo', 'withSnapshot=true', UPSERT)],
   },
   {
     type: 'group_redo',
     spec: { group_ids: ['grp-a'] },
-    expect: [cmd('stop-group', 'groupId=grp-a'), `GET /pipelines/${P}/config/entities`, cmd('redo-group', 'groupId=grp-a', 'withSnapshot=false', UPSERT)],
+    expect: [cmd('stop-group', 'groupId=grp-a'), `GET /pipelines/${P}/entities-summary`, `GET /pipelines/${P}/entities-status`, cmd('redo-group', 'groupId=grp-a', 'withSnapshot=false', UPSERT)],
   },
   {
     type: 'pipeline_enter_maintenance',

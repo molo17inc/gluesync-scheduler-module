@@ -925,7 +925,7 @@ resolution.
 
 All redo operations (`entity_redo`, `pipeline_redo`, `group_redo`) now pause their target objects **before** sending the redo command to CoreHub, so the target is fully stopped before the redo is applied. Instead of waiting a fixed number of seconds, Chronos polls CoreHub for the runtime status of the affected entities and only proceeds once every target entity is no longer **Active** — i.e. it reports either **Hold** (paused), **Error**, or **Warning**. Those states are acceptable to move forward with the redo; only an entity that is still **Active** (syncing or snapshotting, with no error/warning) keeps the poller waiting.
 
-The polling uses CoreHub's `GET /pipelines/{pipeline_id}/entities-status` endpoint, which returns the same runtime status the MPP UI uses to render Active / Hold / Error / Warning. An entity is considered settled (ready to proceed) when it reports Hold, Error, or Warning. Hub !2219 puts Warning on `errorState.severity` (`WARNING` vs `ERROR`). Warning and Error remain settled even if `isSyncActive` / `isMigrationActive` are still true — an entity can keep running while Warning, same as Error.
+For a pipeline or a group, the entities come from `GET /pipelines/{pipeline_id}/entities-summary` (from `/entities` before CoreHub 2.3.3.1). The polling uses CoreHub's `GET /pipelines/{pipeline_id}/entities-status` endpoint, which returns the same runtime status the MPP UI uses to render Active / Hold / Error / Warning. An entity is considered settled (ready to proceed) when it reports Hold, Error, or Warning. Hub !2219 puts Warning on `errorState.severity` (`WARNING` vs `ERROR`). Warning and Error remain settled even if `isSyncActive` / `isMigrationActive` are still true — an entity can keep running while Warning, same as Error.
 
 | Redo operation  | Pause target                                   | What is polled                                                               |
 | --------------- | ---------------------------------------------- | ---------------------------------------------------------------------------- |
@@ -933,7 +933,7 @@ The polling uses CoreHub's `GET /pipelines/{pipeline_id}/entities-status` endpoi
 | `pipeline_redo` | The whole pipeline (`stop`)                    | All entities in the pipeline leaving Active (Hold, Error, or Warning)        |
 | `group_redo`    | The group (`stop-group`)                       | All entities belonging to the group leaving Active (Hold, Error, or Warning) |
 
-If the pause call itself fails, the redo is aborted. If polling times out before every target entity leaves the Active state, the redo is also aborted and an error is logged. When the affected entity IDs cannot be resolved (for example the config endpoint returns nothing), Chronos proceeds with the redo and logs a warning rather than blocking indefinitely.
+If the pause call itself fails, the redo is aborted. If polling times out before every target entity leaves the Active state, the redo is also aborted and an error is logged. The job error then names the entities still active. A status read that fails is tried again until the timeout. An entity that was never started has no status in CoreHub and is not waited for. When the affected entity IDs cannot be read, or CoreHub is older than 2.2.9 and has no `entities-status`, Chronos proceeds with the redo and logs a warning rather than blocking indefinitely.
 
 The polling behavior is configurable through two environment variables:
 

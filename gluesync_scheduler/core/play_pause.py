@@ -40,8 +40,8 @@ import uuid
 
 from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
+from gluesync_scheduler.core.url_utils import normalize_corehub_host
 from gluesync_scheduler.models.entity_validation import VALIDATION_MODE_FULL
-from gluesync_scheduler.services.group_service import group_service
 
 
 _SUCCESS_JSON_FIELDS = ("id", "name", "message")
@@ -104,7 +104,7 @@ def _build_success_response(response):
 
     safe = {"status": "success", "status_code": response.status_code}
     if isinstance(json_data, list):
-        # Preserve list payloads (entities-status, config/entities). Command
+        # Preserve list payloads (entities-status, entities-summary). Command
         # callers still get status/status_code; GET unwrap code reads entities.
         safe["entities"] = json_data
         return safe
@@ -150,9 +150,12 @@ def _remember_hub_error(url: str, status_code: int, reason: str) -> None:
     match = _PIPELINE_IN_PATH.search(urlparse(url).path or "")
     if not match:
         return
-    text = f"Core Hub answered {status_code}: {str(reason).strip()[:300]}"
+    _remember_pipeline_error(match.group(1), f"Core Hub answered {status_code}: {str(reason).strip()[:300]}")
+
+
+def _remember_pipeline_error(pipeline_id: str, text: str) -> None:
     with _recent_hub_errors_lock:
-        _recent_hub_errors[match.group(1)] = (time.time(), text)
+        _recent_hub_errors[pipeline_id] = (time.time(), text)
 
 
 def recent_core_hub_error(pipeline_id: Optional[str], since: float) -> Optional[str]:
@@ -337,12 +340,9 @@ class CoreHubClient:
         # Priority 1: Use the URL from settings
         gluesync_host = os.getenv('GLUESYNC_HOST', '')
         if gluesync_host:
-            self.base_url = gluesync_host
-            # Ensure the URL has the correct protocol based on SSL settings
             ssl_enabled = os.getenv('SSL_ENABLED', 'False').lower() in ('true', '1', 't')
-            if not self.base_url.startswith(('http://', 'https://')):
-                protocol = 'https' if ssl_enabled else 'http'
-                self.base_url = f"{protocol}://{self.base_url}"
+            # Adds the scheme and the port when the value leaves them out
+            self.base_url = normalize_corehub_host(gluesync_host, ssl_enabled)[2] or gluesync_host
             # Store in class variable for future use
             CoreHubClient._discovered_url = self.base_url
             logger.info(f"Using CoreHub URL from settings: {self.base_url}")
@@ -828,29 +828,6 @@ class CoreHubClient:
             return response
         return None
 
-    def get_pipeline_entities_status(self, pipeline_id: str) -> List[Dict[str, Any]]:
-        """Get the real-time runtime status of every entity in a pipeline.
-
-        Calls the CoreHub ``GET /pipelines/{pipeline_id}/entities-status`` endpoint,
-        which returns the same status data the MPP UI uses to render Active / Hold /
-        Error / Warning. Each entry carries ``isSyncActive``, ``isMigrationActive``,
-        ``isBusy`` and ``errorState`` flags.
-
-        Returns:
-            A list of entity status dicts, or an empty list if the request failed.
-        """
-        response = self.fetch_core_hub(f'/pipelines/{pipeline_id}/entities-status')
-        if not response:
-            return []
-        if isinstance(response, list):
-            return response
-        if isinstance(response, dict):
-            for key in ('entities', 'statuses', 'data', 'items'):
-                if isinstance(response.get(key), list):
-                    return response[key]
-            return [response]
-        return []
-
     @staticmethod
     def _entity_status_id(entry: Dict[str, Any]) -> Optional[str]:
         """Best-effort extraction of the entity identifier from a status entry."""
@@ -919,7 +896,10 @@ class CoreHubClient:
         return True
 
     def _pending_settled_ids(self, statuses, target_ids):
-        """Return target IDs that are missing or still Active (not yet settled)."""
+        """Return target IDs that are still Active (not yet settled).
+
+        An entity without a status is settled: Core Hub lists only the ones started at least once.
+        """
         status_by_id = {}
         for entry in statuses:
             eid = self._entity_status_id(entry)
@@ -928,7 +908,7 @@ class CoreHubClient:
         pending = set()
         for eid in target_ids:
             entry = status_by_id.get(eid)
-            if entry is None or not self._is_entity_settled(entry):
+            if entry is not None and not self._is_entity_settled(entry):
                 pending.add(eid)
         return pending
 
@@ -973,6 +953,7 @@ class CoreHubClient:
         target_ids = {str(eid) for eid in entity_ids}
         deadline = time.time() + timeout
         last_pending: set = set(target_ids)
+        status_read = False
 
         logger.info(
             f"Waiting for {len(target_ids)} entity(ies) in pipeline {pipeline_id} "
@@ -981,9 +962,16 @@ class CoreHubClient:
         )
 
         while time.time() < deadline:
-            pending = self._pending_settled_ids(
-                self.get_pipeline_entities_status(pipeline_id), target_ids
-            )
+            try:
+                statuses = self.read_entity_statuses(pipeline_id)
+            except CoreHubRejected as exc:
+                if exc.status_code == 404:
+                    # The stop before this call found the pipeline, so what is missing is the route (Core Hub before 2.2.9).
+                    logger.warning("Core Hub has no entity status for pipeline %s; proceeding without polling", pipeline_id)
+                    return True
+                statuses = None
+            status_read = statuses is not None
+            pending = self._pending_settled_ids(statuses, target_ids) if status_read else target_ids
 
             if not pending:
                 logger.info(
@@ -1006,27 +994,10 @@ class CoreHubClient:
             f"Timed out after {timeout}s waiting for entities to settle in pipeline "
             f"{pipeline_id}; still pending: {sorted(last_pending)}"
         )
+        if status_read:  # else the reason is the error of the last read
+            names = ", ".join(sorted(last_pending))
+            _remember_pipeline_error(pipeline_id, f"Entities still active {timeout:g} s after the stop: {names}"[:300])
         return False
-
-    def _get_group_entity_ids(self, pipeline_id: str, group_id: str) -> List[str]:
-        """Synchronously resolve the entity IDs that belong to a group.
-
-        Mirrors ``GroupService.get_group_entities`` but stays synchronous so it
-        can be used from the synchronous ``CoreHubClient.redo_group`` flow.
-        """
-        response = self.fetch_core_hub(f'/pipelines/{pipeline_id}/config/entities')
-        if not response:
-            return []
-        entities = response if isinstance(response, list) else response.get('entities', [])
-        if not isinstance(entities, list):
-            return []
-        group_entity_ids: List[str] = []
-        for entity in entities:
-            if isinstance(entity, dict) and entity.get('groupId') == group_id:
-                entity_id = entity.get('id') or entity.get('entityId')
-                if entity_id:
-                    group_entity_ids.append(str(entity_id))
-        return group_entity_ids
 
     def _get_list(self, path: str) -> Optional[List[Any]]:
         """The JSON array Core Hub answers to a GET; None when asking again may work, else raises CoreHubRejected."""
@@ -1037,22 +1008,32 @@ class CoreHubClient:
         entries = response.get('entities') if response.get('status') == 'success' else None
         return entries if isinstance(entries, list) else None
 
-    def get_groups_entity_ids(self, pipeline_id: str, group_ids: List[str]) -> Optional[Set[str]]:
-        """IDs of the entities of the given groups; None and CoreHubRejected as in _get_list.
-
-        ``_get_group_entity_ids`` hides a failed read, and its ``/config/entities`` route is a 404 on Core Hub.
-        """
+    def _get_entity_summaries(self, pipeline_id: str) -> Optional[List[Dict[str, Any]]]:
+        """``entityId`` and ``groupId`` of every entity of the pipeline; None and CoreHubRejected as in _get_list."""
         try:
-            entities = self._get_list(f'/pipelines/{pipeline_id}/entities-summary')
+            return self._get_list(f'/pipelines/{pipeline_id}/entities-summary')
         except CoreHubRejected as exc:
             if exc.status_code != 404:
                 raise
             # Before 2.3.3.1 only the full list exists, which can be very large.
             entries = self._get_list(f'/pipelines/{pipeline_id}/entities')
-            entities = None if entries is None else [entry['entity'] for entry in entries]
+            return None if entries is None else [entry['entity'] for entry in entries]
+
+    def get_groups_entity_ids(self, pipeline_id: str, group_ids: List[str]) -> Optional[Set[str]]:
+        """IDs of the entities of the given groups; None and CoreHubRejected as in _get_list."""
+        entities = self._get_entity_summaries(pipeline_id)
         if entities is None:
             return None
         return {entity['entityId'] for entity in entities if entity.get('groupId') in group_ids}
+
+    def _get_redo_entity_ids(self, pipeline_id: str, group_id: Optional[str] = None) -> List[str]:
+        """IDs of the entities a redo of the pipeline, or of one of its groups, acts on; empty when they cannot be read."""
+        try:
+            entities = self._get_entity_summaries(pipeline_id)
+        except CoreHubRejected as exc:
+            logger.warning("Could not read the entities of pipeline %s: %s", pipeline_id, exc)
+            return []
+        return [e['entityId'] for e in entities or [] if group_id is None or e.get('groupId') == group_id]
 
     def read_entity_statuses(self, pipeline_id: str) -> Optional[List[Dict[str, Any]]]:
         """The status of every entity started at least once; None and CoreHubRejected as in _get_list."""
@@ -1210,16 +1191,12 @@ class CoreHubClient:
             return False
 
         # Poll CoreHub until every entity in the pipeline leaves the Active state (Hold or Error)
-        pipeline_entity_ids = [
-            str(e.get('id') or e.get('entityId'))
-            for e in self.get_pipeline_entities(pipeline_id)
-            if isinstance(e, dict) and (e.get('id') or e.get('entityId'))
-        ]
+        pipeline_entity_ids = self._get_redo_entity_ids(pipeline_id)
         if not self._wait_targets_or_proceed(
             pipeline_id,
             pipeline_entity_ids,
             f"Pipeline {pipeline_id} entities did not all leave the Active state before redo",
-            f"Could not resolve entity IDs for pipeline {pipeline_id}; "
+            f"No entity IDs found for pipeline {pipeline_id}; "
             f"proceeding with redo without status polling",
         ):
             return False
@@ -1413,13 +1390,13 @@ class CoreHubClient:
             return False
 
         # Poll CoreHub until every entity in the group leaves the Active state (Hold or Error)
-        group_entity_ids = self._get_group_entity_ids(pipeline_id, group_id)
+        group_entity_ids = self._get_redo_entity_ids(pipeline_id, group_id)
         if not self._wait_targets_or_proceed(
             pipeline_id,
             group_entity_ids,
             f"Group {group_id} entities in pipeline {pipeline_id} did not all "
             f"leave the Active state before redo",
-            f"Could not resolve entity IDs for group {group_id} in pipeline "
+            f"No entity IDs found for group {group_id} in pipeline "
             f"{pipeline_id}; proceeding with redo without status polling",
         ):
             return False
@@ -2409,65 +2386,6 @@ class PipelineManager:
                 return await self.pause_pipeline(pipeline_id)
         else:
             logger.error(f"Unknown action: {action}")
-            return False
-    
-    async def play_groups(self, pipeline_id: str, group_ids: List[str], with_snapshot: bool = False) -> bool:
-        """Start all entities in specific groups within a pipeline
-        
-        Args:
-            pipeline_id: Pipeline ID
-            group_ids: List of group IDs to start
-            with_snapshot: Start entities with snapshot
-            
-        Returns:
-            bool: True if all operations were successful, False otherwise
-        """
-        try:
-            logger.info(f"Starting groups {group_ids} in pipeline {pipeline_id} (with_snapshot={with_snapshot})")
-            
-            # Get all entity IDs for the specified groups
-            entity_ids = await group_service.get_multiple_groups_entities(pipeline_id, group_ids)
-            
-            if not entity_ids:
-                logger.warning(f"No entities found in groups {group_ids} for pipeline {pipeline_id}")
-                return True  # Consider this successful since there's nothing to start
-            
-            logger.info(f"Found {len(entity_ids)} entities in groups {group_ids}: {entity_ids}")
-            
-            # Start the entities using existing entity-level functionality
-            return await self.play_entities(pipeline_id, entity_ids, with_snapshot)
-            
-        except Exception as e:
-            logger.error(f"Error starting groups {group_ids} in pipeline {pipeline_id}: {str(e)}")
-            return False
-    
-    async def pause_groups(self, pipeline_id: str, group_ids: List[str]) -> bool:
-        """Stop all entities in specific groups within a pipeline
-        
-        Args:
-            pipeline_id: Pipeline ID
-            group_ids: List of group IDs to stop
-            
-        Returns:
-            bool: True if all operations were successful, False otherwise
-        """
-        try:
-            logger.info(f"Stopping groups {group_ids} in pipeline {pipeline_id}")
-            
-            # Get all entity IDs for the specified groups
-            entity_ids = await group_service.get_multiple_groups_entities(pipeline_id, group_ids)
-            
-            if not entity_ids:
-                logger.warning(f"No entities found in groups {group_ids} for pipeline {pipeline_id}")
-                return True  # Consider this successful since there's nothing to stop
-            
-            logger.info(f"Found {len(entity_ids)} entities in groups {group_ids}: {entity_ids}")
-            
-            # Stop the entities using existing entity-level functionality
-            return await self.pause_entities(pipeline_id, entity_ids)
-            
-        except Exception as e:
-            logger.error(f"Error stopping groups {group_ids} in pipeline {pipeline_id}: {str(e)}")
             return False
     
     async def resync_groups(self, pipeline_id: str, group_ids: List[str], snapshot_write_method: str = 'UPSERT') -> bool:

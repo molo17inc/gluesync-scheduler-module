@@ -19,7 +19,6 @@ VISUALIZE_REFRESH_PATH = "/visualize/refresh"
 VIZ_ID = "viz_id"
 VISUALIZE_PARAMETERS = "visualize_parameters"
 
-# Same budget as GroupService HTTP retries (total=3, backoff_factor=1).
 # 4xx, including 429, are not retried: the visualize contract treats them as
 # terminal. Only 5xx and network failures use this backoff.
 _HUB_RETRY = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])

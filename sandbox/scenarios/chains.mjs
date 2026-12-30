@@ -104,7 +104,7 @@ export default {
         id: 'group-chained-events-act-on-whole-pipeline',
         title: 'group_start / group_stop in chained events and trigger flows start or stop the whole pipeline',
         severity: 'defect',
-        detail: 'Scheduled group jobs call start-group/stop-group per group, but chained events and trigger flows map GROUP_START/GROUP_STOP to the internal /play and /pause routes, which read only entity_ids. The group_ids in the payload are ignored, so every entity in the pipeline is started or stopped (PipelineManager.play_groups/pause_groups exist but no route calls them).',
+        detail: 'Scheduled group jobs call start-group/stop-group per group, but chained events and trigger flows map GROUP_START/GROUP_STOP to the internal /play and /pause routes, which read only entity_ids. The group_ids in the payload are ignored, so every entity in the pipeline is started or stopped.',
         evidence: groupEvidence,
       },
       evidence: groupEvidence,
