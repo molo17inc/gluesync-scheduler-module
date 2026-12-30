@@ -58,28 +58,28 @@ Scenarios that need their own Chronos (clock, time zone, restarts) start contain
 
 | Scenario | What it does | Real time |
 |---|---|---|
-| `jobs-crud` | create (cron and `schedule` forms), validation, filters, pagination, update, enable/disable, delete, role permissions | 1 min |
-| `task-types` | every `TaskType` (19): create, run now, assert the exact ordered Core Hub calls and the model effect | 1 min |
-| `chains` | async and sync chained events (Core Hub webhook wait), webhook lifecycle, failure and timeout, group events | 2 min |
-| `triggers` | trigger flows: CRUD, fire by token, fire from the UI, token rotation, platform-event flows, origin and broadcast routing, logs | 2 min |
-| `webhooks` | `/api/webhooks/*` header validation and who can reach them | 1 min |
+| `jobs-crud` | create (cron and `schedule` forms), validation, filters, pagination, update, enable/disable, delete, role permissions | <1 min |
+| `task-types` | every `TaskType` (19): create, run now, assert the exact ordered Core Hub calls and the model effect | <1 min |
+| `chains` | async and sync chained events (Core Hub webhook wait), webhook lifecycle, failure and timeout, group events | <1 min |
+| `triggers` | trigger flows: CRUD, fire by token, fire from the UI, token rotation, platform-event flows, origin and broadcast routing, logs | <1 min |
+| `webhooks` | `/api/webhooks/*` header validation and who can reach them | <1 min |
 | `internal-api` | the localhost-only `/api/pipelines/*` control API and who can reach it | <1 min |
 | `settings` | settings API, timezone validation, effect on new jobs, roles | <1 min |
-| `query-studio` | agent list, read-only guard, writable queries, saved query live SQL and fallback | 1 min |
-| `ai-agent` | agent run POST, polling, failure, approval wait, validation | 1 min |
-| `core-hub-tasks` | entity validation (differences, reconcile, failure), brain reindex, Visualize refresh (404, 4xx, 5xx retry) | 1 min |
-| `maintenance` | enter/exit jobs and what happens to sync jobs refused with 406 while a pipeline is in maintenance | 1 min |
-| `corehub-faults` | 503 once (retried) and on every attempt, dropped connection, slow answer, introspection failing, revoked module token | 2 min |
-| `corehub-outage` | Core Hub down 70 s, dropped WebSocket: how long Chronos needs to recover | 6-9 min |
+| `query-studio` | agent list, read-only guard, writable queries, saved query live SQL and fallback | <1 min |
+| `ai-agent` | agent run POST, polling, failure, approval wait, validation | <1 min |
+| `core-hub-tasks` | entity validation (differences, reconcile, failure), brain reindex, Visualize refresh (404, 4xx, 5xx retry) | <1 min |
+| `maintenance` | enter/exit jobs and what happens to sync jobs refused with 406 while a pipeline is in maintenance | <1 min |
+| `corehub-faults` | 503 once (retried) and on every attempt, dropped connection, slow answer, introspection failing, revoked module token | <1 min |
+| `corehub-outage` | Core Hub down 70 s, dropped WebSocket: how long Chronos needs to recover | 3 min |
 | `corehub-slow` | a command answered after 135 s (the old 120 s internal timeout): the job waits and its outcome matches what Core Hub did | 3 min |
-| `dst-fallback-freeze` | GSSD-1457: every-minute job plus the customer's maintenance jobs, TZ Europe/Rome, clock 02:55:30 CEST on 2026-10-25 | 6 min |
-| `dst-fallback-customer` | GSSD-1457 replay: 01:50 enter / 03:10 exit maintenance on two pipelines, an every-minute job, freeze at 02:59 CEST, restart at 06:03 CET | 12 min |
-| `dst-fallback-patterns` | matrix: 7 cron patterns x scheduler TZ (Europe/Rome, UTC) x job timezone (Europe/Rome, unset), one container per cell | 20-30 min |
-| `dst-springforward` | 2026-03-29 with `30 2 * * *` and an every-minute job | 6 min |
-| `dst-next-run` | the `next_run` answered by create and update on both DST nights (skipped and repeated wall times; Europe/Rome, Europe/London, America/New_York; enabled and disabled jobs), against hand-written expected instants | 2 min |
-| `restart-catchup` | a daily job misses its fire time while Chronos is down | 3 min |
-| `upgrade-from-ga` | GSSD-1457 upgrade from the published GA image: `next_run` converted when the GA predates the fix, else the marker is already there; runs missed during the upgrade replayed | 3 min |
-| `upgrade-from-pre-utc` | GSSD-1457 conversion: upgrade from 0.3.1, the last release that stored `next_run` as wall clock; the rows are converted and the missed runs replayed | 3 min |
+| `dst-fallback-freeze` | GSSD-1457: every-minute job plus the customer's maintenance jobs, TZ Europe/Rome, clock 02:55:30 CEST on 2026-10-25 | 8 min |
+| `dst-fallback-customer` | GSSD-1457 replay: 01:50 enter / 03:10 exit maintenance on two pipelines, an every-minute job, freeze at 02:59 CEST, restart at 06:03 CET | 14 min |
+| `dst-fallback-patterns` | matrix: 7 cron patterns x scheduler TZ (Europe/Rome, UTC) x job timezone (Europe/Rome, unset), one container per cell | ~35 min with 6 cells at a time, ~14 min with 16 (estimate) |
+| `dst-springforward` | 2026-03-29 with `30 2 * * *` and an every-minute job | 7 min |
+| `dst-next-run` | the `next_run` answered by create and update on both DST nights (skipped and repeated wall times; Europe/Rome, Europe/London, America/New_York; enabled and disabled jobs), against hand-written expected instants | 1 min |
+| `restart-catchup` | a daily job misses its fire time while Chronos is down | 2 min |
+| `upgrade-from-ga` | GSSD-1457 upgrade from the published GA image: `next_run` converted when the GA predates the fix, else the marker is already there; runs missed during the upgrade replayed | 2 min |
+| `upgrade-from-pre-utc` | GSSD-1457 conversion: upgrade from 0.3.1, the last release that stored `next_run` as wall clock; the rows are converted and the missed runs replayed | 2 min |
 
 `upgrade-from-ga` is the upgrade path of GSSD-1457. It starts the published GA image (`SANDBOX_UPGRADE_FROM=<tag>`, else `latestVersionGA` of `https://api.backoffice.molo17.com/agent/chronos/version`; it fails with a message when neither resolves) with libfaketime added (`ensureChronosOverlay` in `lib/stack.mjs`, overlay `chronos-sandbox/chronos:ga-<tag>`; with `SANDBOX_IMAGE_MIRROR` the base comes from `<mirror>/gluesync-chronos:<tag>`), creates a job due at 14:30, one exit-maintenance due at 14:35 and one at 18:00 (Europe/Rome, in June), stops it before 14:25Z and starts the build under test on the same data volume at 14:50 Rome. It checks that both missed runs execute exactly once, that the stored `next_run` values were converted (the 18:00 job is still due at 16:00Z) and that the migration logged the line expected for that release: `Converted next_run to UTC` when it is older than 0.3.2, `next_run already stored as UTC, skipping` from 0.3.2 on (those releases write the marker themselves). Since every GA from 0.3.2 on skips the conversion, `upgrade-from-pre-utc` runs the same steps from 0.3.1 (`SANDBOX_UPGRADE_FROM_PRE_UTC=<tag>` to change it), so the conversion stays covered. The GA API shows the stored wall clock as if it were UTC (`16:30+02:00` for the 14:30 job), so its `next_run` is not compared. Run with `--image molo17/gluesync-chronos:0.1.67` (pre-fix) the catch-up, `next_run` and migration checks fail.
 
@@ -121,7 +121,7 @@ The customer's freeze came from their frequent job, not from the maintenance job
 
 ## Reading a report
 
-Each run writes `reports/<timestamp>-<scenarios>/`:
+Each run writes `reports/<timestamp>-<scenarios>/` (the scenario names cut to 100 characters):
 
 - `report.md`: settings, a summary table, **Findings** (real Chronos defects and observations, each with evidence), then one section per scenario with every check
 - `report.json`: the same, machine readable
@@ -172,12 +172,12 @@ Two jobs in `.gitlab-ci.yml`, on merge request pipelines only (never manual), on
 
 | Shard | Scenarios | Real time |
 |---|---|---|
-| 1 | `jobs-crud task-types chains triggers webhooks internal-api settings query-studio ai-agent core-hub-tasks maintenance corehub-faults` | ~15 min |
-| 2 | `corehub-outage corehub-slow restart-catchup upgrade-from-ga upgrade-from-pre-utc` | ~13 min |
-| 3 | `dst-fallback-freeze dst-fallback-customer dst-springforward` | ~28 min |
-| 4 | `dst-fallback-patterns --concurrency 6` | 30-35 min |
+| 1 | `jobs-crud task-types chains triggers webhooks internal-api settings query-studio ai-agent core-hub-tasks maintenance corehub-faults corehub-outage corehub-slow dst-next-run restart-catchup upgrade-from-ga upgrade-from-pre-utc` | ~14 min |
+| 2 | `dst-fallback-customer` | ~14 min |
+| 3 | `dst-fallback-freeze dst-springforward` | ~14 min |
+| 4 | `dst-fallback-patterns --concurrency 16` | ~14 min (estimate) |
 
-The lists live in `ci/sandbox-job.sh`; change them there (and the budgets next to them). The times are measured with the image loaded (local run in the CI image); the budgets leave room for a slower runner. Each phase has a time budget (`SANDBOX_UP_BUDGET` 600 s, the shard budgets 1500 / 1500 / 2100 / 2700 s, `SANDBOX_TEARDOWN_BUDGET` 120 s, `SANDBOX_BUILD_BUDGET` 1500 s) enforced with `timeout`, so a hang fails the job with a message (`... HUNG: killed after Ns`) well before the 60 minutes. `dst-fallback-patterns` runs 6 cells at a time (`SANDBOX_PATTERNS_CONCURRENCY`); a frozen Chronos burns one CPU, so a runner with fewer cores than that should lower it, and the scenario times grow accordingly.
+The lists live in `ci/sandbox-job.sh`; change them there (and the budgets next to them). The shards run side by side, so the slowest one sets the time of the pipeline: keep them even. The times come from the scenario times of CI runs; the budgets leave room for a slower runner. Each phase has a time budget (`SANDBOX_UP_BUDGET` 600 s, the shard budgets 1800 / 1800 / 1800 / 2700 s, `SANDBOX_TEARDOWN_BUDGET` 120 s, `SANDBOX_BUILD_BUDGET` 1500 s) enforced with `timeout`, so a hang fails the job with a message (`... HUNG: killed after Ns`) well before the 60 minutes. `dst-fallback-patterns` runs 16 cells at a time in CI (`SANDBOX_PATTERNS_CONCURRENCY`; 6 when run by hand without the flag). A healthy cell only waits on the clock; a frozen Chronos burns one CPU, so lower it on a small machine, and the scenario times grow accordingly.
 
 - **Own daemon.** Each job runs in a privileged container (the CI image below) and starts its own `dockerd` there (data root on the image's `/var/lib/docker` volume, never overlay on overlay; the script refuses `vfs`). Concurrent pipelines never share a daemon, so there are no name or port clashes, and the bind-mount paths under the checkout exist for the daemon that mounts them. A trap tears the sandbox down (`down --purge`) whatever the outcome.
 - **Known findings.** The exit status is the one described under "Known findings and the exit status" above: today's defects pass, anything new fails, and so does a known finding that has disappeared.

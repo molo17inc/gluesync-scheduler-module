@@ -36,7 +36,8 @@ export const runScenarios = async ({ names, keep, concurrency, patterns }) => {
   const selected = pickScenarios(names);
   await stackUp();
   const stamp = nowIso().replace(/[:.]/g, '-').slice(0, 19);
-  const label = names.length ? names.join('+') : 'all';
+  // Cut: a file name takes 255 bytes at most, and a CI shard's list alone is close to that.
+  const label = names.length ? names.join('+').slice(0, 100) : 'all';
   const dir = path.join(env.reportsDir, `${stamp}-${label}`);
   fs.mkdirSync(dir, { recursive: true });
   setLogFile(path.join(dir, 'run.log'));
