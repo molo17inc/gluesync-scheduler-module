@@ -68,6 +68,7 @@ def _job_create(**overrides):
 def test_create_ai_agent_run_job_allows_empty_pipeline(db_session):
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-ai"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(_job_create())
 

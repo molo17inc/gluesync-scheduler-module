@@ -68,6 +68,11 @@ def _zone_keys_by_lower() -> dict:
     return {key.lower(): key for key in available_timezones()}
 
 
+def firing_timezone_name(job_timezone: Optional[str]) -> str:
+    """The timezone a job fires in: its own, else that of the environment (not the timezone setting)."""
+    return job_timezone or get_env_timezone('UTC')
+
+
 def get_zone(name: str) -> ZoneInfo:
     """The ZoneInfo for an IANA timezone name.
 

@@ -424,6 +424,7 @@ def _start_health_check():
 
 def _schedule_job(db, job, missed_run_at):
     """Schedule the job; missed_run_at is the fire time of its run to replay, or None."""
+    row_id, name = job.id, job.name  # after a rollback, reading them from a deleted job raises
     try:
         job_id = scheduler_service.create_job(job)
         logger.info(f"Loaded job '{job.name}' (ID: {job.id}) into scheduler with scheduler ID: {job_id}")
@@ -438,8 +439,9 @@ def _schedule_job(db, job, missed_run_at):
         # In the same commit: from here on this is the evidence of the miss, until the replay has run
         job.missed_run_at = missed_run_at
         db.commit()
-    except Exception as job_error:
-        logger.exception(f"Failed to load job '{job.name}' (ID: {job.id}) into scheduler: {job_error}")
+    except Exception:
+        db.rollback()  # else the session refuses the jobs after this one, and no missed run is replayed
+        logger.exception("Failed to load job '%s' (ID: %s) into scheduler", name, row_id)
 
 
 def _load_enabled_jobs(db, engine):

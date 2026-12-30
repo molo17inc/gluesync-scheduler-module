@@ -70,7 +70,7 @@ from gluesync_scheduler.core.internal_auth import internal_headers, internal_htt
 from gluesync_scheduler.core import run_context
 from gluesync_scheduler.core.stop_signal import RunLeftToNextStart, is_stopping
 from gluesync_scheduler.services import run_events
-from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone, next_cron_fire
+from gluesync_scheduler.core.timezone_utils import firing_timezone_name, get_env_timezone, get_zone, next_cron_fire
 
 logger = logging.getLogger(__name__)
 
@@ -644,6 +644,7 @@ class JobService:
                 raise ValueError(str(sched_error.__cause__)) from sched_error
             raise
         db_job.command = f"Scheduled job ID: {job_id}"
+        self._store_next_run_of_scheduler(db_job)
         self.db.commit()
         self.db.refresh(db_job)
 
@@ -847,8 +848,15 @@ class JobService:
         self._validate_and_fix_cron_dow(days_of_week, dow_values, dow_string)
 
     def _schedule_of(self, job: ScheduledJob) -> tuple:
-        """What decides when the job fires; a job without a timezone fires in the global one."""
-        return job.cron_expression, job.timezone_name or self._get_configured_timezone(), job.day_or
+        """What decides when the job fires, whatever the case and the order of the lists in it.
+
+        Any other change, day_or included, makes a new schedule: croniter and APScheduler do not read every cron
+        alike (the weekdays 1-5), so neither tells whether two of them fire at the same times.
+        """
+        cron_fields = [sorted(field.split(",")) for field in (job.cron_expression or "").lower().split()]
+        if cron_fields[2:3] == [["*"]] and cron_fields[4:] == [list("0123456")]:
+            cron_fields[4] = ["*"]  # every day, as the UI saves it; a restricted day of the month is OR-ed with it
+        return cron_fields, firing_timezone_name(job.timezone_name).lower(), job.day_or
 
     def _apply_schedule_to_update_data(self, update_data: dict) -> bool:
         """Convert schedule/cron fields in update_data. Returns whether cron was updated."""
@@ -884,41 +892,41 @@ class JobService:
             setattr(db_job, key, value)
         db_job.updated_at = datetime.now(timezone.utc)
 
-    def _expand_cron_dow_part(self, part: str) -> list:
-        """Expand a single cron DOW token (N or N-M) into day names."""
-        days = []
-        if "-" in part:
-            start, end = part.split("-")
-            for d in range(int(start), int(end) + 1):
-                if str(d) in _REVERSE_DOW_MAP:
-                    days.append(_REVERSE_DOW_MAP[str(d)])
-            return days
-        if part in _REVERSE_DOW_MAP:
-            days.append(_REVERSE_DOW_MAP[part])
-        return days
+    def _store_next_run_of_scheduler(self, db_job: ScheduledJob) -> None:
+        """Store when the scheduler fires the job, which croniter does not always tell (the weekdays 1-5).
 
-    def _log_cron_actual_days(self, cron_expression: str) -> None:
-        cron_parts = cron_expression.split()
-        if len(cron_parts) != 5:
-            return
-        dow_part = cron_parts[4]
-        logger.info(f"Cron day of week part: {dow_part}")
-        actual_days = []
-        if dow_part != "*":
-            for part in dow_part.split(','):
-                actual_days.extend(self._expand_cron_dow_part(part))
-        logger.info(f"Actual days job will run based on cron: {actual_days}")
+        A next_run later than the real fire would hide a miss of that fire from the next start.
+        """
+        fire_time = self.scheduler_service.next_fire_time(db_job.id)
+        if fire_time is not None:
+            db_job.start_time = fire_time.strftime(_ISO_DATETIME_FORMAT)
+            db_job.next_run = fire_time
 
-    def _recalculate_job_next_run(self, db_job: ScheduledJob, job_id: int, timezone_name: Optional[str] = None) -> None:
+    def _starts_from_now(self, db_job: ScheduledJob, was_enabled: bool, schedule_before: tuple) -> bool:
+        """Whether the edit of a job makes its schedule start from now.
+
+        An enabled job saved with the same schedule keeps its next_run, even one in the past: it is the
+        evidence of a missed run until the job load has planned the replay. A disabled job has no miss to keep.
+        """
+        return (
+            not (was_enabled and db_job.enabled)
+            or db_job.next_run is None
+            or self._schedule_of(db_job) != schedule_before
+        )
+
+    def _start_schedule_from_now(self, db_job: ScheduledJob) -> None:
+        """Forget every fire that was due until now: next_run and missed_run_at are what a start replays."""
+        db_job.missed_run_at = None
+        db_job.next_run = None  # not the old fire when croniter cannot read the cron
+        self._recalculate_job_next_run(db_job)
+
+    def _recalculate_job_next_run(self, db_job: ScheduledJob) -> None:
         if not db_job.cron_expression:
-            if timezone_name:
-                db_job.timezone_name = timezone_name
             return
         try:
-            current_timezone = timezone_name or self._get_configured_timezone()
+            current_timezone = firing_timezone_name(db_job.timezone_name)
             tz = get_zone(current_timezone)
             logger.info(f"Using timezone for calculation: {current_timezone}")
-            self._log_cron_actual_days(db_job.cron_expression)
             next_run_datetime = next_cron_fire(
                 db_job.cron_expression, datetime.now(tz), tz, day_or=db_job.day_or is not False,
             )
@@ -926,17 +934,18 @@ class JobService:
             logger.info(f"Next run calculated for: {next_run_datetime}, which is a {weekday_name}")
             db_job.start_time = next_run_datetime.strftime(_ISO_DATETIME_FORMAT)
             db_job.next_run = next_run_datetime
-            db_job.timezone_name = current_timezone
             logger.info(
-                f"Recalculated next run time for job {job_id}: {db_job.start_time} "
-                f"in timezone {db_job.timezone_name}"
+                "Recalculated next run time for job %s: %s in timezone %s",
+                db_job.id, db_job.start_time, current_timezone,
             )
-        except Exception as e:
-            logger.error(f"Error recalculating next run time: {e}")
+        except Exception:
+            logger.exception("Error recalculating next run time of job %s", db_job.id)
 
-    def _sync_scheduler_after_job_update(self, db_job: ScheduledJob) -> None:
+    def _sync_scheduler_after_job_update(self, db_job: ScheduledJob, from_now: bool) -> None:
         if db_job.enabled:
             scheduled_id = self.scheduler_service.update_job(db_job)
+            if from_now:
+                self._store_next_run_of_scheduler(db_job)
             db_job.command = f"Scheduled job ID: {scheduled_id}"
             self.db.commit()
             self.db.refresh(db_job)
@@ -1048,6 +1057,7 @@ class JobService:
             timezone_given, new_timezone = self._pop_update_timezone(update_data)
 
             schedule_before = self._schedule_of(db_job)
+            was_enabled = db_job.enabled
             cron_updated = self._apply_schedule_to_update_data(update_data)
             step_before = (db_job.task_type, db_job.pipeline_id)
             self._apply_update_fields_to_job(db_job, update_data)
@@ -1055,15 +1065,15 @@ class JobService:
             if cron_updated or timezone_given:
                 # Without an explicit timezone_name a schedule change adopts the
                 # global timezone setting (behaviour before per-job timezones).
-                self._recalculate_job_next_run(db_job, job_id, new_timezone)
+                db_job.timezone_name = new_timezone or self._get_configured_timezone()
 
-            # Neither a disabled job, whenever it is enabled again, nor a new schedule replays the old miss
-            if not db_job.enabled or self._schedule_of(db_job) != schedule_before:
-                db_job.missed_run_at = None
+            from_now = self._starts_from_now(db_job, was_enabled, schedule_before)
+            if from_now:
+                self._start_schedule_from_now(db_job)
 
             self.db.commit()
             self.db.refresh(db_job)
-            self._sync_scheduler_after_job_update(db_job)
+            self._sync_scheduler_after_job_update(db_job, from_now)
 
             if "chained_events" in job_data.dict(exclude_unset=True):
                 self._replace_chained_events(db_job, job_data.chained_events)
@@ -1114,6 +1124,7 @@ class JobService:
         
         try:
             # Update the job status
+            was_enabled = job.enabled
             job.enabled = enabled
             
             # If enabling, create the cron job
@@ -1123,7 +1134,11 @@ class JobService:
                 if hasattr(job, 'timezone_name') and job.timezone_name:
                     logger.info(f"Job timezone: {job.timezone_name}")
                 
+                if not was_enabled:
+                    self._start_schedule_from_now(job)  # else a start could replay a fire of the disabled period
                 scheduler_job_id = self.scheduler_service.create_job(job)
+                if not was_enabled:
+                    self._store_next_run_of_scheduler(job)
                 job.command = f"Scheduled job ID: {scheduler_job_id}"
                 logger.info(f"Job enabled with scheduler ID: {scheduler_job_id}")
             # If disabling, delete the scheduled job

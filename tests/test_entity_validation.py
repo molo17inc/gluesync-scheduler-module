@@ -92,6 +92,7 @@ def _run(status, **counts):
 def test_create_entity_validate_job_persists_reconcile_flag(db_session):
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-validate"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(_job_create())
 
@@ -105,6 +106,7 @@ def test_create_entity_validate_job_persists_reconcile_flag(db_session):
 def test_update_entity_validate_job_toggles_reconcile(db_session):
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-validate"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(_job_create())
         updated = svc.update_job(created.id, JobUpdate(validation_reconcile=False))
@@ -166,6 +168,7 @@ def test_validation_mode_rejects_unknown_values_and_count_only_with_reconcile():
 def test_create_and_update_persist_validation_mode(db_session):
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-validate"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(_job_create(validation_mode="count_only", validation_reconcile=False))
         stored = db_session.query(ScheduledJob).filter_by(id=created.id).first()
@@ -182,6 +185,7 @@ def test_create_and_update_persist_validation_mode(db_session):
 def test_update_rejects_count_only_on_a_reconciling_job(db_session):
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-validate"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(_job_create(validation_reconcile=True))
         with pytest.raises(HTTPException) as excinfo:
@@ -199,6 +203,7 @@ def test_update_rejects_count_only_on_a_reconciling_job(db_session):
 def test_chained_event_persists_and_returns_validation_mode(db_session):
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-validate"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(_job_create(
             task_type=TaskType.ENTITY_SNAPSHOT,

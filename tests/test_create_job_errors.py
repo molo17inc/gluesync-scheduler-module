@@ -41,6 +41,7 @@ def env():
     app.dependency_overrides[require_manage] = lambda: CurrentUser(username="t", role=UserRole.SUPER_ADMIN)
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as sched:
         sched.create_job.return_value = "job_1"
+        sched.next_fire_time.return_value = None
         with TestClient(app) as client:
             yield client, session, sched
 

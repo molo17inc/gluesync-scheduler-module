@@ -77,6 +77,7 @@ def _job_create(**overrides):
 def test_create_query_studio_job_stores_agent_and_sql(db_session):
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-qs"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(_job_create())
 
@@ -280,6 +281,7 @@ def test_list_query_studio_agents_forwards_to_hub():
 def test_create_query_studio_job_persists_saved_query_id(db_session):
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-sq"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(
             _job_create(saved_query_id="sq-abc", query_sql="SELECT snapshot")
@@ -345,6 +347,7 @@ def test_chained_query_studio_event_persists_saved_query_id(db_session):
 
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-chain"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(
             _job_create(
@@ -499,6 +502,7 @@ def test_chain_event_payload_includes_saved_query_id():
 def test_create_query_studio_job_persists_query_read_only_false(db_session):
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-writable"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(_job_create(query_read_only=False))
 
@@ -538,6 +542,7 @@ def test_chained_query_studio_event_persists_query_read_only_false(db_session):
 
     with patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc:
         mock_svc.create_job.return_value = "sched-id-chain-w"
+        mock_svc.next_fire_time.return_value = None
         svc = JobService(db_session)
         created = svc.create_job(
             _job_create(
