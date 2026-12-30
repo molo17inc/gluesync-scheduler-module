@@ -18,7 +18,7 @@ def _time_then_expire(*initial, expired=10.0):
 
 
 from gluesync_scheduler.core import play_pause
-from gluesync_scheduler.core.play_pause import CoreHubClient, recent_core_hub_error
+from gluesync_scheduler.core.play_pause import CoreHubClient, recent_core_hub_error, recent_core_hub_failure
 from gluesync_scheduler.models.redo import redo_pause_timeout_seconds, redo_poll_seconds
 
 
@@ -310,7 +310,9 @@ def test_redo_is_not_sent_while_an_entity_stays_active(client, method, args, sto
     hub = Hub(entities_summary=[_ok(SUMMARY)], entities_status=[_ok([_status("e1", active=True)])])
     assert _redo(client, hub, method, args) is False
     assert redo not in hub.calls
-    assert recent_core_hub_error("p1", 0) == "Redo not sent, what was stopped stays stopped. Entities still active 2 s after the stop: e1"
+    # The run event reports the reason without an HTTP status: Core Hub refused nothing.
+    assert recent_core_hub_failure("p1", 0) == (
+        "Redo not sent, what was stopped stays stopped. Entities still active 2 s after the stop: e1", None)
 
 
 @pytest.mark.parametrize("method,args,stop,redo", REDOS)

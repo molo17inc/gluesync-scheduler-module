@@ -28,6 +28,7 @@ import ipaddress
 import logging
 from sqlalchemy.orm import Session
 
+from gluesync_scheduler.core import run_context
 from gluesync_scheduler.core.internal_auth import INTERNAL_TOKEN_HEADER, is_internal_token
 from gluesync_scheduler.db.database import get_db
 from gluesync_scheduler.core.play_pause import PipelineManager
@@ -172,6 +173,9 @@ async def verify_localhost(request: Request):
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This endpoint is internal to Chronos"
         )
+    # Only Chronos holds the internal token: the run it names becomes the initiator of the Core Hub
+    # commands this request sends (GS-1495)
+    run_context.set_current(run_context.context_from_headers(request.headers))
 
     # Extract cron_job_identifier from headers or query parameters if present
     cron_job_identifier = request.headers.get('X-Cron-Job-Identifier')

@@ -68,6 +68,8 @@ from gluesync_scheduler.models.schemas import JobCreate, JobUpdate, Job, Schedul
 from gluesync_scheduler.services.scheduler_service import scheduler_service
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
 from gluesync_scheduler.models.redo import REDO_TASK_TYPES, redo_http_timeout_seconds
+from gluesync_scheduler.core import run_context
+from gluesync_scheduler.services import run_events
 from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone, next_cron_fire
 
 logger = logging.getLogger(__name__)
@@ -1155,22 +1157,50 @@ class JobService:
                 detail=f"Job with ID {job_id} not found"
             )
         
+        ctx = run_events.context_for_job_run(job, manual)
+        with run_context.use(ctx):
+            return self._run_reported_job(job, job_id, manual, ctx)
+
+    def _run_reported_job(self, job: ScheduledJob, job_id: int, manual: bool, ctx) -> dict:
+        """Run the job as run ctx, reporting it to Core Hub (GS-1495); reporting never changes the result."""
+        timer = run_events.RunTimer()
+        if ctx.catch_up_due_at is not None:
+            run_events.report_missed(ctx, ctx.catch_up_due_at, datetime.now(timezone.utc), True)
+        run_events.report_started(ctx)
+        try:
+            result = self._run_loaded_job(
+                job, job_id, manual,
+                on_chain_done=lambda chain, error: run_events.report_chain_finished(ctx, timer, chain, error),
+            )
+        except HTTPException as e:
+            run_events.report_finished(ctx, False, timer.elapsed_ms(), str(e.detail))
+            raise
+        if result.get("success"):
+            # The chained events run in the background as part of this run: the chain thread reports its end
+            return result
+        from gluesync_scheduler.core.play_pause import recent_core_hub_failure
+        reason, status_code = recent_core_hub_failure(job.pipeline_id, timer.wall)
+        run_events.report_finished(ctx, False, timer.elapsed_ms(), result.get("message"), reason, status_code)
+        return result
+
+    def _run_loaded_job(self, job: ScheduledJob, job_id: int, manual: bool, on_chain_done=None) -> dict:
+        """Run a job read from the database and record its outcome on it."""
         # Log complete job details from database for debugging
-        logger.info(f"=== JOB EXECUTION DEBUG FOR JOB {job_id} ===")
-        logger.info(f"Job name: {job.name}")
-        logger.info(f"Task type: {job.task_type}")
-        logger.info(f"Pipeline ID: {job.pipeline_id}")
-        logger.info(f"Entity IDs (raw): {repr(job.entity_ids)}")
-        logger.info(f"Group IDs (raw): {repr(job.group_ids)}")
-        logger.info(f"With snapshot: {job.with_snapshot}")
-        logger.info(f"Snapshot write method: {getattr(job, 'snapshot_write_method', 'N/A')}")
-        logger.info(f"=== END JOB DEBUG ===")
+        logger.info("=== JOB EXECUTION DEBUG FOR JOB %s ===", job_id)
+        logger.info("Job name: %s", job.name)
+        logger.info("Task type: %s", job.task_type)
+        logger.info("Pipeline ID: %s", job.pipeline_id)
+        logger.info("Entity IDs (raw): %r", job.entity_ids)
+        logger.info("Group IDs (raw): %r", job.group_ids)
+        logger.info("With snapshot: %s", job.with_snapshot)
+        logger.info("Snapshot write method: %s", getattr(job, "snapshot_write_method", "N/A"))
+        logger.info("=== END JOB DEBUG ===")
         
         # Check for group task types without group_ids
         if job.task_type in [TaskType.GROUP_START, TaskType.GROUP_STOP, TaskType.GROUP_SNAPSHOT]:
             if job.group_ids in (None, '', 'null', '[]'):
                 error_msg = f"Job {job_id} is configured as {job.task_type} but has no group_ids. Raw value: {repr(job.group_ids)}"
-                logger.error(error_msg)
+                logger.error("%s", error_msg)
                 chronos_metrics.record_job_run(job.task_type, manual, chronos_metrics.OUTCOME_FAILURE, 0.0)
                 return {
                     "success": False,
@@ -1186,7 +1216,7 @@ class JobService:
             job.last_run = now
             
             # Log job execution
-            logger.info(f"Running job {job_id}: {job.name}")
+            logger.info("Running job %s: %s", job_id, job.name)
             
             # Execute the job logic
             started = time.time()
@@ -1206,40 +1236,14 @@ class JobService:
             if not success:
                 message = _with_core_hub_reason(message, job.pipeline_id, started)
             
-            # Update job status based on execution result
-            if success:
-                job.last_successful_run = now
-                job.last_error_message = None
-                job.last_run_error_time = None
-                logger.info(f"Job {job_id} executed successfully: {message}")
-            else:
-                job.last_error_message = message
-                job.last_run_error_time = now
-                logger.error(f"Job {job_id} execution failed: {message}")
+            self._apply_job_outcome(job, job_id, success, message, now)
             
             # Save the updated job status
             self.db.commit()
 
             # Fire chained events in the background (non-blocking)
             if success:
-                import threading
-                import asyncio as _asyncio
-                from gluesync_scheduler.services.chain_execution_service import chain_execution_service
-                from gluesync_scheduler.db.database import SessionLocal
-
-                def _run_chain(parent_job_id: int):
-                    chain_db = SessionLocal()
-                    try:
-                        parent = chain_db.query(ScheduledJob).filter(
-                            ScheduledJob.id == parent_job_id
-                        ).first()
-                        if parent:
-                            _asyncio.run(chain_execution_service.execute_chain(parent, chain_db))
-                    finally:
-                        chain_db.close()
-
-                t = threading.Thread(target=_run_chain, args=(job_id,), daemon=True)
-                t.start()
+                self._start_chain_thread(job_id, on_chain_done)
 
             # Return an extremely minimal response structure to avoid any possible recursion
             # Only use primitive types (strings, numbers, booleans)
@@ -1253,12 +1257,60 @@ class JobService:
             }
         except Exception as e:
             self.db.rollback()
-            logger.error(f"Error running job: {str(e)}")
+            logger.exception("Error running job")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Error running job: {str(e)}"
             )
     
+    def _apply_job_outcome(self, job: ScheduledJob, job_id: int, success: bool, message: str, now: datetime) -> None:
+        """Record the outcome of a run on the job (not yet committed)."""
+        if success:
+            job.last_successful_run = now
+            job.last_error_message = None
+            job.last_run_error_time = None
+            logger.info("Job %s executed successfully: %s", job_id, message)
+        else:
+            job.last_error_message = message
+            job.last_run_error_time = now
+            logger.error("Job %s execution failed: %s", job_id, message)
+
+    @staticmethod
+    def _start_chain_thread(job_id: int, on_done=None) -> None:
+        """Fire the chained events of job_id in the background, as part of the same run (GS-1495).
+
+        on_done(chain_result, error) is called once the chain is over (the run's completed or failed event).
+        """
+        import threading
+        import asyncio as _asyncio
+        from gluesync_scheduler.services.chain_execution_service import chain_execution_service
+        from gluesync_scheduler.db.database import SessionLocal
+
+        def _run_chain(parent_job_id: int):
+            chain_db = SessionLocal()
+            chain_result, error = None, None
+            try:
+                parent = chain_db.query(ScheduledJob).filter(
+                    ScheduledJob.id == parent_job_id
+                ).first()
+                if parent:
+                    chain_result = _asyncio.run(chain_execution_service.execute_chain(parent, chain_db))
+            except Exception as exc:
+                error = exc
+                logger.exception("Chained events of job %s failed", parent_job_id)
+            finally:
+                chain_db.close()
+                if on_done is not None:
+                    on_done(chain_result, error)
+
+        parent_run = run_context.current()
+        t = threading.Thread(
+            target=run_context.run_with,
+            args=(parent_run.as_chain() if parent_run else None, _run_chain, job_id),
+            daemon=True,
+        )
+        t.start()
+
     def _safe_response(self, response_text: str) -> dict:
         """
         Safely handle API response to avoid recursion issues

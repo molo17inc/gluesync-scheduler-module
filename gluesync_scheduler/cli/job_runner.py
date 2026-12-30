@@ -380,7 +380,9 @@ def execute_job(job: ScheduledJob) -> bool:
         logger.info(f"Executing job {job.cron_job_identifier} - {job.name}")
         logger.info(f"Endpoint: POST {endpoint}")
 
-        headers = internal_headers()
+        from gluesync_scheduler.core.run_context import initiator_headers
+        from gluesync_scheduler.services.run_events import context_for_job
+        headers = {**internal_headers(), **initiator_headers(context_for_job(job))}
         verify = _ssl_verify_flag(ssl_enabled)
 
         logger.info("JSON Payload: %s", payload_for_logs(json_data))

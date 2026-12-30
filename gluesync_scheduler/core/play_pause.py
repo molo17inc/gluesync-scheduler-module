@@ -40,6 +40,7 @@ from urllib.parse import quote_plus, urlparse, urljoin
 import uuid
 
 from gluesync_scheduler.core import metrics as chronos_metrics
+from gluesync_scheduler.core import run_context
 from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
 from gluesync_scheduler.core.url_utils import normalize_corehub_host
 from gluesync_scheduler.models.entity_validation import VALIDATION_MODE_FULL
@@ -145,6 +146,13 @@ def corehub_retry_delays() -> List[float]:
 # (406 "pipeline in maintenance", ...) instead of only a generic "Failed to ...".
 _recent_hub_errors: Dict[str, tuple] = {}
 _recent_hub_errors_lock = threading.Lock()
+
+
+def _in_executor(loop, func, *args):
+    """loop.run_in_executor that keeps the caller's context: the run initiator of GS-1495 rides on it."""
+    return loop.run_in_executor(None, run_context.bound(func, *args))
+
+
 _PIPELINE_IN_PATH = re.compile(r"/pipelines/([^/?]+)/")
 _set_aside = threading.local()
 
@@ -163,16 +171,16 @@ def _remember_hub_error(url: str, status_code: int, reason: str) -> None:
     match = _PIPELINE_IN_PATH.search(urlparse(url).path or "")
     if not match:
         return
-    _remember_pipeline_error(match.group(1), f"Core Hub answered {status_code}: {str(reason).strip()[:300]}")
+    _remember_pipeline_error(match.group(1), f"Core Hub answered {status_code}: {str(reason).strip()[:300]}", status_code)
 
 
-def _remember_pipeline_error(pipeline_id: str, text: str) -> None:
+def _remember_pipeline_error(pipeline_id: str, text: str, status_code: Optional[int] = None) -> None:
     errors = getattr(_set_aside, "errors", None)
     if errors is not None:
         errors.append(text)
         return
     with _recent_hub_errors_lock:
-        _recent_hub_errors[pipeline_id] = (time.time(), text)
+        _recent_hub_errors[pipeline_id] = (time.time(), text, status_code)
 
 
 def recent_core_hub_error(pipeline_id: Optional[str], since: float) -> Optional[str]:
@@ -184,6 +192,37 @@ def recent_core_hub_error(pipeline_id: Optional[str], since: float) -> Optional[
     if entry and entry[0] >= since:
         return entry[1]
     return None
+
+
+def recent_core_hub_failure(pipeline_id: Optional[str], since: float) -> Tuple[Optional[str], Optional[int]]:
+    """The last Core Hub error for pipeline_id at or after since, as (reason, HTTP status); (None, None) if none."""
+    if not pipeline_id:
+        return None, None
+    with _recent_hub_errors_lock:
+        entry = _recent_hub_errors.get(str(pipeline_id))
+    if entry and entry[0] >= since:
+        return entry[1], entry[2]
+    return None, None
+
+
+def _run_event_answer(outcome: str, status_code=None, message: str = "", **extra) -> Dict[str, Any]:
+    return {"outcome": outcome, "status_code": status_code, "message": message, **extra}
+
+
+_OUTCOME_EXCEPTION = "exception"
+
+
+def _is_run_event_reply(response) -> bool:
+    """A JSON answer with accepted, duplicate or suppressed: a Core Hub that knows run events (not a UI catch-all)."""
+    headers = getattr(response, "headers", None) or {}
+    if "json" not in str(headers.get("Content-Type") or headers.get("content-type") or "").lower():
+        return False
+    try:
+        data = response.json()
+    except Exception:
+        logger.debug("The answer to a run event is not readable JSON", exc_info=True)
+        return False
+    return isinstance(data, dict) and any(key in data for key in ("accepted", "duplicate", "suppressed"))
 
 
 def _extract_error_message(response, default):
@@ -495,8 +534,10 @@ class CoreHubClient:
         if prepared is None:
             return None
         url, request_headers, verify = prepared
-        if headers:
-            request_headers = {**headers, **request_headers}
+        # The initiator of the Chronos run in progress (GS-1495); older Core Hubs ignore the headers
+        extra_headers = {**run_context.initiator_headers(), **(headers or {})}
+        if extra_headers:
+            request_headers = {**extra_headers, **request_headers}
         ctx = {
             "method": method,
             "url": url,
@@ -543,6 +584,61 @@ class CoreHubClient:
                 "message": str(e),
             }
 
+    @staticmethod
+    def _peek_token():
+        """The SDK token as it is now: no log line above debug, no reinitialisation, no event loop."""
+        try:
+            if gluesync_sdk_client and gluesync_sdk_client.is_initialized:
+                return getattr(gluesync_sdk_client, "token", None) or None
+        except Exception:
+            logger.debug("Could not read the SDK token for a run event", exc_info=True)
+            return None
+        return None
+
+    def post_run_event(self, path: str, body: Dict, timeout: float) -> Dict[str, Any]:
+        """POST one run event (GS-1495) without the command machinery: no retry, no error log, no SDK reinit.
+
+        Returns {"outcome": "no_url" | "no_token" | "answered" | "timeout" | "exception", "status_code",
+        "message"}; the run event reporter decides what each answer means and how loud to be about it.
+        A 401 is sent once more when the SDK token changed meanwhile.
+        """
+        base_url = self._get_current_corehub_url()
+        if not base_url:
+            return _run_event_answer("no_url", message="Core Hub URL unknown")
+        token = self._peek_token()
+        if not token:
+            return _run_event_answer("no_token", message="no module token available yet")
+        url = f"{base_url}{path}"
+        verify = self._resolve_verify(url)
+        result = self._post_run_event_once(url, token, body, verify, timeout)
+        if result.get("status_code") == 401:
+            fresh = self._peek_token()
+            if fresh and fresh != token:
+                result = self._post_run_event_once(url, fresh, body, verify, timeout)
+        return result
+
+    def _post_run_event_once(self, url: str, token: str, body: Dict, verify, timeout: float) -> Dict[str, Any]:
+        headers = self._auth_headers(token)
+        try:
+            response = self._do_request("POST", url, headers, body, None, verify, timeout=timeout)
+        except requests.exceptions.Timeout:
+            return _run_event_answer("timeout", message=f"no answer within {timeout:.0f} s")
+        except Exception as exc:
+            return _run_event_answer(_OUTCOME_EXCEPTION, message=str(exc)[:300])
+        if response is None:
+            return _run_event_answer(_OUTCOME_EXCEPTION, message="no response")
+        text = getattr(response, "text", "") or ""
+        return _run_event_answer(
+            "answered",
+            response.status_code,
+            str(_extract_error_message(response, text))[:300],
+            recognised=_is_run_event_reply(response),
+        )
+
+    @staticmethod
+    def _auth_headers(token) -> Dict[str, Any]:
+        return {'Authorization': f'Bearer {token}' if token else None, 'Content-Type': 'application/json'}
+
     def _prepare_request(self, path, method, body, params):
         """Resolve URL, token, headers, SSL verify. Return (url, headers, verify) or None on fatal setup."""
         current_url = self._get_current_corehub_url()
@@ -553,10 +649,7 @@ class CoreHubClient:
 
         current_token = self._acquire_token()
         url = f"{current_url}{path}"
-        headers = {
-            'Authorization': f'Bearer {current_token}' if current_token else None,
-            'Content-Type': 'application/json',
-        }
+        headers = self._auth_headers(current_token)
 
         self._log_debug_request(url, method, headers, body, params)
         verify = self._resolve_verify(url)
@@ -2119,9 +2212,7 @@ class PipelineManager:
         """
         logger.info(f"Starting pipeline {pipeline_id} (with_snapshot={with_snapshot})")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.client.start_pipeline, pipeline_id, with_snapshot
-        )
+        return await _in_executor(loop, self.client.start_pipeline, pipeline_id, with_snapshot)
     
     async def play_entities(self, pipeline_id: str, entity_ids: List[str], with_snapshot: bool = False) -> bool:
         """Start specific entities in a pipeline
@@ -2140,9 +2231,7 @@ class PipelineManager:
         
         for entity_id in entity_ids:
             logger.info(f"Starting entity {entity_id}")
-            result = await loop.run_in_executor(
-                None, self.client.start_entity, pipeline_id, entity_id, with_snapshot
-            )
+            result = await _in_executor(loop, self.client.start_entity, pipeline_id, entity_id, with_snapshot)
             if not result:
                 logger.error(f"Failed to start entity {entity_id}")
                 success = False
@@ -2159,9 +2248,7 @@ class PipelineManager:
         success = True
         for group_id in group_ids:
             logger.info(f"Starting group {group_id} in pipeline {pipeline_id} (with_snapshot={with_snapshot})")
-            if not await loop.run_in_executor(
-                None, self.client.start_group, pipeline_id, group_id, with_snapshot, snapshot_write_method
-            ):
+            if not await _in_executor(loop, self.client.start_group, pipeline_id, group_id, with_snapshot, snapshot_write_method):
                 logger.error(f"Failed to start group {group_id}")
                 success = False
         return success
@@ -2172,7 +2259,7 @@ class PipelineManager:
         success = True
         for group_id in group_ids:
             logger.info(f"Stopping group {group_id} in pipeline {pipeline_id}")
-            if not await loop.run_in_executor(None, self.client.stop_group, pipeline_id, group_id):
+            if not await _in_executor(loop, self.client.stop_group, pipeline_id, group_id):
                 logger.error(f"Failed to stop group {group_id}")
                 success = False
         return success
@@ -2184,9 +2271,7 @@ class PipelineManager:
             f"Redo group {group_id} in pipeline {pipeline_id} (with_snapshot={with_snapshot}, snapshot_write_method={snapshot_write_method})"
         )
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.client.redo_group, pipeline_id, group_id, with_snapshot, snapshot_write_method
-        )
+        return await _in_executor(loop, self.client.redo_group, pipeline_id, group_id, with_snapshot, snapshot_write_method)
 
     async def redo_groups(self, pipeline_id: str, group_ids: List[str], with_snapshot: bool = False,
                           snapshot_write_method: str = 'UPSERT') -> bool:
@@ -2210,9 +2295,7 @@ class PipelineManager:
             f"Redo pipeline {pipeline_id} (with_snapshot={with_snapshot}, snapshot_write_method={snapshot_write_method})"
         )
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.client.redo_pipeline, pipeline_id, with_snapshot, snapshot_write_method
-        )
+        return await _in_executor(loop, self.client.redo_pipeline, pipeline_id, with_snapshot, snapshot_write_method)
 
     async def redo_entities(self, pipeline_id: str, entity_ids: List[str], with_snapshot: bool = False,
                             snapshot_write_method: str = 'UPSERT') -> bool:
@@ -2225,9 +2308,7 @@ class PipelineManager:
 
         for entity_id in entity_ids:
             logger.info(f"Redoing entity {entity_id}")
-            result = await loop.run_in_executor(
-                None, self.client.redo_entity, pipeline_id, entity_id, with_snapshot, snapshot_write_method
-            )
+            result = await _in_executor(loop, self.client.redo_entity, pipeline_id, entity_id, with_snapshot, snapshot_write_method)
             if not result:
                 logger.error(f"Failed to redo entity {entity_id}")
                 success = False
@@ -2247,7 +2328,7 @@ class PipelineManager:
         """
         logger.info(f"Stopping pipeline {pipeline_id}")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self.client.stop_pipeline, pipeline_id)
+        return await _in_executor(loop, self.client.stop_pipeline, pipeline_id)
     
     async def pause_entities(self, pipeline_id: str, entity_ids: List[str]) -> bool:
         """Stop specific entities in a pipeline
@@ -2265,9 +2346,7 @@ class PipelineManager:
         
         for entity_id in entity_ids:
             logger.info(f"Stopping entity {entity_id}")
-            result = await loop.run_in_executor(
-                None, self.client.stop_entity, pipeline_id, entity_id
-            )
+            result = await _in_executor(loop, self.client.stop_entity, pipeline_id, entity_id)
             if not result:
                 logger.error(f"Failed to stop entity {entity_id}")
                 success = False
@@ -2289,9 +2368,7 @@ class PipelineManager:
         """
         logger.info(f"Resyncing pipeline {pipeline_id} (snapshot_write_method={snapshot_write_method})")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.client.resync_pipeline, pipeline_id, snapshot_write_method
-        )
+        return await _in_executor(loop, self.client.resync_pipeline, pipeline_id, snapshot_write_method)
     
     async def resync_entities(self, pipeline_id: str, entity_ids: List[str], snapshot_write_method: str = 'UPSERT') -> bool:
         """Trigger a one-time snapshot for specific entities in a pipeline
@@ -2310,9 +2387,7 @@ class PipelineManager:
         
         for entity_id in entity_ids:
             logger.info(f"Resyncing entity {entity_id}")
-            result = await loop.run_in_executor(
-                None, self.client.resync_entity, pipeline_id, entity_id, snapshot_write_method
-            )
+            result = await _in_executor(loop, self.client.resync_entity, pipeline_id, entity_id, snapshot_write_method)
             if not result:
                 logger.error(f"Failed to resync entity {entity_id}")
                 success = False
@@ -2433,7 +2508,7 @@ class PipelineManager:
         """
         logger.info(f"Entering maintenance mode for pipeline {pipeline_id}")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self.client.enter_maintenance_mode, pipeline_id)
+        return await _in_executor(loop, self.client.enter_maintenance_mode, pipeline_id)
     
     async def exit_maintenance_mode(self, pipeline_id: str) -> bool:
         """Exit maintenance mode for a pipeline
@@ -2446,7 +2521,7 @@ class PipelineManager:
         """
         logger.info(f"Exiting maintenance mode for pipeline {pipeline_id}")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self.client.exit_maintenance_mode, pipeline_id)
+        return await _in_executor(loop, self.client.exit_maintenance_mode, pipeline_id)
 
     async def execute_query_studio(self, pipeline_id: str, agent_id: str, query_sql: str, saved_query_id: str = None, query_read_only: bool = True) -> bool:
         """Execute a Query Studio SQL query via CoreHub."""
@@ -2455,9 +2530,7 @@ class PipelineManager:
             pipeline_id, agent_id, saved_query_id, query_read_only,
         )
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.client.execute_query_studio, pipeline_id, agent_id, query_sql, saved_query_id, query_read_only
-        )
+        return await _in_executor(loop, self.client.execute_query_studio, pipeline_id, agent_id, query_sql, saved_query_id, query_read_only)
 
     async def execute_ai_agent_run(
         self,
@@ -2469,9 +2542,7 @@ class PipelineManager:
         wait: bool = True,
     ) -> bool:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
-            self.client.execute_ai_agent_run,
+        return await _in_executor(loop, self.client.execute_ai_agent_run,
             agent_alias,
             run_input,
             agent_version,
@@ -2484,33 +2555,25 @@ class PipelineManager:
         """POST a Visualize refresh to Core Hub; see CoreHubClient."""
         logger.info("Visualize refresh requested viz_id=%s schedule_id=%s", viz_id, schedule_id)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.client.execute_visualize_refresh, viz_id, parameters, schedule_id,
-        )
+        return await _in_executor(loop, self.client.execute_visualize_refresh, viz_id, parameters, schedule_id,)
 
     async def execute_corehub_backup(self, job_id, fired_at=None, manual: bool = False) -> dict:
         """POST a scheduled Core Hub backup run; see CoreHubClient."""
         logger.info("Core Hub backup requested job_id=%s manual=%s", job_id, manual)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.client.execute_corehub_backup, job_id, fired_at, manual,
-        )
+        return await _in_executor(loop, self.client.execute_corehub_backup, job_id, fired_at, manual,)
 
     async def execute_audit_action(self, action: str, pipeline_id: str, entity_ids=None) -> dict:
         """Start or stop a transactions audit; see CoreHubClient."""
         logger.info("Transactions audit %s requested pipeline=%s entities=%s", action, pipeline_id, entity_ids)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.client.execute_audit_action, action, pipeline_id, entity_ids,
-        )
+        return await _in_executor(loop, self.client.execute_audit_action, action, pipeline_id, entity_ids,)
 
     async def execute_audit_group_action(self, action: str, pipeline_id: str, group_ids=None) -> dict:
         """Start or stop the transactions audit of groups; see CoreHubClient."""
         logger.info("Transactions audit group %s requested pipeline=%s groups=%s", action, pipeline_id, group_ids)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.client.execute_audit_group_action, action, pipeline_id, group_ids,
-        )
+        return await _in_executor(loop, self.client.execute_audit_group_action, action, pipeline_id, group_ids,)
 
     async def execute_audit_purge(self, pipeline_id: str, older_than_days=None, entity_ids=None) -> dict:
         """Purge the transactions audit ledger; see CoreHubClient."""
@@ -2519,15 +2582,13 @@ class PipelineManager:
             pipeline_id, older_than_days, entity_ids,
         )
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.client.execute_audit_purge, pipeline_id, older_than_days, entity_ids,
-        )
+        return await _in_executor(loop, self.client.execute_audit_purge, pipeline_id, older_than_days, entity_ids,)
 
     async def execute_brain_reindex(self) -> tuple:
         """Rebuild the Enterprise brain and wait; see CoreHubClient."""
         logger.info("Enterprise brain reindex requested")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self.client.execute_brain_reindex)
+        return await _in_executor(loop, self.client.execute_brain_reindex)
 
     async def execute_entity_validation(
         self,
@@ -2542,9 +2603,7 @@ class PipelineManager:
             pipeline_id, entity_id, reconcile, mode,
         )
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
-            self.client.execute_entity_validation,
+        return await _in_executor(loop, self.client.execute_entity_validation,
             pipeline_id,
             entity_id,
             reconcile,

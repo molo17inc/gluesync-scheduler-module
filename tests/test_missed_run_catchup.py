@@ -331,3 +331,37 @@ async def test_run_missed_executes_in_order_and_survives_failures(module, monkey
     await service.run_missed(plan)
     assert [(c[0], c[1]) for c in calls] == [(1, "a"), (2, "b"), (3, "c")]
     assert not any(c[2] for c in calls), "replays must not block the event loop thread"
+
+
+# ---------------------------------------------------------------------------
+# GS-1495: missed runs reported to Core Hub
+# ---------------------------------------------------------------------------
+
+def test_skipped_misses_are_collected_for_the_missed_report(module):
+    job = make_job(job_id=7, name="nightly", next_run=datetime(2026, 6, 10, 12, 30, tzinfo=UTC))
+    now = datetime(2026, 6, 10, 12, 30, tzinfo=UTC) + GRACE + timedelta(seconds=1)
+    skipped = []
+    assert module.plan_missed_runs([job], now, skipped=skipped) == []
+    assert [(r.job_id, r.fire_time) for r in skipped] == [(7, datetime(2026, 6, 10, 12, 30, tzinfo=UTC))]
+
+
+def test_replay_runs_as_the_catch_up_run_of_the_missed_fire(module, monkeypatch):
+    from gluesync_scheduler.core import run_context
+    service = module.SchedulerService.get_instance()
+    seen = []
+    monkeypatch.setattr(service, "_execute_job", lambda job_id, name: seen.append(run_context.current()))
+    fire = datetime(2026, 6, 10, 12, 30, tzinfo=UTC)
+    asyncio.run(service.run_missed([module.MissedRun(fire, 3, "job-3")]))
+    assert seen[0].schedule_id == "3"
+    assert seen[0].catch_up_due_at == fire
+    assert seen[0].run_id
+
+
+def test_fire_missed_while_running_is_reported(module, monkeypatch):
+    from gluesync_scheduler.services import run_events
+    calls = []
+    monkeypatch.setattr(run_events, "report_missed_fire", lambda job_id, due: calls.append((job_id, due)))
+    due = datetime(2026, 6, 10, 12, 30, tzinfo=UTC)
+    module.SchedulerService._on_job_missed(SimpleNamespace(job_id="job_9", scheduled_run_time=due))
+    module.SchedulerService._on_job_missed(SimpleNamespace(job_id="other", scheduled_run_time=due))
+    assert calls == [(9, due)]
