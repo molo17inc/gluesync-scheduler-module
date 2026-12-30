@@ -80,8 +80,8 @@ These rules apply to every review, human or AI, of the merge request and of the 
   `models/models.py`, the validation and descriptions in `models/schemas.py` (jobs and chained events) and
   `models/trigger_schemas.py` (trigger flows), `_SINGLE_TASK_ACTIONS` and the run path in `services/job_service.py`, the action maps and the run path in
   `services/chain_execution_service.py`, `_RAW_PIPELINE_ACTIONS` / `_PATH_ID_ACTIONS` in `cli/job_runner.py`, its
-  internal route in `api/pipeline_router.py`, the Core Hub call in `core/play_pause.py`, the `task-types` sandbox
-  scenario and the README. Core Hub's MCP task list (`ChronosTools.kt`) and the UI schedule form are in other
+  internal route in `api/pipeline_router.py`, `_USER_INPUT_FIELDS` in `models/models.py` when its body
+  carries a user's text, the Core Hub call in `core/play_pause.py`, the `task-types` sandbox scenario and the README. Core Hub's MCP task list (`ChronosTools.kt`) and the UI schedule form are in other
   repositories: the description names them as follow-ups (!55, !56).
 - **The schema of every released database reaches the models in one start.** A new column comes with a migration in
   `migrations/`, registered in `MIGRATIONS` (`gluesync_scheduler/db/migrate.py`) after the migration that creates its

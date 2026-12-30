@@ -24,4 +24,5 @@ def db_url_for_logs(url: str) -> str:
     if not is_file and url.count("@") > separators:
         # A part of the credentials may have been read as something else.
         return _NOT_SHOWN
-    return parsed.set(query={}).render_as_string(hide_password=True)
+    shown = parsed.set(query={}).render_as_string(hide_password=True)
+    return f"{shown} (query hidden)" if parsed.query else shown

@@ -207,6 +207,8 @@ def test_migration_hides_the_database_password(monkeypatch, caplog, module_name)
             module.main()
 
     assert "Using DB_URL: postgresql://chronos:***@db.test/chronos" in caplog.text
+    if module_name != "migrate_add_settings_table":  # the only one whose main() does not log the URL
+        assert "Running migration with database: postgresql://chronos:***@db.test/chronos" in caplog.text
     assert DB_PASSWORD not in caplog.text
 
 
@@ -215,7 +217,7 @@ def test_migration_hides_the_database_password(monkeypatch, caplog, module_name)
     [
         ("sqlite:////app/data/scheduler.db", "sqlite:////app/data/scheduler.db"),
         ("sqlite:///C:/app/data/scheduler.db", "sqlite:///C:/app/data/scheduler.db"),
-        (DB_URL_WITH_PASSWORD, "postgresql://chronos:***@db.test/chronos"),
+        (DB_URL_WITH_PASSWORD, "postgresql://chronos:***@db.test/chronos (query hidden)"),
         ("postgresql://db.test/chronos", "postgresql://db.test/chronos"),
         ("postgresql://chronos@db.test/chronos", "postgresql://chronos@db.test/chronos"),
         ("sqlite:////home/me@work/scheduler.db", "sqlite:////home/me@work/scheduler.db"),
