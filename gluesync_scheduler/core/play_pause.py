@@ -32,7 +32,7 @@ import logging
 import logging.handlers
 import asyncio
 from contextlib import contextmanager
-from typing import Dict, List, Optional, Any, Set, Union
+from typing import Dict, List, Optional, Any, Set, Tuple, Union
 from datetime import datetime, timezone
 
 import requests
@@ -929,6 +929,27 @@ class CoreHubClient:
                 pending.add(eid)
         return pending
 
+    def _read_still_active(self, pipeline_id: str, target_ids: Set[str]) -> Tuple[Optional[Set[str]], Optional[str]]:
+        """The target entities still Active; None, with the reason if there is one, when their status could not be read."""
+        statuses = None
+        try:
+            with _errors_set_aside() as errors:
+                statuses = self.read_entity_statuses(pipeline_id)
+        except CoreHubRejected as exc:
+            if exc.status_code == 404:
+                # The stop before this call found the pipeline, so what is missing is the route (Core Hub before 2.2.9).
+                logger.warning("Core Hub has no entity status for pipeline %s; proceeding without polling", pipeline_id)
+                return set(), None
+        if statuses is None:
+            return None, errors[-1] if errors else None
+        still_active = self._pending_settled_ids(statuses, target_ids)
+        if not still_active:
+            logger.info(
+                f"All {len(target_ids)} target entity(ies) in pipeline "
+                f"{pipeline_id} are now settled (Hold, Error, or Warning)"
+            )
+        return still_active, None
+
     def _wait_for_entities_settled(self, pipeline_id: str, entity_ids: List[str],
                                    timeout: Optional[float] = None,
                                    poll_interval: Optional[float] = None,
@@ -968,27 +989,13 @@ class CoreHubClient:
         )
 
         while True:
-            statuses = None
-            try:
-                with _errors_set_aside() as errors:
-                    statuses = self.read_entity_statuses(pipeline_id)
-            except CoreHubRejected as exc:
-                if exc.status_code == 404:
-                    # The stop before this call found the pipeline, so what is missing is the route (Core Hub before 2.2.9).
-                    logger.warning("Core Hub has no entity status for pipeline %s; proceeding without polling", pipeline_id)
-                    return True
-            if statuses is None:
-                error = errors[-1] if errors else None
-            else:
-                still_active = self._pending_settled_ids(statuses, target_ids)
-                if not still_active:
-                    logger.info(
-                        f"All {len(target_ids)} target entity(ies) in pipeline "
-                        f"{pipeline_id} are now settled (Hold, Error, or Warning)"
-                    )
-                    return True
-                if still_active != pending:
-                    logger.info("Pipeline %s: still waiting on %s", pipeline_id, sorted(still_active))
+            still_active, read_error = self._read_still_active(pipeline_id, target_ids)
+            if still_active is None:
+                error = read_error
+            elif not still_active:
+                return True
+            elif still_active != pending:
+                logger.info("Pipeline %s: still waiting on %s", pipeline_id, sorted(still_active))
                 pending = still_active
             if time.time() >= deadline:
                 break
