@@ -997,9 +997,10 @@ A stop can also come while Chronos replays the runs it missed while it
 was down. The replay in progress ends like any other run. The ones not
 started wait for the next start, which replays them within the same
 limits. A job disabled or given a new schedule before that start is not
-replayed. A job run by hand in the meantime is: replays run in the order
-in which the jobs were due, so an exit from maintenance or a start still
-follows the enter or the stop before it.
+replayed. A job run by hand while its replay waits is still replayed.
+An exit from maintenance that succeeds drops the replays of the enters of
+its pipeline that were due before it, and a start of a pipeline those of
+the stops: they would leave it in maintenance, or stopped.
 
 ## Disaster recovery
 

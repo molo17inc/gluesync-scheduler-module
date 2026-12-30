@@ -378,6 +378,7 @@ class Chronos:
         self.module = module
         self.session_factory = session_factory
         self.runs = []  # the jobs whose command reached Core Hub
+        self.failing_job = None
         self.blocked_job = None  # the run of this job lasts until release is set
         self.started = threading.Event()
         self.release = threading.Event()
@@ -397,6 +398,8 @@ class Chronos:
         if job.name == self.blocked_job:
             self.started.set()
             assert self.release.wait(10)
+        if job.name == self.failing_job:
+            return False, "Failed to connect", {}
         return True, "done", {}
 
     def job(self, job_id):
@@ -520,18 +523,55 @@ async def test_replay_killed_once_it_is_recorded_is_not_repeated(module, chronos
     (TaskType.PIPELINE_ENTER_MAINTENANCE, TaskType.PIPELINE_EXIT_MAINTENANCE),
     (TaskType.PIPELINE_STOP, TaskType.PIPELINE_START),
 ])
-async def test_a_run_by_hand_does_not_leave_only_the_older_replay(chronos, older, newer):
+@pytest.mark.parametrize("fails, runs", [
+    (False, ["newer", "newer"]),
+    (True, ["newer", "older", "newer"]),
+])
+async def test_a_run_by_hand_does_not_leave_only_the_older_replay(chronos, older, newer, fails, runs):
     """Else the pipeline ends in maintenance, or stopped."""
     chronos.add_job("older", minutes_ago(10), older)
     newer_id = chronos.add_job("newer", minutes_ago(5), newer)
     chronos.start()
+    chronos.failing_job = "newer" if fails else None
     with chronos.session_factory() as db:
         job_service.JobService(db).run_job(newer_id, manual=True)
+    chronos.failing_job = None
     # Chronos stops before the replays
 
     await chronos.replay(chronos.start())
-    assert chronos.runs == ["newer", "older", "newer"]
+    assert chronos.runs == runs
     assert chronos.start() == []
+
+
+@pytest.mark.parametrize("case, waits", [
+    ("due now", False),
+    ("missed as well", False),
+    ("fails", True),
+    ("another pipeline", True),
+])
+async def test_an_exit_on_schedule_drops_the_older_waiting_enter(module, chronos, case, waits):
+    """Else the next start puts the pipeline back in maintenance until the next exit."""
+    enter_id = chronos.add_job("enter", minutes_ago(10))
+    exit_fire = minutes_ago(5) if case == "missed as well" else datetime.now(UTC) + timedelta(hours=1)
+    exit_id = chronos.add_job("exit", exit_fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    if case == "another pipeline":
+        with chronos.session_factory() as db:
+            db.get(ScheduledJob, exit_id).pipeline_id = "p2"
+            db.commit()
+    if case == "fails":
+        chronos.failing_job = "exit"
+    chronos.start()
+    module.SchedulerService.get_instance()._execute_job(exit_id, "exit")
+    # Chronos stops before the replays
+
+    assert [run.job_id for run in chronos.start()] == ([enter_id] if waits else [])
+
+
+async def test_the_replay_of_an_exit_keeps_the_later_enter(chronos):
+    chronos.add_job("exit", minutes_ago(10), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    enter_id = chronos.add_job("enter", minutes_ago(5))
+    await chronos.stop_during_replay_of("exit", chronos.start())
+    assert [run.job_id for run in chronos.start()] == [enter_id]
 
 
 async def test_a_later_scheduled_run_drops_the_waiting_replay(module, chronos):

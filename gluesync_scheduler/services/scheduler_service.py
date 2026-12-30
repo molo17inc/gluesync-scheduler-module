@@ -215,7 +215,7 @@ def _fire_to_replay(job: ScheduledJob, now: datetime) -> Optional[datetime]:
     """
     The latest fire time of the job that never ran: one that passed since the persisted next_run, or
     missed_run_at, which an earlier start planned to replay and did not before it stopped. A last_run
-    after missed_run_at does not count: only a run by hand leaves both.
+    after missed_run_at does not count: a run by hand or by the job runner leaves both.
     """
     missed = latest_missed_fire(_trigger_for_job(job)[0], job.next_run, job.last_run, now)
     waiting = _as_utc(job.missed_run_at)
