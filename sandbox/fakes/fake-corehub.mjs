@@ -49,6 +49,7 @@ const seedPipelines = () => {
       active: true,
       migrating: false,
       snapshotMs: 400,
+      resumeMs: 50,
       error: null,
     })),
     groups: [
@@ -291,15 +292,16 @@ const snapshotTimers = new WeakMap(); // entity -> its running snapshot
 
 // Stops what the entity is doing; true when it was doing something.
 const halt = e => {
-  const running = e.active || e.migrating;
+  if (!e.active && !e.migrating) return false;
   clearTimeout(snapshotTimers.get(e));
   e.active = false;
   e.migrating = false;
-  return running;
+  return true;
 };
 
 // Like Core Hub 2.3.3.5 (measured): one event per entity whose state changes and never a GROUP_* one, none for a redo
-// without snapshot, and the end of a snapshot is reported without the group. `snapshotMs` is settable per entity.
+// without snapshot, and the end of a snapshot is reported without the group. Between a snapshot and CDC the entity shows
+// as doing nothing and a stop does not reach it. `snapshotMs` and `resumeMs` are settable per entity.
 const syncCommand = (p, action, q, tag) => {
   const targets = selectEntities(p, q);
   if (!targets) return json(404, { message: q.get('entity') ? `Entity ${q.get('entity')} not found` : `Group ${q.get('groupId')} not found` });
@@ -308,13 +310,16 @@ const syncCommand = (p, action, q, tag) => {
   const report = (event, e) => emit(event, { pipelineId: p.id, entityId: e.id, groupId: e.groupId, tag });
   const snapshot = (e, thenSync) => {
     e.migrating = true;
+    e.active = thenSync;
     const timer = setTimeout(() => {
       e.migrating = false;
       emit('ENTITY_SNAPSHOT_COMPLETED', { pipelineId: p.id, entityId: e.id, tag });
-      if (thenSync) {
+      if (!thenSync) return;
+      e.active = false;
+      setTimeout(() => {
         e.active = true;
         report('ENTITY_CDC_STARTED', e);
-      }
+      }, e.resumeMs);
     }, e.snapshotMs);
     snapshotTimers.set(e, timer);
   };

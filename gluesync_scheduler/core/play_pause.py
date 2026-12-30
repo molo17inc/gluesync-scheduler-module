@@ -246,6 +246,10 @@ def _query_studio_execute_succeeded(response, pipeline_id, agent_id) -> bool:
 
 
 
+class CoreHubRejected(Exception):
+    """Core Hub refused a request with a 4xx: asking again gives the same answer."""
+
+
 class CoreHubClient:
     """Client for interacting with the Gluesync Core Hub API"""
     
@@ -1004,17 +1008,23 @@ class CoreHubClient:
         return group_entity_ids
 
     def _get_list(self, path: str) -> Optional[List[Any]]:
-        """The JSON array Core Hub answers to a GET, or None when it could not be read."""
+        """The JSON array Core Hub answers to a GET; None when asking again may work. Raises CoreHubRejected on a 4xx.
+
+        A 401 left after the token refresh is not final: the SDK gets a new token when it connects again.
+        """
         response = self.fetch_core_hub(path, timeout=30)
-        if not isinstance(response, dict) or response.get('status') != 'success':
+        if not isinstance(response, dict):
             return None
-        entries = response.get('entities')
+        code = response.get('status_code') or 0
+        if 400 <= code < 500 and code != 401:
+            raise CoreHubRejected(f"Core Hub answered {code}: {str(response.get('message'))[:200]}")
+        entries = response.get('entities') if response.get('status') == 'success' else None
         return entries if isinstance(entries, list) else None
 
     def get_groups_entity_ids(self, pipeline_id: str, group_ids: List[str]) -> Optional[Set[str]]:
-        """IDs of the entities of the given groups, or None when Core Hub's answer could not be read.
+        """IDs of the entities of the given groups; None and CoreHubRejected as in _get_list.
 
-        ``_get_group_entity_ids`` cannot tell the two apart, and its ``/config/entities`` route is a 404 on Core Hub.
+        ``_get_group_entity_ids`` hides a failed read, and its ``/config/entities`` route is a 404 on Core Hub.
         """
         entries = self._get_list(f'/pipelines/{pipeline_id}/entities')
         if entries is None:
@@ -1022,12 +1032,9 @@ class CoreHubClient:
         entities = [entry['entity'] for entry in entries]
         return {entity['entityId'] for entity in entities if entity.get('groupId') in group_ids}
 
-    def get_snapshotting_entity_ids(self, pipeline_id: str) -> Optional[Set[str]]:
-        """IDs of the entities whose snapshot is queued or running, or None when it could not be read."""
-        entries = self._get_list(f'/pipelines/{pipeline_id}/entities-status')
-        if entries is None:
-            return None
-        return {entry['entityId'] for entry in entries if entry.get('isMigrationActive')}
+    def read_entity_statuses(self, pipeline_id: str) -> Optional[List[Dict[str, Any]]]:
+        """The status of every entity started at least once; None and CoreHubRejected as in _get_list."""
+        return self._get_list(f'/pipelines/{pipeline_id}/entities-status')
 
     def start_entity(self, pipeline_id: str, entity_id: str, with_snapshot: bool = False, snapshot_write_method: str = 'UPSERT') -> bool:
         """Start a specific entity in a pipeline"""

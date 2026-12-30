@@ -6,7 +6,7 @@ import asyncio
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -20,6 +20,8 @@ from gluesync_scheduler.services.chain_execution_service import ChainExecutionSe
 SNAPSHOT_STEPS = [TaskType.GROUP_START, TaskType.GROUP_SNAPSHOT, TaskType.GROUP_REDO]
 GROUP_STEPS = [*SNAPSHOT_STEPS, TaskType.GROUP_STOP]
 UNREADABLE = {"status": "error", "status_code": 500, "message": "down"}
+EXPIRED = {"status": "error", "status_code": 401, "message": "expired"}
+yield_to_loop = asyncio.sleep
 
 
 def _answer(entries):
@@ -35,10 +37,12 @@ ENTITIES = _answer([
 ])
 
 
-def _status(*migrating):
+def _status(*migrating, idle=(), error=None):
     """entities-status: n1 was never started, so Core Hub does not list it."""
     return _answer([
-        {"entityId": e, "isSyncActive": False, "isMigrationActive": e in migrating} for e in ("a1", "a2", "b1")
+        {"entityId": e, "isSyncActive": e not in idle, "isMigrationActive": e in migrating,
+         "errorState": {"message": error} if error and e in migrating else None}
+        for e in ("a1", "a2", "b1")
     ])
 
 
@@ -57,7 +61,7 @@ class Hub:
         return answers.pop(0) if len(answers) > 1 else answers[0]
 
 
-def _step(pos, mode, task_type, group_ids='["g1"]', timeout=5):
+def _step(pos, mode, task_type, group_ids='["g1"]', timeout=60):
     return SimpleNamespace(id=pos + 1, position=pos, task_type=task_type, execution_mode=mode, pipeline_id="p",
                            group_ids=group_ids, webhook_timeout_seconds=timeout)
 
@@ -65,7 +69,11 @@ def _step(pos, mode, task_type, group_ids='["g1"]', timeout=5):
 def _run(hub, job, events, execute=None):
     """Runs the chain; returns its errors, the positions of the events sent, and when each was sent (hub calls so far)."""
     svc = ChainExecutionService()
-    sent, errors = [], []
+    sent, errors, clock = [], [], [0.0]
+
+    async def advance(seconds):
+        clock[0] += seconds
+        await yield_to_loop(0)
 
     async def record(event, _db=None):
         ok = True if execute is None else await execute(event)
@@ -75,7 +83,8 @@ def _run(hub, job, events, execute=None):
     with patch.object(CoreHubClient, "_instance", None), \
             patch.object(CoreHubClient, "__init__", return_value=None), \
             patch.object(CoreHubClient, "fetch_core_hub", side_effect=hub.fetch), \
-            patch.object(chain_execution_service, "_GROUP_POLL_SECONDS", 0.01, create=True), \
+            patch.object(chain_execution_service, "time", SimpleNamespace(monotonic=lambda: clock[0]), create=True), \
+            patch.object(asyncio, "sleep", advance), \
             patch.object(svc, "_wait_for_webhook", AsyncMock(return_value=False)), \
             patch.object(svc, "_execute_chained_event", side_effect=record):
         asyncio.run(svc._run_chained_events(job, events, None, errors))
@@ -117,15 +126,43 @@ def test_the_snapshot_of_another_group_does_not_hold_the_chain():
 
 
 def test_an_unreadable_status_is_not_taken_for_the_end_of_the_snapshot():
-    hub = Hub(_status("a1"), UNREADABLE, None, _status("a1"), _status(), entities=(UNREADABLE, ENTITIES))
-    errors, sent = _run(hub, _job(TaskType.GROUP_SNAPSHOT), [_after()])
+    hub = Hub(_status("a1"), UNREADABLE, None, EXPIRED, _status(), entities=(UNREADABLE, ENTITIES))
+    errors, sent = _run(hub, _job(TaskType.GROUP_SNAPSHOT), [_after(timeout=60)])
     assert (errors, sent) == ([], [(0, 7)])
 
 
+@pytest.mark.parametrize("task_type", [TaskType.GROUP_START, TaskType.GROUP_REDO])
+def test_the_gap_between_the_snapshot_and_cdc_is_not_the_end(task_type):
+    """A stop sent in that gap stops nothing, and CDC then starts."""
+    errors, sent = _run(Hub(_status("a2"), _status(idle=["a2"]), _status()), _job(task_type), [_after()])
+    assert (errors, sent) == ([], [(0, 4)])
+
+
+def test_an_entity_that_stays_idle_after_its_snapshot_does_not_hold_the_chain():
+    errors, sent = _run(Hub(_status("a2"), _status(idle=["a2"])), _job(TaskType.GROUP_REDO), [_after(timeout=60)])
+    assert (errors, sent) == ([], [(0, 4)])
+
+
+def test_a_one_time_snapshot_leaves_its_entities_idle():
+    errors, sent = _run(Hub(_status(idle=["a1", "a2"])), _job(TaskType.GROUP_SNAPSHOT), [_after()])
+    assert (errors, sent) == ([], [(0, 2)])
+
+
 def test_a_group_still_snapshotting_at_the_timeout_fails_the_event():
-    errors, sent = _run(Hub(_status("a2")), _job(TaskType.GROUP_REDO), [_after(timeout=1)])
-    assert len(errors) == 1
+    hub = Hub(_status("a2", "b1", error="source table is locked"))
+    errors, sent = _run(hub, _job(TaskType.GROUP_REDO), [_after(timeout=60)])
+    assert errors == ["Chained event pos=0 (TaskType.PIPELINE_STOP) did not run: the group step before it did not end "
+                      "within 60 s: still snapshotting a2 (source table is locked)"]
     assert sent == []
+    assert hub.calls.count("entities-status") == 13
+
+
+def test_a_refused_read_fails_the_event_at_once():
+    refused = {"status": "error", "status_code": 404, "message": "Pipeline with id p not found"}
+    hub = Hub(refused)
+    errors, sent = _run(hub, _job(TaskType.GROUP_SNAPSHOT), [_after()])
+    assert "Core Hub answered 404: Pipeline with id p not found" in errors[0]
+    assert (sent, hub.calls) == ([], ["entities", "entities-status"])
 
 
 def test_the_groups_waited_for_are_those_of_the_preceding_chained_event():
@@ -138,7 +175,8 @@ def test_the_groups_waited_for_are_those_of_the_preceding_chained_event():
 
 def test_an_async_group_step_is_sent_before_its_end_is_looked_for():
     async def slow(event):
-        await asyncio.sleep(0.05 if event.position == 0 else 0)
+        for _ in range(50 if event.position == 0 else 0):
+            await yield_to_loop(0)
         return True
 
     events = [_step(0, ExecutionMode.ASYNC, TaskType.GROUP_SNAPSHOT), _step(1, ExecutionMode.SYNC, TaskType.PIPELINE_START)]
@@ -158,6 +196,35 @@ def test_a_failed_async_group_step_stops_the_chain(raises):
     errors, sent = _run(Hub(_status()), _job(TaskType.PIPELINE_STOP), events, fail)
     assert len(errors) == 1
     assert 1 not in [pos for pos, _ in sent]
+
+
+def test_the_timeout_covers_an_async_group_step_that_is_not_answered():
+    async def wait():
+        never = asyncio.get_running_loop().create_future()
+        await ChainExecutionService()._wait_for_preceding_group_step(_step(0, ExecutionMode.ASYNC, TaskType.GROUP_STOP), never, 0)
+
+    with pytest.raises(chain_execution_service.PrecedingStepError, match="Core Hub has not answered it"):
+        asyncio.run(wait())
+
+
+def test_the_startup_cleanup_removes_the_webhooks_of_older_releases_after_group_steps():
+    hooks = [
+        {"id": "chronos-sync-1", "enabledEvents": ["GROUP_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"]},
+        {"id": "chronos-sync-2", "enabledEvents": ["ENTITY_CDC_STOPPED"]},
+        {"id": "chronos-platform-1", "enabledEvents": ["GROUP_CDC_STARTED"]},
+        {"id": "customer", "enabledEvents": ["GROUP_CDC_STARTED"]},
+    ]
+    db = MagicMock()
+    db.query.return_value.filter.return_value.all.side_effect = [[SimpleNamespace(id=1), SimpleNamespace(id=2)], [SimpleNamespace(id=1)]]
+    put = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    with patch("gluesync_scheduler.db.database.SessionLocal", return_value=db), \
+            patch.object(chain_execution_service, "_get_corehub_base", return_value="http://hub"), \
+            patch.object(chain_execution_service, "_get_corehub_auth_headers", return_value={}), \
+            patch.object(chain_execution_service, "_get_webhook_list", AsyncMock(return_value=SimpleNamespace(status_code=200, json=lambda: hooks))), \
+            patch.object(chain_execution_service, "_put_webhook_list", put), \
+            patch.object(chain_execution_service.chain_execution_service, "_webhook_list_lock", None):
+        assert asyncio.run(ChainExecutionService.cleanup_stale_webhooks()) == 1
+    assert put.call_args[0][1] == hooks[1:]
 
 
 @pytest.mark.parametrize("task_type", GROUP_STEPS)

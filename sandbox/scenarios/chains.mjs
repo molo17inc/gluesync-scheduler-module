@@ -113,8 +113,9 @@ export default {
     // ---- a sync event after a group step runs once no entity of the group is snapshotting, though Core Hub raises no group event
     const [quick, slowest, otherGroup] = ents('pl-inventory', 1, 2, 3);
     const snapshotMs = 7000;
+    const resumeMs = 5000; // longer than the wait between two reads of the status, so that one falls before CDC resumes
     await setEntity('pl-inventory', quick, { snapshotMs: 500 });
-    await setEntity('pl-inventory', slowest, { snapshotMs });
+    await setEntity('pl-inventory', slowest, { snapshotMs, resumeMs });
     await setEntity('pl-inventory', otherGroup, { migrating: true });
     const group = { pipeline_id: 'pl-inventory', group_ids: ['grp-a'] };
     const next = { task_type: 'pipeline_stop', pipeline_id: 'pl-extra', execution_mode: 'sync', webhook_timeout_seconds: 30 };
@@ -144,7 +145,7 @@ export default {
       const sent = items.find(i => i.path.startsWith(`/pipelines/pl-inventory/commands/sync/${last}`));
       const followed = items.find(isNext);
       const waited = sent && followed ? new Date(followed.ts) - new Date(sent.ts) : undefined;
-      const least = with_snapshot || snapshots ? snapshotMs : 0;
+      const least = with_snapshot ? snapshotMs + resumeMs : snapshots ? snapshotMs : 0;
       ctx.check(`a sync event after ${label} runs ${least ? 'when the last entity of the group is done' : 'without waiting for an event'}`, waited >= least && waited < least + 8000, `sent ${waited} ms after ${last}`);
       const eventIds = (job.json?.chained_events || []).map(e => `chronos-sync-${e.id}`);
       ctx.check(`no Core Hub webhook is registered after ${label}`, eventIds.length > 0 && !eventIds.some(id => hookIds.includes(id)), JSON.stringify(hookIds));

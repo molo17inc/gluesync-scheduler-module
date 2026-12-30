@@ -355,6 +355,39 @@ _GROUP_TASK_TYPES = (*_GROUP_SNAPSHOT_TASK_TYPES, TaskType.GROUP_STOP)
 _GROUP_POLL_SECONDS = 5.0
 
 
+class PrecedingStepError(Exception):
+    """The step before a sync event failed or did not end in time; the message says why."""
+
+
+def _group_step_ended(task_type: TaskType, statuses: List[Dict[str, Any]], quiet_before: bool) -> bool:
+    """Whether a group step is over, from the status of its entities and whether none was snapshotting before.
+
+    Between the end of a snapshot and CDC, Core Hub shows an entity as doing nothing, and a stop sent then stops
+    nothing: after a start or redo, doing nothing counts only when it lasts.
+    """
+    if any(s.get("isMigrationActive") for s in statuses):
+        return False
+    return quiet_before or task_type == TaskType.GROUP_SNAPSHOT or all(s.get("isSyncActive") for s in statuses)
+
+
+def _follows_group_step(webhook: Dict[str, Any]) -> bool:
+    """Whether an older release registered this webhook for a sync event after a group step."""
+    return str(webhook.get("id", "")).startswith(_CHRONOS_WEBHOOK_PREFIX) and any(
+        str(event).startswith("GROUP_") for event in webhook.get("enabledEvents") or [])
+
+
+def _describe_snapshots(statuses: Optional[List[Dict[str, Any]]]) -> str:
+    """What a group step that did not end in time was last seen doing."""
+    if statuses is None:
+        return "Core Hub's entity status could not be read"
+    entities = []
+    for status in statuses:
+        if status.get("isMigrationActive"):
+            error = (status.get("errorState") or {}).get("message")
+            entities.append(f"{status['entityId']} ({error})" if error else status["entityId"])
+    return f"still snapshotting {', '.join(entities)}" if entities else "its entities are not running yet"
+
+
 # ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
@@ -431,7 +464,9 @@ class ChainExecutionService:
             self._pre_arrival.pop(key, None)
         logger.info("Active listening window closed for job %d", job_id)
 
-    def _sync_event_failure_message(self, event: ChainedJobEvent) -> str:
+    def _sync_event_failure_message(self, event: ChainedJobEvent, reason: Optional[str]) -> str:
+        if reason:
+            return f"Chained event pos={event.position} ({event.task_type}) did not run: {reason}"
         webhook_detail = getattr(self, '_last_webhook_error', None)
         if webhook_detail:
             return (
@@ -462,10 +497,14 @@ class ChainExecutionService:
                 # Sync: wait for the end of the preceding step, then fire the event.
                 preceding = job if index == 0 else events[index - 1]
                 sent = pending[-1] if index and preceding.execution_mode == ExecutionMode.ASYNC else None
-                success = await self._execute_sync_event(event, db, preceding, sent)
+                reason = None
+                try:
+                    success = await self._execute_sync_event(event, db, preceding, sent)
+                except PrecedingStepError as exc:
+                    success, reason = False, str(exc)
                 chronos_metrics.record_chain_step(event.task_type, ExecutionMode.SYNC, success)
                 if not success:
-                    err_msg = self._sync_event_failure_message(event)
+                    err_msg = self._sync_event_failure_message(event, reason)
                     logger.error(err_msg)
                     errors.append(err_msg)
                     break
@@ -1001,49 +1040,69 @@ class ChainExecutionService:
             return False
 
     @staticmethod
-    async def _wait_for_group_snapshots(step, timeout_seconds: int) -> bool:
-        """Wait until Core Hub snapshots no entity of the groups of ``step`` (a job or chained event).
+    async def _wait_for_group_step(step, deadline: float) -> None:
+        """Wait until the snapshots of the groups of ``step`` (a job or chained event) are over.
 
-        A snapshot that failed or was stopped is over too. An answer that cannot be read is asked for again.
+        A snapshot whose read fails is retried by Core Hub and stays active, so it is waited for until ``deadline``.
         """
-        from gluesync_scheduler.core.play_pause import CoreHubClient
+        from gluesync_scheduler.core.play_pause import CoreHubClient, CoreHubRejected
         client = CoreHubClient()
         group_ids = _parse_json_list(step.group_ids)
-        deadline = time.monotonic() + timeout_seconds
         entity_ids: Optional[Set[str]] = None
+        seen: Optional[List[Dict[str, Any]]] = None
+        quiet = False
         while True:
-            if entity_ids is None:
-                entity_ids = await asyncio.to_thread(client.get_groups_entity_ids, step.pipeline_id, group_ids)
-            if entity_ids is not None:
-                snapshotting = await asyncio.to_thread(client.get_snapshotting_entity_ids, step.pipeline_id)
-                if snapshotting is not None and not snapshotting & entity_ids:
-                    return True
+            try:
+                if entity_ids is None:
+                    entity_ids = await asyncio.to_thread(client.get_groups_entity_ids, step.pipeline_id, group_ids)
+                if entity_ids is not None:
+                    statuses = await asyncio.to_thread(client.read_entity_statuses, step.pipeline_id)
+                    if statuses is not None:
+                        seen = [s for s in statuses if s["entityId"] in entity_ids]
+                        if _group_step_ended(step.task_type, seen, quiet):
+                            return
+                        quiet = not any(s.get("isMigrationActive") for s in seen)
+            except CoreHubRejected as exc:
+                raise PrecedingStepError(f"the end of the group step before it cannot be read ({exc})") from exc
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return False
+                raise TimeoutError(_describe_snapshots(seen))
             await asyncio.sleep(min(_GROUP_POLL_SECONDS, remaining))
+
+    async def _wait_for_preceding_group_step(
+        self, preceding, sent: Optional["asyncio.Task"], timeout: int
+    ) -> None:
+        """Wait at most ``timeout`` for ``preceding`` to be sent and over; raises PrecedingStepError otherwise."""
+        deadline = time.monotonic() + timeout
+        try:
+            if sent is not None:
+                # Not sent yet, the step would be judged by the status of the entities before it.
+                done, _ = await asyncio.wait({sent}, timeout=timeout)
+                if not done:
+                    raise TimeoutError("Core Hub has not answered it")
+                if sent.exception() is not None or not sent.result():
+                    raise PrecedingStepError("the group step before it failed")
+            if preceding.task_type in _GROUP_SNAPSHOT_TASK_TYPES:
+                await self._wait_for_group_step(preceding, deadline)
+        except TimeoutError as exc:
+            chronos_metrics.record_chain_sync_wait_timeout()
+            raise PrecedingStepError(f"the group step before it did not end within {timeout} s: {exc}") from exc
 
     async def _wait_for_preceding_step(
         self, event: ChainedJobEvent, preceding, sent: Optional["asyncio.Task"]
     ) -> bool:
-        """Wait for the end of ``preceding``; False when it failed or did not end within the event's timeout."""
+        """Wait for the end of ``preceding``; False, or PrecedingStepError, when the event must not run."""
         timeout = event.webhook_timeout_seconds if event.webhook_timeout_seconds else 3600
-        if preceding.task_type in _GROUP_TASK_TYPES and sent is not None:
-            # An async step may not have reached Core Hub yet: its status would still be the one before it.
-            await asyncio.wait({sent})
-            if sent.exception() is not None or not sent.result():
-                logger.error("Sync event %d does not run: the group step before it failed", event.id)
-                return False
-        if preceding.task_type in _GROUP_SNAPSHOT_TASK_TYPES:
-            completed = await self._wait_for_group_snapshots(preceding, timeout)
-        elif not _task_type_to_webhook_events(preceding.task_type):
+        if preceding.task_type in _GROUP_TASK_TYPES:
+            await self._wait_for_preceding_group_step(preceding, sent, timeout)
+            return True
+        if not _task_type_to_webhook_events(preceding.task_type):
             logger.info(
                 "Skipping webhook wait for event %d — preceding task %s completes via HTTP",
                 event.id, preceding.task_type,
             )
             return True
-        else:
-            completed = await self._wait_for_webhook(str(event.id), timeout_seconds=timeout)
+        completed = await self._wait_for_webhook(str(event.id), timeout_seconds=timeout)
         if not completed:
             chronos_metrics.record_chain_sync_wait_timeout()
             logger.warning("Timed out waiting for the end of the preceding step for sync event %d", event.id)
@@ -1054,7 +1113,7 @@ class ChainExecutionService:
     ) -> bool:
         """Wait for the end of the preceding step (the job or a chained event), then fire the event.
 
-        ``sent`` is the task that sends the preceding step when that one is ASYNC.
+        ``sent`` is the task that sends the preceding step when that one is ASYNC. Raises PrecedingStepError.
         The active listening window is managed by ``execute_chain``.
         """
         correlation_key = str(event.id)
@@ -1210,7 +1269,8 @@ class ChainExecutionService:
         Called at startup.  Compares the webhooks in CoreHub against the
         ChainedJobEvent table:
           - Webhooks whose event ID no longer exists in DB are removed (orphans).
-          - Webhooks whose event still exists are left in place (persistent).
+          - Webhooks whose event still exists are left in place (persistent), but those an
+            older release registered after a group step: nothing waits for them any more.
         Returns the number of orphaned webhooks removed.
         """
         removed = 0
@@ -1260,7 +1320,7 @@ class ChainExecutionService:
                     w for w in existing
                     if str(w.get("id", "")).startswith(chronos_prefixes)
                 ]
-                orphans = [w for w in chronos_webhooks if w.get("id") not in valid_ids]
+                orphans = [w for w in chronos_webhooks if w.get("id") not in valid_ids or _follows_group_step(w)]
 
                 if not orphans:
                     logger.info("No orphaned chronos webhooks found in corehub (%d valid)", len(chronos_webhooks))
