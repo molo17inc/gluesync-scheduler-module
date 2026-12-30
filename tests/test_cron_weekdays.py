@@ -238,6 +238,14 @@ def test_an_exit_from_maintenance_missed_on_an_old_day_is_replayed_whatever_its_
     assert replays == [day(13)]
 
 
+def test_a_fire_missed_on_an_old_day_too_long_ago_is_reported(module, upgrade):
+    """Not replayed after an hour, but Core Hub is told: the upgrade drops no miss on its own."""
+    replays, job = upgrade("0 9 * * 1-5", day(13), now=day(14, 20))
+    skipped = []
+    module.plan_missed_runs([job], day(14, 20), skipped)
+    assert (replays, [run.fire_time for run in skipped]) == ([], [day(13)])
+
+
 @pytest.mark.parametrize("next_run", [day(5), day(6), day(8), day(9)])
 def test_a_fire_the_job_never_had_is_not_replayed(upgrade, next_run):
     """1-5 did not fire on Monday, whatever the next_run stored: croniter's, or the scheduler's."""
