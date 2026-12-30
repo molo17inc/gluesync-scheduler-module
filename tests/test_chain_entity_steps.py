@@ -158,7 +158,8 @@ def test_an_event_on_another_pipeline_runs(task_type):
               statuses={"e1": SNAPSHOT, "e2": SNAPSHOT} if done == CDC or task_type in SNAPSHOT_STEPS else {})
     errors, sent = _run(hub, _job(task_type), _after(pipeline_id="q", entity_ids=["x"]))
     assert errors == []
-    assert len(sent) == 1 and sent[0][1] <= 5
+    assert [position for position, _ in sent] == [0]
+    assert sent[0][1] <= 5
 
 
 def test_an_event_on_other_entities_runs_after_the_end_of_an_exit_from_maintenance():

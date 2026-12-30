@@ -182,7 +182,8 @@ def test_an_entity_deleted_during_its_snapshot_does_not_fail_the_event():
 
 def test_a_timeout_shorter_than_the_wait_for_cdc_says_so():
     errors, sent = _run(Hub(_status(idle=["a2"])), _job(TaskType.GROUP_START), [_after(timeout=30)])
-    assert "a2 not running CDC yet" in errors[0] and "up to 60 s" in errors[0]
+    assert "a2 not running CDC yet" in errors[0]
+    assert "up to 60 s" in errors[0]
     assert sent == []
 
 
@@ -253,5 +254,6 @@ def test_the_timeout_covers_an_async_group_step_that_is_not_answered():
         with patch.object(asyncio, "wait", AsyncMock(return_value=(set(), {never}))):
             await ChainExecutionService()._wait_for_preceding_step(_after(), _step(0, ExecutionMode.ASYNC, TaskType.GROUP_STOP), never)
 
+    waiting = wait()
     with pytest.raises(chain_execution_service.PrecedingStepError, match="Core Hub has not answered it"):
-        asyncio.run(wait())
+        asyncio.run(waiting)

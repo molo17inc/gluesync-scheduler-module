@@ -1154,9 +1154,9 @@ class ChainExecutionService:
             raise PrecedingStepError(f"the end of the step before it cannot be read ({exc})") from exc
 
     @staticmethod
-    async def _wait_until_sent(sent: "asyncio.Task", timeout: int) -> None:
+    async def _wait_until_sent(sent: "asyncio.Task", timeout_seconds: int) -> None:
         """Wait for Core Hub's answer to an ASYNC step: before it, the entities still show what they did before the step."""
-        done, _ = await asyncio.wait({sent}, timeout=timeout)
+        done, _ = await asyncio.wait({sent}, timeout=timeout_seconds)
         if not done:
             raise TimeoutError("Core Hub has not answered it")
         if sent.exception() is not None or not sent.result():
