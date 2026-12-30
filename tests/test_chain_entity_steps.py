@@ -216,6 +216,33 @@ def test_the_timeout_says_that_the_progress_of_the_snapshots_cannot_be_read(task
     assert sent == []
 
 
+def test_an_answer_of_core_hub_in_another_shape_fails_the_event():
+    hub = Hub()
+    fetch = hub.fetch
+
+    def without_ids(path, *args, **kwargs):
+        answer = fetch(path, *args, **kwargs)
+        for status in answer["entities"]:
+            del status["entityId"]
+        return answer
+
+    hub.fetch = without_ids
+    errors, sent = _run(hub, _job(TaskType.PIPELINE_START), _after())
+    assert errors == ["Chained event pos=0 (TaskType.PIPELINE_STOP) did not run: Core Hub's answer about the step before "
+                      "it was not understood (KeyError('entityId'))"]
+    assert sent == []
+
+
+def test_the_registration_error_of_a_deleted_event_is_forgotten():
+    """SQLite gives its ID to another event."""
+    errors = {4: "HTTP 500", 5: "HTTP 500"}
+    service = ChainExecutionService()
+    with patch.object(ChainExecutionService, "_webhook_errors", errors), \
+            patch.object(service, "_delete_webhooks_batch", AsyncMock()):
+        service.sync_delete_webhooks_for_events([4])
+    assert errors == {5: "HTTP 500"}
+
+
 def test_the_step_waited_for_is_the_preceding_chained_event():
     hub = Hub((17, {"e2": IDLE}, "ENTITY_SNAPSHOT_COMPLETED"), statuses={"e1": SNAPSHOT, "e2": SNAPSHOT})
     events = _event(0, TaskType.ENTITY_SNAPSHOT, entity_ids=["e2"]), _event(1, TaskType.PIPELINE_START, pipeline_id="q")

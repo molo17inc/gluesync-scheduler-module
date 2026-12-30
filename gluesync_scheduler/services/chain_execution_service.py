@@ -538,7 +538,8 @@ class ChainExecutionService:
                 # Clean up any stale pre-arrival buffer from a previous run
                 self._pre_arrival.pop(key, None)
 
-        self._active_listeners.update(sync_event_keys)
+        with self._listeners_lock:
+            self._active_listeners.update(sync_event_keys)
         logger.info(
             "Active listening window opened for job %d: %d sync event(s) %s",
             job.id, len(sync_event_keys), sorted(sync_event_keys) if sync_event_keys else "[]",
@@ -824,6 +825,8 @@ class ChainExecutionService:
         """
         if not event_ids:
             return
+        for event_id in event_ids:
+            self._webhook_errors.pop(event_id, None)
         webhook_ids = [f"{_CHRONOS_WEBHOOK_PREFIX}{eid}" for eid in event_ids]
         try:
             _run_coroutine_blocking(
@@ -1152,6 +1155,9 @@ class ChainExecutionService:
                 await asyncio.sleep(min(_STATUS_POLL_SECONDS, remaining))
         except CoreHubRejected as exc:
             raise PrecedingStepError(f"the end of the step before it cannot be read ({exc})") from exc
+        except (KeyError, TypeError, AttributeError) as exc:
+            logger.exception("Unexpected answer of Core Hub about pipeline %s", step.pipeline_id)
+            raise PrecedingStepError(f"Core Hub's answer about the step before it was not understood ({exc!r})") from exc
 
     @staticmethod
     async def _wait_until_sent(sent: "asyncio.Task", timeout_seconds: int) -> None:

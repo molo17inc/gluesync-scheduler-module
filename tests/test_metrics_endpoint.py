@@ -361,7 +361,7 @@ async def test_chain_records_run_steps_and_sync_timeout():
     with patch.object(svc, "_execute_chained_event", return_value=True), \
             patch.object(svc, "_wait_for_webhook", side_effect=never_called_back), \
             patch.object(svc, "_open_sync_listening_window", return_value=[]), \
-            patch.object(svc, "_close_sync_listening_window"), \
+            patch.object(svc, "_close_sync_listening_window", return_value=None), \
             patch.object(svc, "_persist_chain_errors"):
         result = await svc.execute_chain(parent, db)
 
