@@ -19,6 +19,7 @@ A Chronos release is not finished until its changelog is in the docs. Every rele
 5. **GA.** Tag `release-<year>.<major>.<patch>` on the same commit ([GA version numbers](#ga-version-numbers)); its pipeline must pass. It publishes the images, moves `latest`, signs the images and sets the GA version in the agent catalog. When `sign-images` fails, `latest` already points to images without a signature: what to do is in the [quality gates](AGENTS.md#quality-gates).
 6. **Docs changelog** (gluesync-docs-contents, MR to `master`):
    - add the release to `src/gluesync/v2.3/modules/gs-modules/pages/chronos-changelog.adoc`: what changed for the user since the previous GA, one bullet per change, with the support ticket where there is one (compare `git log --first-parent release-<previous>..release-<new>`; a hotfix GA cut from a branch may not contain everything that is on `main`);
+   - in the first GA numbered by year, say that Chronos versions are now `<year>.<major>.<patch>` and that it comes after `0.3.9`;
    - update the configuration table in `chronos-intro.adoc` when environment variables or their defaults change.
 
    Merging the docs MR publishes the release notes to the portal.
@@ -33,4 +34,4 @@ A GA is numbered `<year>.<major>.<patch>`, as Oneglue releases are. Alpha (`0.0.
 - `<major>` starts at `1`. It goes up only for a release with a breaking change, and `<patch>` then restarts at `0`. A new year keeps it.
 - `<patch>` is the patch of the last GA plus one. The first GA of a new year restarts it at `0`: `2027.1.0` after `2026.1.<n>`.
 
-The last GA of the old numbering is `0.3.9`, so the first one of this numbering is `2026.1.10`, or `2027.1.0` when it is tagged in 2027. After it, no `0.x` GA is released any more, a hotfix included: Conductor compares the numbers and would take it for a downgrade. The tag has no `v` and no leading zeros. `tests/test_release_tags.py` checks that the pipeline reads the version from these tags.
+The last GA of the old numbering is `0.3.9`, so the first one of this numbering is `2026.1.10`, or `2027.1.0` when it is tagged in 2027. `0.3.10` was announced in the docs changelog and in the portal's Versions table but never tagged: before the next GA, its docs entry takes the number and the date that really ship, and its Versions row is corrected or removed, since the trial upgrade kit starts from the newest GA of that table. Once a GA of this numbering is out, no `0.x` GA is released any more, a hotfix included: Conductor compares the numbers and would take it for a downgrade. The tag has no `v` and no leading zeros. `tests/test_release_tags.py` checks that the pipeline reads the version from these tags.
