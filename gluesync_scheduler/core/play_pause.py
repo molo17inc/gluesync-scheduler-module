@@ -198,6 +198,7 @@ def _is_run_event_reply(response) -> bool:
     try:
         data = response.json()
     except Exception:
+        logger.debug("The answer to a run event is not readable JSON", exc_info=True)
         return False
     return isinstance(data, dict) and any(key in data for key in ("accepted", "duplicate", "suppressed"))
 
@@ -543,11 +544,12 @@ class CoreHubClient:
 
     @staticmethod
     def _peek_token():
-        """The SDK token as it is now: no log line, no reinitialisation, no event loop."""
+        """The SDK token as it is now: no log line above debug, no reinitialisation, no event loop."""
         try:
             if gluesync_sdk_client and gluesync_sdk_client.is_initialized:
                 return getattr(gluesync_sdk_client, "token", None) or None
         except Exception:
+            logger.debug("Could not read the SDK token for a run event", exc_info=True)
             return None
         return None
 

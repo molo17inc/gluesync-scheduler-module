@@ -242,6 +242,23 @@ def test_peek_token_is_quiet_and_never_reinitialises(hub_client, caplog):
     assert caplog.records == []
 
 
+def test_failures_dropped_by_the_run_event_post_leave_a_debug_line(hub_client, caplog):
+    from gluesync_scheduler.core import play_pause
+
+    class BrokenSdk:
+        @property
+        def is_initialized(self):
+            raise RuntimeError("sdk broke")
+
+    unreadable = SimpleNamespace(headers={"Content-Type": "application/json"}, json=MagicMock(side_effect=ValueError("bad body")))
+    with patch.object(play_pause, "gluesync_sdk_client", BrokenSdk()), caplog.at_level(logging.DEBUG):
+        assert hub_client._peek_token() is None
+        assert play_pause._is_run_event_reply(unreadable) is False
+    assert [r.levelno for r in caplog.records] == [logging.DEBUG, logging.DEBUG]
+    assert "sdk broke" in caplog.text
+    assert "bad body" in caplog.text
+
+
 def test_post_run_event_retries_a_401_once_with_a_changed_token(hub_client):
     from gluesync_scheduler.core.play_pause import CoreHubClient
     unauthorized = hub_response(401, "Unauthorized")
