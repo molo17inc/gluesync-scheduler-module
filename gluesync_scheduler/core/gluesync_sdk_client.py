@@ -59,6 +59,8 @@ logging.basicConfig(
 # At DEBUG the websockets library logs the headers and frames of the SDK handshake, which carry the
 # licence and the sign-in token: keep it at INFO, or at LOG_LEVEL when that is higher.
 logging.getLogger("websockets").setLevel(max(log_level, logging.INFO))
+# The INFO lines of the SDK's keystore loading are not free of secrets: only its warnings are kept.
+logging.getLogger("gluesync_sdk.utils").setLevel(max(log_level, logging.WARNING))
 logger = logging.getLogger(__name__)
 
 

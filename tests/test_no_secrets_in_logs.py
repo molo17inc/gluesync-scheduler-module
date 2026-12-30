@@ -1,7 +1,9 @@
-"""No part of a sign-in token, nor any other secret, reaches the logs, whatever the level.
+"""Secrets that must not reach the logs, whatever the level.
 
-Every secret below is made up. A fragment counts as a leak too: the start and the end of a token
-are checked next to the whole value.
+Covered: the sign-in token in the Core Hub calls and in the SDK handshake (with the licence), the
+values bound to a failed SQL statement, and the SDK's keystore loading. Every secret below is made
+up. A fragment counts as a leak too: the start and the end of a token are checked next to the
+whole value.
 """
 
 import logging
@@ -98,6 +100,16 @@ def test_websocket_handshake_is_not_logged_at_debug(caplog):
 
     _assert_not_leaked(licence, caplog.text)
     _assert_not_leaked(TOKEN, caplog.text)
+
+
+def test_sdk_keystore_loading_logs_only_its_warnings(caplog):
+    """The SDK is a stub in the tests, so this writes to its logger as the SDK does."""
+    sdk_logger = logging.getLogger("gluesync_sdk.utils")
+    with caplog.at_level(logging.DEBUG):
+        sdk_logger.info("keystore opened with made-up-password")
+        sdk_logger.warning("keystore not readable")
+
+    assert caplog.messages == ["keystore not readable"]
 
 
 def test_database_error_does_not_carry_the_bound_values():
