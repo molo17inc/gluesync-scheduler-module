@@ -646,8 +646,7 @@ async def shutdown_event():
     if _corehub_link_task is not None and not _corehub_link_task.done():
         _corehub_link_task.cancel()
 
-    # Then what starts runs: the HTTP server is closed by now, so a run started from here on
-    # would fail
+    # Then what starts runs. The stop signal already holds back new ones (see stop_signal.py)
     if _catchup_task is not None and not _catchup_task.done():
         _catchup_task.cancel()
     try:

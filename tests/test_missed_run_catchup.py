@@ -36,7 +36,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import create_engine
@@ -333,8 +333,10 @@ async def test_run_missed_executes_in_order_and_survives_failures(module, monkey
         calls.append((job_id, job_name, threading.current_thread() is threading.main_thread()))
         if job_id == 2:
             raise RuntimeError("boom")
+        return True
 
     monkeypatch.setattr(service, "_execute_job", fake_execute)
+    monkeypatch.setattr(service, "_still_waiting", lambda run: True)
     fire = datetime(2026, 6, 10, 12, 30, tzinfo=UTC)
     plan = [module.MissedRun(fire, 1, "a"), module.MissedRun(fire, 2, "b"), module.MissedRun(fire, 3, "c")]
     await service.run_missed(plan)
@@ -358,6 +360,7 @@ def test_replay_runs_as_the_catch_up_run_of_the_missed_fire(module, monkeypatch)
     from gluesync_scheduler.core import run_context
     service = module.SchedulerService.get_instance()
     seen = []
+    monkeypatch.setattr(service, "_still_waiting", lambda run: True)
     monkeypatch.setattr(service, "_execute_job", lambda job_id, name, due: seen.append(run_context.current()))
     fire = datetime(2026, 6, 10, 12, 30, tzinfo=UTC)
     asyncio.run(service.run_missed([module.MissedRun(fire, 3, "job-3")]))
@@ -376,7 +379,7 @@ def test_fire_missed_while_running_is_reported(module, monkeypatch):
     assert calls == [(9, due)]
 
 
-def test_a_job_run_counts_as_in_progress(module, monkeypatch):
+def test_a_job_run_counts_as_in_progress(module, chronos, monkeypatch):
     """The shutdown keeps the Core Hub connection for as long as a run needs it."""
     from gluesync_scheduler.core import runs_in_progress
 
@@ -406,7 +409,7 @@ def run_with_result(chronos, monkeypatch, tmp_path, success, message):
     monkeypatch.setattr(job_service.JobService, "_execute_job_logic", lambda *args, **kwargs: (success, message, {}))
     job_id = chronos.add_job("job", minutes_ago(10))
     chronos.start()
-    chronos.module.SchedulerService.get_instance()._execute_job(job_id, "job")
+    assert chronos.module.SchedulerService.get_instance()._execute_job(job_id, "job") is True
 
     def log(name):
         path = tmp_path / name
@@ -656,9 +659,15 @@ async def test_the_replay_of_an_exit_keeps_the_later_enter(chronos, rescheduled)
     exit_id = chronos.add_job("exit", minutes_ago(10), TaskType.PIPELINE_EXIT_MAINTENANCE)
     enter_id = chronos.add_job("enter", minutes_ago(5))
     plan = chronos.start()
-    if rescheduled:  # clears the missed_run_at of the exit, whose replay is planned already
+    execute = chronos.execute
+
+    def reschedule_then_execute(*args, **kwargs):  # clears the missed_run_at of the exit, whose replay has begun
         with chronos.session_factory() as db:
             job_service.JobService(db).update_job(exit_id, JobUpdate(cron_expression="0 0 1 1 *"))
+        return execute(*args, **kwargs)
+
+    if rescheduled:
+        chronos.execute = reschedule_then_execute
     await chronos.stop_during_replay_of("exit", plan)
     assert [run.job_id for run in chronos.start()] == [enter_id]
 
@@ -810,6 +819,54 @@ async def test_job_changed_during_the_job_load_is_not_replayed(chronos, monkeypa
     if change != "deleted":
         assert chronos.job(second_id).missed_run_at is None
     assert (scheduler.scheduler.get_job(f"job_{second_id}") is not None) == (change == "rescheduled")
+
+
+@pytest.mark.parametrize("change, runs", [
+    ("exit by hand", ["first", "exit"]),
+    ("exit on schedule", ["first", "exit"]),
+    ("disabled", ["first"]),
+    ("disabled by Chronos", ["first"]),
+    ("rescheduled", ["first"]),
+    ("deleted", ["first"]),
+    ("renamed", ["first", "second"]),
+])
+async def test_replay_dropped_while_it_is_queued_does_not_run(module, chronos, monkeypatch, change, runs):
+    """The catch-up is a list made at the start: a replay in it can become pointless before its turn."""
+    first_id = chronos.add_job("first", minutes_ago(10))
+    second_id = chronos.add_job("second", minutes_ago(5))
+    exit_id = chronos.add_job("exit", datetime.now(UTC) + timedelta(hours=1), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    service = module.SchedulerService.get_instance()
+    execute = service._execute_job
+
+    def execute_then_change(job_id, job_name, due=None):
+        ran = execute(job_id, job_name, due=due)
+        if job_id == first_id:
+            with chronos.session_factory() as db:
+                jobs = job_service.JobService(db)
+                if change == "exit by hand":
+                    jobs.run_job(exit_id, manual=True)
+                elif change == "exit on schedule":
+                    execute(exit_id, "exit")
+                elif change == "disabled":
+                    jobs.toggle_job_status(second_id, False)
+                elif change == "disabled by Chronos":  # as visualize_refresh does: the missed_run_at stays
+                    db.get(ScheduledJob, second_id).enabled = False
+                    db.commit()
+                elif change == "rescheduled":
+                    jobs.update_job(second_id, JobUpdate(cron_expression="0 0 1 1 *"))
+                elif change == "deleted":
+                    jobs.delete_job(second_id)
+                else:
+                    jobs.update_job(second_id, JobUpdate(name="second"))
+        return ran
+
+    monkeypatch.setattr(service, "_execute_job", execute_then_change)
+    replayed = MagicMock()
+    monkeypatch.setattr(module.chronos_metrics, "record_missed_run_replayed", replayed)
+    await chronos.replay(chronos.start())
+    assert chronos.runs == runs
+    assert replayed.call_count == 1 + ("second" in runs)
+    assert chronos.start() == []
 
 
 def test_waiting_replay_follows_the_catchup_window(module):
