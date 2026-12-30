@@ -506,15 +506,40 @@ async def test_replay_that_raises_is_not_repeated(chronos, monkeypatch):
     assert chronos.start() == []
 
 
-async def test_replay_recorded_but_not_cleared_is_not_repeated(module, chronos, monkeypatch):
-    """Killed between the two commits: last_run tells that the fire ran."""
+async def test_replay_killed_once_it_is_recorded_is_not_repeated(module, chronos, monkeypatch):
+    """The commit of the outcome clears the miss as well, so no kill comes between the two."""
     job_id = chronos.add_job("job", minutes_ago(5))
     monkeypatch.setattr(module.SchedulerService, "_forget_missed_run", lambda self, run: None)
     await chronos.replay(chronos.start())
 
-    assert chronos.job(job_id).missed_run_at is not None
-    assert chronos.start() == []
     assert chronos.job(job_id).missed_run_at is None
+    assert chronos.start() == []
+
+
+@pytest.mark.parametrize("older, newer", [
+    (TaskType.PIPELINE_ENTER_MAINTENANCE, TaskType.PIPELINE_EXIT_MAINTENANCE),
+    (TaskType.PIPELINE_STOP, TaskType.PIPELINE_START),
+])
+async def test_a_run_by_hand_does_not_leave_only_the_older_replay(chronos, older, newer):
+    """Else the pipeline ends in maintenance, or stopped."""
+    chronos.add_job("older", minutes_ago(10), older)
+    newer_id = chronos.add_job("newer", minutes_ago(5), newer)
+    chronos.start()
+    with chronos.session_factory() as db:
+        job_service.JobService(db).run_job(newer_id, manual=True)
+    # Chronos stops before the replays
+
+    await chronos.replay(chronos.start())
+    assert chronos.runs == ["newer", "older", "newer"]
+    assert chronos.start() == []
+
+
+async def test_a_later_scheduled_run_drops_the_waiting_replay(module, chronos):
+    job_id = chronos.add_job("job", minutes_ago(5))
+    chronos.start()
+    module.SchedulerService.get_instance()._execute_job(job_id, "job")
+    assert chronos.job(job_id).missed_run_at is None
+    assert chronos.start() == []
 
 
 @pytest.mark.parametrize("change", ["toggle", "update"])
@@ -587,9 +612,8 @@ def test_waiting_replay_follows_the_catchup_window(module):
     waiting = {"cron": "30 9 * * *", "next_run": tomorrow, "missed_run_at": fire.replace(tzinfo=None)}
     enter = make_job(1, task_type=TaskType.PIPELINE_ENTER_MAINTENANCE, **waiting)
     exit_job = make_job(2, task_type=TaskType.PIPELINE_EXIT_MAINTENANCE, **waiting)
-    ran_since = make_job(3, task_type=TaskType.PIPELINE_EXIT_MAINTENANCE, last_run=fire, **waiting)
 
-    plan = module.plan_missed_runs([enter, exit_job, ran_since], now)
+    plan = module.plan_missed_runs([enter, exit_job], now)
     assert [(run.job_id, run.fire_time) for run in plan] == [(2, fire)]
 
 

@@ -1193,6 +1193,10 @@ class JobService:
             # Update last run time
             now = datetime.now(timezone.utc)
             job.last_run = now
+            if not manual:
+                # In the commit of the outcome. A run by hand keeps the waiting replay: without it, the
+                # next start could replay an older enter and not the exit that follows it
+                job.missed_run_at = None
             
             # Log job execution
             logger.info(f"Running job {job_id}: {job.name}")

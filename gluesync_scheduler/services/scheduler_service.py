@@ -214,13 +214,12 @@ class MissedRun(NamedTuple):
 def _fire_to_replay(job: ScheduledJob, now: datetime) -> Optional[datetime]:
     """
     The latest fire time of the job that never ran: one that passed since the persisted next_run, or
-    missed_run_at, which an earlier start planned to replay and did not before it stopped.
+    missed_run_at, which an earlier start planned to replay and did not before it stopped. A last_run
+    after missed_run_at does not count: only a run by hand leaves both.
     """
     missed = latest_missed_fire(_trigger_for_job(job)[0], job.next_run, job.last_run, now)
-    waiting, last_run = _as_utc(job.missed_run_at), _as_utc(job.last_run)
-    if waiting is None or (last_run is not None and waiting <= last_run):
-        return missed
-    return waiting if missed is None else max(missed, waiting)
+    waiting = _as_utc(job.missed_run_at)
+    return max((fire for fire in (missed, waiting) if fire is not None), default=None)
 
 
 def plan_missed_runs(jobs: Iterable[ScheduledJob], now: Optional[datetime] = None) -> List[MissedRun]:
@@ -438,7 +437,7 @@ class SchedulerService:
         return True
 
     def _forget_missed_run(self, run: MissedRun) -> None:
-        """Clear the missed_run_at of a run that was replayed."""
+        """Clear the missed_run_at of a run that was replayed, also when it raised before it was recorded."""
         from gluesync_scheduler.db.database import SessionLocal  # opens the database, see dr_guard
 
         try:
@@ -446,7 +445,6 @@ class SchedulerService:
                 db.query(ScheduledJob).filter(ScheduledJob.id == run.job_id).update({"missed_run_at": None})
                 db.commit()
         except Exception:
-            # The last_run of the replay, when recorded, still tells the next start that it ran
             logger.exception("Could not clear the missed run of job %s", run.job_id)
 
     @track_run()
