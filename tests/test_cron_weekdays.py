@@ -143,12 +143,27 @@ def test_the_scheduler_accepts_the_job(module, field, days):
     assert cron_weekday(service.scheduler.get_job(job_id).next_run_time) in days
 
 
-@pytest.mark.parametrize("field", ["5#2", "l5", "8", "6-1", "1-5/0", "?", "r", "R(1-3)", "someday"])
+@pytest.mark.parametrize("field", ["5#2", "mon-fri#2", "l5", "8", "6-1", "1-5/0", "?", "r", "R(1-3)", "someday"])
 def test_a_weekday_that_cannot_be_scheduled_is_refused(module, field):
     """5#2 (the second Friday) is one: croniter reads it, and as every Friday when asked for its weekdays."""
     job = make_job(f"0 9 * * {field}")
     with pytest.raises(ValueError):
         module._trigger_for_job(job)
+
+
+def test_the_second_friday_as_the_readme_writes_it(module):
+    fires = trigger_fires(module, make_job("0 9 8-14 * 5", day_or=False, tz="UTC"), START, END)
+    assert fires == [datetime(2026, 3, 13, 9, tzinfo=UTC)]
+
+
+@pytest.mark.parametrize("field, days", [
+    ("fri#2", {FRI}), ("FRI#2", {FRI}), ("sun#1", {SUN}), ("mon#1,mon#3", {MON}), ("mon#1,fri#2", {MON, FRI}),
+])
+def test_the_nth_weekday_by_name_fires_every_week_as_before(module, field, days):
+    """Not what fri#2 means, but such jobs run: refusing them would stop them at the upgrade."""
+    fires = trigger_fires(module, make_job(f"0 9 * * {field}"), START, END)
+    assert {cron_weekday(fire) for fire in fires} == days
+    assert len(fires) == 5 * len(days)
 
 
 def test_the_fire_day_of_a_range_raises_no_warning(module, caplog):
@@ -279,8 +294,15 @@ def test_the_day_of_month_counts_for_the_old_days_too(upgrade):
     assert upgrade("0 9 8 * 1-5", day(8), now=day(8, 9, 10))[0] == [day(8)]
 
 
+def test_a_missed_exit_on_the_nth_weekday_by_name_is_still_replayed(upgrade):
+    replays, job = upgrade("0 9 * * fri#2", day(5), now=day(5, 9, 10), updated_at=day(1),
+                           task_type=TaskType.PIPELINE_EXIT_MAINTENANCE)
+    assert replays == [day(5)]
+    assert job.next_run.replace(tzinfo=UTC) == day(5)
+
+
 @pytest.mark.parametrize("columns", [
-    {"cron": "0 9 * * 1,3,5"}, {"cron": "0 9 * * 0-6"}, {"cron": "0 9 * * *,1"}, {"cron": "0 9 * * *"}, {"cron": "0 9 * * mon"}, {"cron": "0 9 * * 9-1"},
+    {"cron": "0 9 * * 1,3,5"}, {"cron": "0 9 * * fri#2"}, {"cron": "0 9 * * 0-6"}, {"cron": "0 9 * * *,1"}, {"cron": "0 9 * * *"}, {"cron": "0 9 * * mon"}, {"cron": "0 9 * * 9-1"},
 ], ids=lambda columns: columns["cron"])
 def test_the_other_jobs_are_left_as_they_are(upgrade, caplog, columns):
     _, job = upgrade(next_run=day(5), now=day(8, 9, 10), **columns)

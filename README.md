@@ -813,6 +813,8 @@ To schedule jobs for specific days of the week, you can use comma-separated valu
 - `0 6 * * */2` - Run at 6:00 AM on Sunday, Tuesday, Thursday and Saturday (every second day, counted from Sunday)
 - `0 8 * * mon-fri` - Run at 8:00 AM on weekdays, with names
 
+The nth weekday of the month is not supported: `5#2` is refused, and `fri#2` runs every Friday, as before. For the second Friday, use `0 9 8-14 * 5` with `"day_or": false` (see below).
+
 Versions before this one fired ranges and steps of numbers one day late: `1-5` ran Tuesday to Saturday. Jobs with such a schedule fire on the days above from the first start of this version on, which logs each of them with its old and new days. Three kinds of job need a look before the update:
 
 - a range shifted on purpose to make up for this, such as `0-4` to run Monday to Friday: write `1-5` instead, or it runs Sunday to Thursday
