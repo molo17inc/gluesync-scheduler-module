@@ -1348,6 +1348,45 @@ async def test_a_job_loaded_while_it_is_ended_is_not_left_scheduled(
     assert job is None if change == "delete" else job.missed_run_at is None
 
 
+@pytest.mark.parametrize("moment", ["command in progress", "next_run being stored", "replay in progress"])
+async def test_a_job_rescheduled_while_its_run_ends_is_replayed_when_its_new_fire_is_missed(
+        chronos, scheduler, monkeypatch, in_the_meantime, moment):
+    replay = moment == "replay in progress"
+    old_fire, new_fire = minutes_ago(5 if replay else -120), minutes_ago(-60)
+    job_id = chronos.add_job("exit", old_fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    plan = chronos.start()
+    assert len(plan) == replay
+    saved_at = []
+
+    def reschedule():
+        saved_at.append(datetime.now(UTC).replace(tzinfo=None))
+        with chronos.session_factory() as db:
+            job_service.JobService(db).update_job(
+                job_id, JobUpdate(cron_expression=f"{new_fire.minute} {new_fire.hour} * * *"))
+
+    if moment != "next_run being stored":
+        monkeypatch.setattr(job_service.JobService, "_execute_job_logic",
+                            lambda service, job, **kwargs: in_the_meantime(reschedule) or chronos.execute(service, job))
+    else:  # the run has read the old fire from the scheduler
+        call_once(monkeypatch, scheduler.scheduler, "get_job", f"job_{job_id}",
+                  after=lambda: in_the_meantime(reschedule))
+    if replay:
+        await chronos.replay(plan)
+    else:
+        scheduler._execute_job(job_id, "exit")
+    await asyncio.to_thread(in_the_meantime.end)
+
+    assert chronos.runs == ["exit"]
+    assert scheduler.next_fire_time(job_id) == new_fire
+    assert chronos.job(job_id).next_run == new_fire.replace(tzinfo=None)
+    assert chronos.job(job_id).missed_run_at is None
+    assert chronos.job(job_id).last_run < saved_at[0], "a later one could hide a miss of the new schedule"
+
+    scheduler.scheduler.remove_all_jobs()  # Chronos is down at the new fire
+    monkeypatch.setattr(app_module, "datetime", SimpleNamespace(now=lambda tz: new_fire + timedelta(minutes=10)))
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, new_fire)]
+
+
 def new_job(name="exit", **fields):
     return JobCreate(name=name, task_type=TaskType.PIPELINE_EXIT_MAINTENANCE, pipeline_id="p1",
                      cron_expression="0 0 1 1 *", timezone_name="UTC", **fields)
