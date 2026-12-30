@@ -24,13 +24,15 @@
 import os
 import json
 import re
+import sys
 import threading
 import time
 import argparse
 import logging
+import logging.handlers
 import asyncio
 from typing import Dict, List, Optional, Any, Union
-from datetime import datetime
+from datetime import datetime, timezone
 
 import requests
 from urllib.parse import quote_plus, urlparse, urljoin
@@ -1989,13 +1991,15 @@ class PipelineManager:
         self.client = CoreHubClient()
         self.job_identifier = None  # Will be set from the API request
     
-    async def update_job_status(self, success: bool, error_message: Optional[str] = None):
+    def update_job_status(self, success: bool, error_message: Optional[str] = None,
+                          started_at: Optional[datetime] = None):
         """
         Update the job's execution status in the database.
         
         Args:
             success: Whether the job execution was successful
             error_message: Error message if the job failed (None if successful)
+            started_at: When the run started (the current time if None)
         """
         if not self.job_identifier:
             logger.warning("No job identifier set, cannot update job status")
@@ -2003,8 +2007,7 @@ class PipelineManager:
         
         try:
             from gluesync_scheduler.cli.job_runner import update_job_status
-            update_job_status(self.job_identifier, success, error_message)
-            logger.info(f"Updated job status for {self.job_identifier}: success={success}")
+            update_job_status(self.job_identifier, success, error_message, started_at=started_at)
         except Exception as e:
             logger.error(f"Error updating job status: {str(e)}")
     
@@ -2557,6 +2560,7 @@ class PipelineManager:
 
 async def main_async():
     """Async main entry point for the script"""
+    started_at = datetime.now(timezone.utc)
     parser = argparse.ArgumentParser(description="Control Gluesync pipelines and entities")
     parser.add_argument("action", choices=["play", "pause", "resync", "list"], help="Action to perform")
     parser.add_argument("--pipeline", help="Pipeline ID")
@@ -2604,7 +2608,8 @@ async def main_async():
         
         # Update job status if job ID is provided
         if args.job_id:
-            await pipeline_manager.update_job_status(success, None if success else "Action failed")
+            pipeline_manager.update_job_status(
+                success, None if success else "Action failed", started_at=started_at)
         
         # Exit with appropriate status code
         return 0 if success else 1
@@ -2613,7 +2618,7 @@ async def main_async():
         
         # Update job status if job ID is provided
         if args.job_id:
-            await pipeline_manager.update_job_status(False, str(e))
+            pipeline_manager.update_job_status(False, str(e), started_at=started_at)
         
         return 1
 

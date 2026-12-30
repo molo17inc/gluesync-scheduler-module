@@ -43,6 +43,7 @@ from .url_utils import normalize_corehub_host, DEFAULT_COREHUB_PORT
 # Ensure timestamps are always included in logs, even when run as a standalone script
 log_level = getattr(logging, os.getenv('LOG_LEVEL', 'INFO'), logging.INFO)
 log_dir = os.getenv('LOG_DIR', './logs')
+os.makedirs(log_dir, exist_ok=True)
 logging.basicConfig(
     level=log_level,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
