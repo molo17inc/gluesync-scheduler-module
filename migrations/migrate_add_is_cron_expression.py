@@ -54,7 +54,7 @@ def add_is_cron_expression_column(engine):
     from sqlalchemy import MetaData, Table, Column, Boolean
     from sqlalchemy.sql.ddl import DDL
     
-    logger.info("MIGRATION: Running SQLAlchemy-based migration against database: %s", db_url_for_logs(engine.url))
+    logger.info("MIGRATION: Running SQLAlchemy-based migration against a %s database", engine.dialect.name)
     
     # Create metadata and reflect existing schema
     metadata = MetaData()

@@ -47,7 +47,7 @@ logger.info("Using DB_URL: %s", db_url_for_logs(DB_URL))
 def create_execution_logs_table(engine):
     from sqlalchemy import MetaData, inspect
 
-    logger.info("MIGRATION: Running migration against database: %s", db_url_for_logs(engine.url))
+    logger.info("MIGRATION: Running migration against a %s database", engine.dialect.name)
 
     inspector = inspect(engine)
     existing_tables = inspector.get_table_names()
