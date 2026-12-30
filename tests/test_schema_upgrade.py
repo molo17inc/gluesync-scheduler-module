@@ -323,4 +323,5 @@ def test_missed_run_at_migration_leaves_no_run_waiting(engine, baseline):
     prepare_database()
 
     with sqlite3.connect(engine.url.database) as conn:
-        assert conn.execute("SELECT name, missed_run_at FROM scheduled_jobs").fetchall() == [("legacy", None)]
+        rows = conn.execute("SELECT name, missed_run_at, missed_run_succeeded, missed_run_undone FROM scheduled_jobs").fetchall()
+    assert rows == [("legacy", None, None, None)]

@@ -889,7 +889,7 @@ Core Hub can tell a Chronos action from a manual one, and say which schedule or 
   The names are percent-encoded UTF-8 (RFC 3986), so non-ASCII names (Japanese, for instance) survive. A header with no value is left out. Core Hub reads them only from the module (`EXTERNAL_MODULE`) and puts them in the `initiator` of its events; an older Core Hub ignores them.
 - **Run events.** Chronos posts each run's `started`, `completed`, `failed` and `missed` to `POST <Core Hub>/api/modules/chronos/run-events` with the module JWT; Core Hub sends them to webhooks and email as `gluesync.chronos.run.*`. Delivery runs on a background thread with a short timeout: it never fails or delays a run. A Core Hub without the endpoint (404, 405 or 501) is logged once at INFO and not asked again for `CHRONOS_RUN_EVENTS_RETRY_AFTER` seconds; a 403 or a 2xx that is not a run-events reply (a UI catch-all) is a WARNING with the same back-off. A 401 makes Chronos re-read the module token and retry once when it changed, otherwise it backs off `CHRONOS_RUN_EVENTS_AUTH_RETRY_AFTER` seconds. Without a token or Core Hub URL the event is dropped, with one WARNING per window. Error text sent in `error` and `coreHubReason` is shortened and masked (passwords, tokens, API keys, Basic and Bearer values, credentials in URLs and `user/pass@db`). A chained event or trigger action started asynchronously counts toward the run outcome: a snapshot followed by an async CDC start that fails reports `failed`.
 - **CLI runs.** `python3 -m gluesync_scheduler.cli.job_runner` (and `run_job.sh`) is a manual and debugging path: production schedules run in the in-memory scheduler of the server, which reports run events. A CLI run sends the initiator headers but no run events.
-- **Missed.** A missed fire replayed at start-up (within the one-hour catch-up window) is reported `missed` with `catchUp: true`, then `started` and `completed` or `failed` under the same run id. A miss older than the window, or a fire APScheduler skipped over an hour late while Chronos ran, is reported `missed` with `catchUp: false` and `ranAt: null`, and so is a missed run that is not replayed because a later run of the opposite task took its place (see "Stopping Chronos"). A missed run dropped because someone edited, disabled, enabled again or deleted its job is not reported. A run that had just started when Chronos was stopped, and did not get to run, is reported `failed` with `mayStillApply: false`; its replay at the next start is a run of its own.
+- **Missed.** A missed fire replayed at start-up (within the one-hour catch-up window) is reported `missed` with `catchUp: true`, then `started` and `completed` or `failed` under the same run id. A miss older than the window, or a fire APScheduler skipped over an hour late while Chronos ran, is reported `missed` with `catchUp: false` and `ranAt: null`, and so is a missed run that is not replayed because a later run of the opposite task took its place (see "Stopping Chronos"). A job sent again after an older replay did not miss its run: its second run is reported as a run of its own, without `missed`. A missed run dropped because someone edited, disabled, enabled again or deleted its job is not reported. A run that had just started when Chronos was stopped, and did not get to run, is reported `failed` with `mayStillApply: false`; its replay at the next start is a run of its own.
 - **Loop guard.** A trigger flow cannot use a Chronos event (`gluesync.chronos.*`, or Core Hub's `CHRONOS_*` name) as its platform event: create and update answer 422. A platform event that still arrives is ignored when it is a Chronos event, or when its `initiator.via.triggerId` is the flow itself, or when it would be hop 4 or deeper of a chain of flows: a platform-event run starts at depth 1 and each run it causes is one deeper, the same numbering and cap of 3 as Core Hub, so both stop at hop 4. A skipped fire answers status `skipped` to `wait=true` and writes an execution-log row with status `skipped` and the reason.
 
 | Variable | Description | Default |
@@ -1064,21 +1064,65 @@ while it was disabled are not replayed.
 
 A missed run is not replayed either once a later scheduled run of its job
 has succeeded. A run by hand does not count: the missed one is still
-replayed. Of an enter and an exit from maintenance of the same pipeline,
-the one that was due last wins: when it succeeds, on schedule, replayed or
-by hand, it drops the older waiting replays of the other one, with their
+replayed, and follows the older ones. The run by hand takes its place only
+when another run that waits is due after the missed one and may undo the
+run by hand, which is then sent again last, as described below.
+
+Of an enter and an exit from maintenance of the same pipeline, the one
+that was due last wins: when it succeeds, on schedule, replayed or by
+hand, it drops the older waiting replays of the other one, with their
 chained events. The same goes for a stop and a start of the same pipeline,
 entities or groups. The log names each replay that is dropped. A task that
 runs as a chained event or in a trigger flow drops nothing. All this also
 holds for the replays that wait for their turn while Chronos catches up.
 
 Between a start and the moment Chronos loads its jobs, which waits for
-Core Hub, two rules differ for a run missed since the previous start. A
-run by hand or on schedule does not drop the missed run of the opposite
-task, unless the job of that one has since been run by hand, or on schedule
-without success. A run with the `job_runner` command takes the place of the
-missed run of its own job, even when it fails, unless that job has been run by
-hand, or on schedule without success, before it.
+Core Hub, a run with the `job_runner` command follows another rule: it
+takes the place of the run that its own job missed since the previous
+start, even when it fails, unless that job has been run by hand, or on
+schedule without success, before it.
+
+A replay, and those after it, waits for the runs in progress of its job
+and of the jobs that change the state of the same pipeline, themselves or
+through their chained events, and for the chained events of those runs.
+Such a change is a start, a stop, a snapshot, a redo, an audit start or
+stop, or an enter or exit from maintenance. A synchronous chained event
+can make a replay wait for as long as its webhook timeout, one hour by
+default. A stop of Chronos ends the wait, and runs that begin during it
+are not waited for.
+
+A job can be sent twice for that. When it runs, on schedule or by hand,
+and succeeds while a missed run that changes the same pipeline still
+waits, and that one is not dropped as above, the missed run is replayed
+after it and may undo what it did, such as a stop after a redo. Two jobs
+on different entities, or on different groups, do not count: neither
+undoes the other. Chronos does not look at what else the two do, so a
+redo is also sent again after an older start. The job is then sent again,
+chained events included, so that it stays the last one, also when Chronos
+stops in between. For a redo or a snapshot this means a second full
+snapshot. It is also sent again when the replay failed, since the
+command may have been applied all the same. When the missed run is not
+replayed after all, for example because its job was disabled, nothing is
+sent again. A new name or schedule of the job does not change this.
+Disabling the job does, and so does an edit of what it does (its task,
+pipeline, entities, groups, options or chained events), since the new
+action was not due: the pipeline then stays as the missed run left it.
+When an enter has run with chained events that change a pipeline and its
+exit follows, both are sent again, in that order.
+
+Limits: a replay does not wait for a run started with the `job_runner`
+command. Such a run drops no waiting replay of the opposite task, and is
+not sent again after an older replay. A run that starts while a replay waits or is being sent runs
+beside it. One that starts while the replay is being sent is the last one
+sent, so it is not sent again, unless another job is to be sent again
+after that replay. A run that is due just before the jobs are loaded,
+while all the threads of Chronos are busy, is not seen and may be sent
+twice. A job
+that `FIRE_ONCE` disabled after its run is not sent again, and neither is
+a run by hand of a disabled job. After a stop, a job is only sent again
+when it ran at most one hour before the next start (an exit from
+maintenance always is). A job that was sent again, and runs once more
+while Chronos sends other jobs again, is not sent again after those.
 
 ## Disaster recovery
 

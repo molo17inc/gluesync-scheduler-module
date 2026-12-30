@@ -75,13 +75,16 @@ These rules apply to every review, human or AI, of the merge request and of the 
   `MISFIRE_GRACE_SECONDS` (one hour) except for `pipeline_exit_maintenance`, whose miss is replayed whatever its age
   (!46, !48). A change to `next_run`, `last_run`, the job load or the catch-up keeps that: the persisted `next_run` is
   the evidence that a fire was due, `missed_run_at` takes over from the job load, or from an earlier run by hand or
-  scheduled run that fails, until the replay has run (such a run does not clear it), and replays run in fire-time order
-  so an enter precedes its exit.
+  scheduled run that fails, until the replay has run (such a run does not clear it, except one by hand that a later
+  waiting replay may undo), and replays run in fire-time order so an enter precedes its exit.
+  One exception runs a job twice on purpose: a run, by hand or not, that a waiting replay may undo is noted
+  (`missed_run_succeeded`) and sent again after that replay, so that a pipeline does not end as the older action left it.
 - **The scheduler ids stay `job_<id>` with `replace_existing`.** Startup loads jobs in a background task after the Core
   Hub link (!57), so a job created or updated in that window must not be scheduled twice; `max_instances=1` and
   `coalesce=True` stay on every job.
 - **A new task type is wired everywhere task types are listed, in one merge request**: `TaskType` in
-  `models/models.py`, the validation and descriptions in `models/schemas.py` (jobs and chained events) and
+  `models/models.py` (and `STATE_TASK_TYPES` there when it changes the state of a pipeline), the validation and
+  descriptions in `models/schemas.py` (jobs and chained events) and
   `models/trigger_schemas.py` (trigger flows), `_SINGLE_TASK_ACTIONS` and the run path in `services/job_service.py`, the action maps and the run path in
   `services/chain_execution_service.py`, `_RAW_PIPELINE_ACTIONS` / `_PATH_ID_ACTIONS` in `cli/job_runner.py`, its
   internal route in `api/pipeline_router.py`, `_USER_INPUT_FIELDS` in `models/models.py` when its body
