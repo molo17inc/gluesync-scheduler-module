@@ -995,30 +995,33 @@ class CoreHubClient:
             time.sleep(poll_interval)
 
         if pending is None:
-            self._report_unread(pipeline_id, "entity status", timeout, error)
+            self._report_redo_not_sent(pipeline_id, self._unread("entity status", timeout, error))
         else:
-            reason = f"Entities still active {timeout:.0f} s after the stop: {', '.join(sorted(pending))}"
-            logger.error("Pipeline %s: %s", pipeline_id, reason)
-            _remember_pipeline_error(pipeline_id, reason[:300])
+            self._report_redo_not_sent(
+                pipeline_id, f"Entities still active {timeout:.0f} s after the stop: {', '.join(sorted(pending))}")
         return False
 
     @staticmethod
-    def _report_unread(pipeline_id: str, what: str, timeout: float, error: Optional[str]) -> None:
-        """Log, and keep as the reason the run failed, that Core Hub could not be read, with its last answer if any."""
-        reason = f"Core Hub's {what} could not be read for {timeout:.0f} s after the stop" + (f" ({error})" if error else "")
-        logger.error("Pipeline %s: %s", pipeline_id, reason)
-        _remember_pipeline_error(pipeline_id, reason)
+    def _unread(what: str, timeout: float, error: Optional[str]) -> str:
+        return f"Core Hub's {what} could not be read for {timeout:.0f} s after the stop" + (f" ({error})" if error else "")
 
-    def _get_list(self, path: str) -> Optional[List[Any]]:
+    @staticmethod
+    def _report_redo_not_sent(pipeline_id: str, reason: str) -> None:
+        """Log why the redo is not sent, and keep it as the reason the run failed."""
+        text = f"Redo not sent, what was stopped stays stopped. {reason}"
+        logger.error("Pipeline %s: %s", pipeline_id, text)
+        _remember_pipeline_error(pipeline_id, text[:400])
+
+    def _get_list(self, path: str, timeout: float = 30) -> Optional[List[Any]]:
         """The JSON array Core Hub answers to a GET; None when asking again may work, else raises CoreHubRejected."""
-        response = self.fetch_core_hub(path, timeout=30)
+        response = self.fetch_core_hub(path, timeout=timeout)
         if not isinstance(response, dict):
             return None
         _raise_when_rejected(response)
         entries = response.get('entities') if response.get('status') == 'success' else None
         return entries if isinstance(entries, list) else None
 
-    def _get_entity_summaries(self, pipeline_id: str) -> Optional[List[Dict[str, Any]]]:
+    def _get_entity_summaries(self, pipeline_id: str, full_list_timeout: float = 30) -> Optional[List[Dict[str, Any]]]:
         """``entityId`` and ``groupId`` of every entity of the pipeline; None and CoreHubRejected as in _get_list."""
         try:
             return self._get_list(f'/pipelines/{pipeline_id}/entities-summary')
@@ -1026,7 +1029,7 @@ class CoreHubClient:
             if exc.status_code != 404:
                 raise
             # Before 2.3.3.1 only the full list exists, which can be very large.
-            entries = self._get_list(f'/pipelines/{pipeline_id}/entities')
+            entries = self._get_list(f'/pipelines/{pipeline_id}/entities', timeout=full_list_timeout)
             return None if entries is None else [entry['entity'] for entry in entries]
 
     def get_groups_entity_ids(self, pipeline_id: str, group_ids: List[str]) -> Optional[Set[str]]:
@@ -1043,7 +1046,7 @@ class CoreHubClient:
         while True:
             try:
                 with _errors_set_aside() as errors:
-                    entities = self._get_entity_summaries(pipeline_id)
+                    entities = self._get_entity_summaries(pipeline_id, full_list_timeout=corehub_timeout_seconds())
             except CoreHubRejected as exc:
                 logger.warning("Core Hub refused the entity list of pipeline %s (%s); proceeding with redo without status polling",
                                pipeline_id, exc)
@@ -1051,7 +1054,8 @@ class CoreHubClient:
             if entities is not None:
                 break
             if time.time() >= started + timeout:
-                self._report_unread(pipeline_id, "entity list", timeout, errors[-1] if errors else None)
+                self._report_redo_not_sent(
+                    pipeline_id, self._unread("entity list", timeout, errors[-1] if errors else None))
                 return False
             time.sleep(redo_poll_seconds())
         entity_ids = [e['entityId'] for e in entities if group_id is None or e.get('groupId') == group_id]

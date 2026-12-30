@@ -15,13 +15,20 @@ from gluesync_scheduler.models.models import TaskType
 REDO_TASK_TYPES = (TaskType.PIPELINE_REDO, TaskType.ENTITY_REDO, TaskType.GROUP_REDO)
 
 
+def _seconds(variable: str, default: float) -> float:
+    try:
+        return float(os.getenv(variable, ""))
+    except ValueError:  # unset, empty or not a number: failing here would leave the entities stopped
+        return default
+
+
 def redo_pause_timeout_seconds() -> float:
     """How long a redo waits for its entities to be paused."""
-    return float(os.getenv("CHRONOS_REDO_PAUSE_TIMEOUT", "60"))
+    return _seconds("CHRONOS_REDO_PAUSE_TIMEOUT", 60.0)
 
 
 def redo_poll_seconds() -> float:
-    return float(os.getenv("CHRONOS_REDO_POLL_INTERVAL", "5"))
+    return _seconds("CHRONOS_REDO_POLL_INTERVAL", 5.0)
 
 
 def redo_http_timeout_seconds(entity_ids, group_ids) -> float:

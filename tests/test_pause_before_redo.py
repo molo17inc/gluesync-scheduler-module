@@ -19,6 +19,7 @@ def _time_then_expire(*initial, expired=10.0):
 
 from gluesync_scheduler.core import play_pause
 from gluesync_scheduler.core.play_pause import CoreHubClient, recent_core_hub_error
+from gluesync_scheduler.models.redo import redo_pause_timeout_seconds, redo_poll_seconds
 
 
 HOLD = {"entityId": "e1", "isSyncActive": False, "isMigrationActive": False, "errorState": None}
@@ -308,7 +309,7 @@ def test_redo_is_not_sent_while_an_entity_stays_active(client, method, args, sto
     hub = Hub(entities_summary=[_ok(SUMMARY)], entities_status=[_ok([_status("e1", active=True)])])
     assert _redo(client, hub, method, args) is False
     assert redo not in hub.calls
-    assert recent_core_hub_error("p1", 0) == "Entities still active 2 s after the stop: e1"
+    assert recent_core_hub_error("p1", 0) == "Redo not sent, what was stopped stays stopped. Entities still active 2 s after the stop: e1"
 
 
 @pytest.mark.parametrize("method,args,stop,redo", REDOS)
@@ -358,14 +359,14 @@ def test_redo_is_not_sent_when_core_hub_cannot_be_read(client, method, args, sto
     hub = Hub(entities_summary=[summary], entities_status=[None])
     with patch.dict(play_pause._recent_hub_errors, clear=True):
         assert _redo(client, hub, method, args) is False
-        assert recent_core_hub_error("p1", 0) == f"Core Hub's {unread} could not be read for 2 s after the stop"
+        assert recent_core_hub_error("p1", 0) == f"Redo not sent, what was stopped stays stopped. Core Hub's {unread} could not be read for 2 s after the stop"
     assert redo not in hub.calls
 
 
 def test_a_failed_last_read_does_not_hide_the_entity_that_stays_active(client):
     hub = Hub(entities_summary=[_ok(SUMMARY)], entities_status=[_ok([_status("e1", active=True)]), _refused(500)])
     assert _redo(client, hub, "redo_group", ("p1", "g1")) is False
-    assert recent_core_hub_error("p1", 0) == "Entities still active 2 s after the stop: e1"
+    assert recent_core_hub_error("p1", 0) == "Redo not sent, what was stopped stays stopped. Entities still active 2 s after the stop: e1"
 
 
 class RememberingHub(Hub):
@@ -382,6 +383,7 @@ def test_an_unread_status_keeps_the_answer_of_core_hub(client):
     hub = RememberingHub(entities_summary=[_ok(SUMMARY)], entities_status=[_refused(500)])
     assert _redo(client, hub, "redo_group", ("p1", "g1")) is False
     assert recent_core_hub_error("p1", 0) == (
+        "Redo not sent, what was stopped stays stopped. "
         "Core Hub's entity status could not be read for 2 s after the stop (Core Hub answered 500: database is locked)")
 
 
@@ -394,13 +396,35 @@ def test_a_read_that_recovers_does_not_replace_the_reason_of_another_group(clien
     hub = RememberingHub(entities_status=[active, active, active, _refused(500), active], **lists)
     assert _redo(client, hub, "redo_group", ("p1", "g1")) is False
     assert _redo(client, hub, "redo_group", ("p1", "g2")) is True
-    assert recent_core_hub_error("p1", 0) == "Entities still active 2 s after the stop: e1"
+    assert recent_core_hub_error("p1", 0) == "Redo not sent, what was stopped stays stopped. Entities still active 2 s after the stop: e1"
 
 
 def test_the_list_and_the_status_share_the_timeout(client):
     hub = Hub(entities_summary=[None, _ok(SUMMARY)], entities_status=[_ok([_status("e1", active=True)])])
     assert _redo(client, hub, "redo_group", ("p1", "g1")) is False
     assert hub.calls == ["stop-group"] + ["entities-summary"] * 2 + ["entities-status"] * 2
+
+
+@pytest.mark.parametrize("value", ["", "60s"])
+def test_redo_uses_the_defaults_when_its_settings_are_not_numbers(client, value):
+    hub = Hub(entities_summary=[_ok(SUMMARY)], entities_status=[_ok([_status("e1", active=True)]), _ok([_status("e1")])])
+    with patch.dict(os.environ, {"CHRONOS_REDO_PAUSE_TIMEOUT": value, "CHRONOS_REDO_POLL_INTERVAL": value}):
+        assert _redo(client, hub, "redo_group", ("p1", "g1")) is True
+        assert (redo_pause_timeout_seconds(), redo_poll_seconds()) == (60, 5)
+
+
+def test_redo_gives_the_full_list_of_an_older_core_hub_the_time_of_a_command(client, monkeypatch):
+    monkeypatch.setenv("CHRONOS_COREHUB_TIMEOUT", "300")
+    hub = Hub(entities=[_ok(FULL_LIST)], entities_status=[_ok([])])
+    timeouts = {}
+
+    def fetch(path, method="GET", **kwargs):
+        timeouts[path.rsplit("/", 1)[1]] = kwargs.get("timeout")
+        return hub.fetch(path, method, **kwargs)
+
+    with patch.object(client, "fetch_core_hub", side_effect=fetch):
+        assert client.redo_group("p1", "g1") is True
+    assert (timeouts["entities-summary"], timeouts["entities"], timeouts["entities-status"]) == (30, 300, 30)
 
 
 def test_redo_group_ignores_the_entities_of_other_groups(client):
