@@ -34,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from gluesync_scheduler.db import database
@@ -202,9 +202,36 @@ def test_a_fire_that_ran_meanwhile_keeps_its_status(
     assert scheduler_module.plan_missed_runs([job], END) == []
 
 
-@pytest.mark.parametrize("outcome", [True, False, RuntimeError("boom")], ids=["success", "failure", "error"])
-def test_play_pause_script_stores_the_start_of_the_run(monkeypatch, runner, session_factory, outcome):
-    """play_pause.py --job-id is the other command that records a run."""
+def test_a_fire_stored_during_the_status_update_keeps_its_status(runner, session_factory):
+    """The server stores the run of FIRE after the command read the job and before it writes."""
+    _add_job(session_factory)
+    stored = []
+
+    def _store_fire_before_the_write(_conn, _cursor, statement, *_args):
+        if statement.startswith("UPDATE") and not stored:
+            stored.append(True)
+            with session_factory() as server:
+                server.query(ScheduledJob).update({"last_run": FIRE, "last_successful_run": FIRE})
+                server.commit()
+
+    event.listen(session_factory.kw["bind"], "before_cursor_execute", _store_fire_before_the_write)
+    runner.module.update_job_status(IDENTIFIER, False, "older", started_at=START)
+
+    assert stored
+    job = _job(session_factory)
+    assert (_utc(job.last_run), _utc(job.last_successful_run), job.last_error_message) == (FIRE, FIRE, None)
+
+
+def test_a_run_recorded_at_the_same_time_is_updated(runner, session_factory):
+    _add_job(session_factory, last_run=START)
+
+    assert runner.module.update_job_status(IDENTIFIER, False, "boom", started_at=START)
+
+    job = _job(session_factory)
+    assert (_utc(job.last_run_error_time), job.last_error_message) == (START, "boom")
+
+
+def _run_play_pause(monkeypatch, runner, outcome):
     from gluesync_scheduler.core import play_pause
 
     async def _execute(_self, **_kwargs):
@@ -213,13 +240,20 @@ def test_play_pause_script_stores_the_start_of_the_run(monkeypatch, runner, sess
             raise outcome
         return outcome
 
-    _add_job(session_factory)
     monkeypatch.setattr(play_pause, "datetime", runner.module.datetime)
     monkeypatch.setattr(play_pause.PipelineManager, "__init__", lambda self: None)
     monkeypatch.setattr(play_pause.PipelineManager, "execute", _execute)
     monkeypatch.setattr(sys, "argv", ["play_pause.py", "play", "--pipeline", "p1", "--job-id", IDENTIFIER])
 
-    assert asyncio.run(play_pause.main_async()) == (0 if outcome is True else 1)
+    return asyncio.run(play_pause.main_async())
+
+
+@pytest.mark.parametrize("outcome", [True, False, RuntimeError("boom")], ids=["success", "failure", "error"])
+def test_play_pause_script_stores_the_start_of_the_run(monkeypatch, runner, session_factory, outcome):
+    """play_pause.py --job-id is the other command that records a run."""
+    _add_job(session_factory)
+
+    assert _run_play_pause(monkeypatch, runner, outcome) == (0 if outcome is True else 1)
 
     job = _job(session_factory)
     assert _utc(job.last_run) == START
@@ -235,11 +269,29 @@ def test_status_update_without_a_run_stores_the_current_time(runner, session_fac
     assert _utc(_job(session_factory).last_run) == START
 
 
-def test_the_command_starts_on_its_own(tmp_path):
-    """In its own process nothing else has loaded the modules the runner needs."""
-    env = {**os.environ, "DB_URL": f"sqlite:///{tmp_path / 'scheduler.db'}"}
+@pytest.mark.parametrize("outcome", [True, False], ids=["success", "failure"])
+def test_play_pause_script_keeps_the_status_of_a_later_fire(monkeypatch, runner, session_factory, outcome):
+    _add_job(session_factory, last_run=FIRE, last_successful_run=FIRE)
+    before = _status(_job(session_factory))
+
+    _run_play_pause(monkeypatch, runner, outcome)
+
+    assert _status(_job(session_factory)) == before
+
+
+@pytest.mark.parametrize("module", ["gluesync_scheduler.cli.job_runner", "gluesync_scheduler.core.play_pause"])
+def test_the_command_starts_on_its_own(tmp_path, module):
+    """In its own process nothing else has loaded the modules the command needs, or made its log directory."""
+    # The SDK is not installed where the tests run (see conftest.py)
+    names = ("GluesyncSDK", "GluesyncClient", "GluesyncError", "GluesyncConnectionError",
+             "GluesyncAuthenticationError", "GluesyncLicenseError")
+    (tmp_path / "gluesync_sdk.py").write_text("".join(f"class {name}(Exception): pass\n" for name in names))
+    env = {
+        **os.environ, "DB_URL": f"sqlite:///{tmp_path / 'scheduler.db'}", "DATA_DIR": str(tmp_path),
+        "LOG_DIR": str(tmp_path / "logs"), "PYTHONPATH": str(tmp_path),
+    }
     result = subprocess.run(
-        [sys.executable, "-m", "gluesync_scheduler.cli.job_runner", "--help"],
+        [sys.executable, "-m", module, "--help"],
         cwd=os.path.join(os.path.dirname(__file__), ".."), env=env, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
