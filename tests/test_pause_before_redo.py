@@ -27,11 +27,12 @@ ACTIVE = {"entityId": "e1", "isSyncActive": True, "isMigrationActive": False, "e
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
     CoreHubClient._instance = None
     CoreHubClient._discovered_url = "http://localhost:1717"
-    os.environ["CHRONOS_REDO_PAUSE_TIMEOUT"] = "2"
-    os.environ["CHRONOS_REDO_POLL_INTERVAL"] = "0"
+    monkeypatch.setenv("CHRONOS_REDO_PAUSE_TIMEOUT", "2")
+    monkeypatch.setenv("CHRONOS_REDO_POLL_INTERVAL", "0.001")
+    monkeypatch.setattr(play_pause, "_recent_hub_errors", {})
     instance = CoreHubClient()
     yield instance
     CoreHubClient._instance = None
@@ -357,9 +358,8 @@ def test_redo_reads_the_entities_again_after_a_failed_read(client, method, args,
 @pytest.mark.parametrize("method,args,stop,redo", REDOS)
 def test_redo_is_not_sent_when_core_hub_cannot_be_read(client, method, args, stop, redo, summary, unread):
     hub = Hub(entities_summary=[summary], entities_status=[None])
-    with patch.dict(play_pause._recent_hub_errors, clear=True):
-        assert _redo(client, hub, method, args) is False
-        assert recent_core_hub_error("p1", 0) == f"Redo not sent, what was stopped stays stopped. Core Hub's {unread} could not be read for 2 s after the stop"
+    assert _redo(client, hub, method, args) is False
+    assert recent_core_hub_error("p1", 0) == f"Redo not sent, what was stopped stays stopped. Core Hub's {unread} could not be read for 2 s after the stop"
     assert redo not in hub.calls
 
 
@@ -405,8 +405,8 @@ def test_the_list_and_the_status_share_the_timeout(client):
     assert hub.calls == ["stop-group"] + ["entities-summary"] * 2 + ["entities-status"] * 2
 
 
-@pytest.mark.parametrize("value", ["", "60s"])
-def test_redo_uses_the_defaults_when_its_settings_are_not_numbers(client, value):
+@pytest.mark.parametrize("value", ["", "60s", "0", "-1", "nan", "inf", "-inf"])
+def test_redo_uses_the_defaults_when_its_settings_are_not_positive_numbers(client, value):
     hub = Hub(entities_summary=[_ok(SUMMARY)], entities_status=[_ok([_status("e1", active=True)]), _ok([_status("e1")])])
     with patch.dict(os.environ, {"CHRONOS_REDO_PAUSE_TIMEOUT": value, "CHRONOS_REDO_POLL_INTERVAL": value}):
         assert _redo(client, hub, "redo_group", ("p1", "g1")) is True

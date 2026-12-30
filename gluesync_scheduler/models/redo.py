@@ -7,6 +7,7 @@
 How long a redo waits for the entities it has stopped, and how long its caller waits for the redo.
 """
 
+import math
 import os
 
 from gluesync_scheduler.core.internal_auth import internal_http_timeout_seconds
@@ -17,9 +18,10 @@ REDO_TASK_TYPES = (TaskType.PIPELINE_REDO, TaskType.ENTITY_REDO, TaskType.GROUP_
 
 def _seconds(variable: str, default: float) -> float:
     try:
-        return float(os.getenv(variable, ""))
+        value = float(os.getenv(variable, ""))
     except ValueError:  # unset, empty or not a number: failing here would leave the entities stopped
         return default
+    return value if math.isfinite(value) and value > 0 else default
 
 
 def redo_pause_timeout_seconds() -> float:

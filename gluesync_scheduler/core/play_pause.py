@@ -944,10 +944,8 @@ class CoreHubClient:
             return None, errors[-1] if errors else None
         still_active = self._pending_settled_ids(statuses, target_ids)
         if not still_active:
-            logger.info(
-                f"All {len(target_ids)} target entity(ies) in pipeline "
-                f"{pipeline_id} are now settled (Hold, Error, or Warning)"
-            )
+            logger.info("All %d target entity(ies) in pipeline %s are now settled (Hold, Error, or Warning)",
+                        len(target_ids), pipeline_id)
         return still_active, None
 
     def _wait_for_entities_settled(self, pipeline_id: str, entity_ids: List[str],
