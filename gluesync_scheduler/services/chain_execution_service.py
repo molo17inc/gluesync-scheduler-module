@@ -353,21 +353,76 @@ def _task_type_to_webhook_events(task_type: TaskType) -> list:
 _GROUP_SNAPSHOT_TASK_TYPES = (TaskType.GROUP_START, TaskType.GROUP_SNAPSHOT, TaskType.GROUP_REDO)
 _GROUP_TASK_TYPES = (*_GROUP_SNAPSHOT_TASK_TYPES, TaskType.GROUP_STOP)
 _GROUP_POLL_SECONDS = 5.0
+# Between the end of a snapshot and CDC, Core Hub shows an entity as doing nothing, and a stop sent then stops nothing.
+# After a start or redo, an entity doing nothing for this long is taken for one that will not run CDC.
+_GROUP_IDLE_SECONDS = 60.0
 
 
 class PrecedingStepError(Exception):
     """The step before a sync event failed or did not end in time; the message says why."""
 
 
-def _group_step_ended(task_type: TaskType, statuses: List[Dict[str, Any]], quiet_before: bool) -> bool:
-    """Whether a group step is over, from the status of its entities and whether none was snapshotting before.
+class _GroupStepWatch:
+    """Reads from Core Hub whether a group step (a job or chained event) is over."""
 
-    Between the end of a snapshot and CDC, Core Hub shows an entity as doing nothing, and a stop sent then stops
-    nothing: after a start or redo, doing nothing counts only when it lasts.
-    """
-    if any(s.get("isMigrationActive") for s in statuses):
-        return False
-    return quiet_before or task_type == TaskType.GROUP_SNAPSHOT or all(s.get("isSyncActive") for s in statuses)
+    def __init__(self, step):
+        from gluesync_scheduler.core.play_pause import CoreHubClient
+        self._client = CoreHubClient()
+        self._step = step
+        self._entity_ids: Optional[Set[str]] = None
+        self._statuses: Optional[List[Dict[str, Any]]] = None
+        self._snapshotted: Set[str] = set()
+        self._idle_since: Optional[float] = None
+
+    def is_over(self) -> bool:
+        """One read; False also when it failed. Raises PrecedingStepError when a snapshot was stopped before its end.
+
+        Core Hub retries a snapshot whose read fails, and shows it as active meanwhile.
+        """
+        pipeline_id = self._step.pipeline_id
+        if self._entity_ids is None:
+            self._entity_ids = self._client.get_groups_entity_ids(pipeline_id, _parse_json_list(self._step.group_ids))
+        statuses = None if self._entity_ids is None else self._client.read_entity_statuses(pipeline_id)
+        if statuses is None:
+            return False
+        self._statuses = [s for s in statuses if s["entityId"] in self._entity_ids]
+        snapshotting = {s["entityId"] for s in self._statuses if s.get("isMigrationActive")}
+        self._snapshotted |= snapshotting
+        if snapshotting:
+            self._idle_since = None
+            return False
+        return self._snapshots_completed() and self._cdc_settled()
+
+    def _snapshots_completed(self) -> bool:
+        if not self._snapshotted:
+            return True
+        unfinished = self._client.get_unfinished_snapshots(self._step.pipeline_id, sorted(self._snapshotted))
+        if unfinished:
+            raise PrecedingStepError(f"the snapshot of {', '.join(unfinished)} stopped before its end")
+        return unfinished is not None
+
+    def _cdc_settled(self) -> bool:
+        idle = [s["entityId"] for s in self._statuses if not s.get("isSyncActive")]
+        if self._step.task_type == TaskType.GROUP_SNAPSHOT or not idle:
+            return True
+        now = time.monotonic()
+        if self._idle_since is None:
+            self._idle_since = now
+        if now - self._idle_since < _GROUP_IDLE_SECONDS:
+            return False
+        logger.warning("Entities %s do not run CDC after %s", idle, self._step.task_type)
+        return True
+
+    def describe(self) -> str:
+        """What the entities were last seen doing."""
+        if self._statuses is None:
+            return "Core Hub's entity status could not be read"
+        snapshotting = []
+        for status in self._statuses:
+            if status.get("isMigrationActive"):
+                error = (status.get("errorState") or {}).get("message")
+                snapshotting.append(f"{status['entityId']} ({error})" if error else status["entityId"])
+        return f"still snapshotting {', '.join(snapshotting)}" if snapshotting else "not every entity runs CDC yet"
 
 
 def _follows_group_step(webhook: Dict[str, Any]) -> bool:
@@ -1041,33 +1096,17 @@ class ChainExecutionService:
 
     @staticmethod
     async def _wait_for_group_step(step, deadline: float) -> None:
-        """Wait until the snapshots of the groups of ``step`` (a job or chained event) are over.
-
-        A snapshot whose read fails is retried by Core Hub and stays active, so it is waited for until ``deadline``.
-        """
-        from gluesync_scheduler.core.play_pause import CoreHubClient, CoreHubRejected
-        client = CoreHubClient()
-        group_ids = _parse_json_list(step.group_ids)
-        entity_ids: Optional[Set[str]] = None
-        seen: Optional[List[Dict[str, Any]]] = None
-        quiet = False
-        while True:
-            try:
-                if entity_ids is None:
-                    entity_ids = await asyncio.to_thread(client.get_groups_entity_ids, step.pipeline_id, group_ids)
-                if entity_ids is not None:
-                    statuses = await asyncio.to_thread(client.read_entity_statuses, step.pipeline_id)
-                    if statuses is not None:
-                        seen = [s for s in statuses if s["entityId"] in entity_ids]
-                        if _group_step_ended(step.task_type, seen, quiet):
-                            return
-                        quiet = not any(s.get("isMigrationActive") for s in seen)
-            except CoreHubRejected as exc:
-                raise PrecedingStepError(f"the end of the group step before it cannot be read ({exc})") from exc
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(_describe_snapshots(seen))
-            await asyncio.sleep(min(_GROUP_POLL_SECONDS, remaining))
+        """Wait until the snapshots of the groups of ``step`` are over and CDC runs; TimeoutError at ``deadline``."""
+        from gluesync_scheduler.core.play_pause import CoreHubRejected
+        watch = _GroupStepWatch(step)
+        try:
+            while not await asyncio.to_thread(watch.is_over):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(watch.describe())
+                await asyncio.sleep(min(_GROUP_POLL_SECONDS, remaining))
+        except CoreHubRejected as exc:
+            raise PrecedingStepError(f"the end of the group step before it cannot be read ({exc})") from exc
 
     async def _wait_for_preceding_group_step(
         self, preceding, sent: Optional["asyncio.Task"], timeout: int

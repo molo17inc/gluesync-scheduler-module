@@ -113,7 +113,7 @@ export default {
     // ---- a sync event after a group step runs once no entity of the group is snapshotting, though Core Hub raises no group event
     const [quick, slowest, otherGroup] = ents('pl-inventory', 1, 2, 3);
     const snapshotMs = 7000;
-    const resumeMs = 5000; // longer than the wait between two reads of the status, so that one falls before CDC resumes
+    const resumeMs = 12000; // two reads of the status, 5 s apart, fall before CDC resumes
     await setEntity('pl-inventory', quick, { snapshotMs: 500 });
     await setEntity('pl-inventory', slowest, { snapshotMs, resumeMs });
     await setEntity('pl-inventory', otherGroup, { migrating: true });
@@ -150,5 +150,16 @@ export default {
       const eventIds = (job.json?.chained_events || []).map(e => `chronos-sync-${e.id}`);
       ctx.check(`no Core Hub webhook is registered after ${label}`, eventIds.length > 0 && !eventIds.some(id => hookIds.includes(id)), JSON.stringify(hookIds));
     }
+
+    // ---- a group snapshot stopped half-way fails the event after it
+    const half = await api.createJob(jobSpec('group_snapshot', { name: 'group snapshot stopped', ...group, chained_events: [next] }));
+    const fromHalf = await ctx.mark();
+    await api.runJob(half.json?.id);
+    await sleep(2000);
+    await corehub.post('/__sandbox/stop-snapshot/pl-inventory/' + slowest);
+    await sleep(10000);
+    const halfStatus = (await api.get('chain status after a stopped snapshot', `/api/jobs/${half.json?.id}/chain-status`)).json;
+    const afterHalf = await ctx.calls(fromHalf, { tag: 'chronos', only: /pl-extra\/commands\/sync\/stop/ });
+    ctx.check('a group snapshot stopped half-way fails the sync event after it', String(halfStatus?.chain_error).includes(`the snapshot of ${slowest} stopped before its end`) && afterHalf.length === 0, `chain_error=${halfStatus?.chain_error}; calls ${afterHalf.length}`);
   },
 };

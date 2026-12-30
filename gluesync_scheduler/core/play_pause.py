@@ -258,6 +258,12 @@ class CoreHubRejected(Exception):
         self.status_code = status_code
 
 
+def _raise_when_rejected(response: Dict[str, Any]) -> None:
+    code = response.get('status_code')
+    if isinstance(code, int) and 400 <= code < 500 and code not in _TRANSIENT_4XX:
+        raise CoreHubRejected(code, response.get('message'))
+
+
 # 4xx answers that may change when asked again. A 401 left after the token refresh is one: the SDK gets a new token
 # when it connects again.
 _TRANSIENT_4XX = (401, 408, 425, 429)
@@ -1025,9 +1031,7 @@ class CoreHubClient:
         response = self.fetch_core_hub(path, timeout=30)
         if not isinstance(response, dict):
             return None
-        code = response.get('status_code') or 0
-        if 400 <= code < 500 and code not in _TRANSIENT_4XX:
-            raise CoreHubRejected(code, response.get('message'))
+        _raise_when_rejected(response)
         entries = response.get('entities') if response.get('status') == 'success' else None
         return entries if isinstance(entries, list) else None
 
@@ -1041,7 +1045,7 @@ class CoreHubClient:
         except CoreHubRejected as exc:
             if exc.status_code != 404:
                 raise
-            # Before 2.3.3 only the full list exists, which can be very large.
+            # Before 2.3.3.1 only the full list exists, which can be very large.
             entries = self._get_list(f'/pipelines/{pipeline_id}/entities')
             entities = None if entries is None else [entry['entity'] for entry in entries]
         if entities is None:
@@ -1051,6 +1055,20 @@ class CoreHubClient:
     def read_entity_statuses(self, pipeline_id: str) -> Optional[List[Dict[str, Any]]]:
         """The status of every entity started at least once; None and CoreHubRejected as in _get_list."""
         return self._get_list(f'/pipelines/{pipeline_id}/entities-status')
+
+    def get_unfinished_snapshots(self, pipeline_id: str, entity_ids: List[str]) -> Optional[List[str]]:
+        """Which of the entities have a snapshot that did not reach its end; None and CoreHubRejected as in _get_list."""
+        unfinished = []
+        for start in range(0, len(entity_ids), 100):  # the IDs go in the URL
+            progress = self.fetch_core_hub(f'/pipelines/{pipeline_id}/snapshot-status', timeout=30, raw=True,
+                                           params={'entity': entity_ids[start:start + 100]})
+            if not isinstance(progress, dict):
+                return None
+            _raise_when_rejected(progress)
+            if progress.get('status') == 'error':
+                return None
+            unfinished += [e for e, targets in progress.items() if any(not t.get('isCompleted') for t in targets)]
+        return unfinished
 
     def start_entity(self, pipeline_id: str, entity_id: str, with_snapshot: bool = False, snapshot_write_method: str = 'UPSERT') -> bool:
         """Start a specific entity in a pipeline"""

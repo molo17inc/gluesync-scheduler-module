@@ -310,9 +310,11 @@ const syncCommand = (p, action, q, tag) => {
   const report = (event, e) => emit(event, { pipelineId: p.id, entityId: e.id, groupId: e.groupId, tag });
   const snapshot = (e, thenSync) => {
     e.migrating = true;
+    e.snapshotted = false;
     e.active = thenSync;
     const timer = setTimeout(() => {
       e.migrating = false;
+      e.snapshotted = true;
       emit('ENTITY_SNAPSHOT_COMPLETED', { pipelineId: p.id, entityId: e.id, tag });
       if (!thenSync) return;
       e.active = false;
@@ -435,6 +437,10 @@ const coreHub = async (req, path, q, body, who) => {
 
     if (rest === '' && m === 'GET') return json(200, { id: p.id, name: p.name, inMaintenance: p.maintenance, entities: p.entities.length });
     if (rest === 'entities' && m === 'GET') return json(200, p.entities.map(entityJson));
+    if (rest === 'snapshot-status' && m === 'GET') {
+      const progress = e => (e?.snapshotted === undefined ? [] : [{ targetAgentId: 'agent-mysql', isCompleted: e.snapshotted }]);
+      return json(200, Object.fromEntries(q.getAll('entity').map(id => [id, progress(p.entities.find(x => x.id === id))])));
+    }
     if (rest === 'entities-summary' && m === 'GET') return json(200, p.entities.map(e => entityJson(e).entity));
     if (seg[2] === 'entities' && seg.length === 4 && m === 'GET') {
       const e = p.entities.find(x => x.id === seg[3]);
@@ -897,6 +903,10 @@ const adminServer = http.createServer(async (req, res) => {
       if (!e) return send(res, json(404, { error: 'unknown entity' }));
       Object.assign(e, body);
       return send(res, json(200, e));
+    }
+    if (path.startsWith('/__sandbox/stop-snapshot/') && req.method === 'POST') {
+      const [, , , pid, eid] = path.split('/');
+      return send(res, json(200, { stopped: halt(pipelineOf(pid).entities.find(x => x.id === eid)) }));
     }
     if (path === '/__sandbox/emit' && req.method === 'POST') {
       emit(body.event, { pipelineId: body.pipelineId, entityId: body.entityId, groupId: body.groupId, tag: body.tag, source: body.source });

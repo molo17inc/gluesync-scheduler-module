@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import sys
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -54,11 +54,17 @@ def _status(*migrating, idle=(), error=None):
 class Hub:
     """Answers the entity list, then the given status answers in order (the last one repeats)."""
 
-    def __init__(self, *statuses, summary=(SUMMARY,), entities=()):
+    def __init__(self, *statuses, summary=(SUMMARY,), entities=(), snapshot_status=MappingProxyType({})):
         self.answers = {"entities-summary": list(summary), "entities": list(entities), "entities-status": list(statuses)}
+        self.snapshot_status = snapshot_status
         self.calls = []
 
-    def fetch(self, path, *_args, **_kwargs):
+    def fetch(self, path, *_args, **kwargs):
+        if path == "/pipelines/p/snapshot-status":
+            assert kwargs["raw"] is True
+            if callable(self.snapshot_status):
+                return self.snapshot_status()
+            return {e: self.snapshot_status.get(e, [{"isCompleted": True}]) for e in kwargs["params"]["entity"]}
         kind = path.rsplit("/", 1)[1]
         assert path == f"/pipelines/p/{kind}"
         self.calls.append(kind)
@@ -147,13 +153,29 @@ def test_a_core_hub_without_the_entity_summary_is_asked_for_the_full_list():
 @pytest.mark.parametrize("task_type", [TaskType.GROUP_START, TaskType.GROUP_REDO])
 def test_the_gap_between_the_snapshot_and_cdc_is_not_the_end(task_type):
     """A stop sent in that gap stops nothing, and CDC then starts."""
-    errors, sent = _run(Hub(_status("a2"), _status(idle=["a2"]), _status()), _job(task_type), [_after()])
-    assert (errors, sent) == ([], [(0, 4)])
+    gap = [_status(idle=["a2"])] * 11  # 5 s apart
+    errors, sent = _run(Hub(_status("a2"), *gap, _status()), _job(task_type), [_after(timeout=600)])
+    assert (errors, sent) == ([], [(0, 14)])
 
 
 def test_an_entity_that_stays_idle_after_its_snapshot_does_not_hold_the_chain():
-    errors, sent = _run(Hub(_status("a2"), _status(idle=["a2"])), _job(TaskType.GROUP_REDO), [_after(timeout=60)])
-    assert (errors, sent) == ([], [(0, 4)])
+    errors, sent = _run(Hub(_status("a2"), _status(idle=["a2"])), _job(TaskType.GROUP_REDO), [_after(timeout=600)])
+    assert (errors, sent) == ([], [(0, 15)])
+
+
+@pytest.mark.parametrize("task_type", SNAPSHOT_STEPS)
+def test_a_snapshot_stopped_before_its_end_fails_the_event(task_type):
+    hub = Hub(_status("a1", "a2"), _status(idle=["a1", "a2"]), snapshot_status={"a2": [{"isCompleted": False}]})
+    errors, sent = _run(hub, _job(task_type), [_after()])
+    assert errors[0].endswith("did not run: the snapshot of a2 stopped before its end")
+    assert sent == []
+
+
+def test_an_unreadable_snapshot_progress_is_asked_for_again():
+    answers = [None, _error(500), {"a2": [{"isCompleted": True}]}]
+    hub = Hub(_status("a2"), _status(idle=["a2"]), snapshot_status=lambda: answers.pop(0))
+    errors, sent = _run(hub, _job(TaskType.GROUP_SNAPSHOT), [_after()])
+    assert (errors, answers, len(sent)) == ([], [], 1)
 
 
 def test_a_one_time_snapshot_leaves_its_entities_idle():
