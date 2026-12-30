@@ -31,6 +31,7 @@ LONG_SQL = "SELECT 1 /* " + "x" * 300 + " */ -- " + TAIL
 LONG_TEXT = "Summarize " + "y" * 300 + TAIL
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
 DB_PASSWORD = "made-up-db-password"
+NOT_SHOWN = '<database URL not shown: it has an "@" that is not encoded>'
 DB_URL_WITH_PASSWORD = f"postgresql://chronos:{DB_PASSWORD}@db.test/chronos?password={DB_PASSWORD}"
 MIGRATIONS_WITH_DB_URL = [
     name for name, _ in MIGRATIONS
@@ -219,13 +220,15 @@ def test_migration_hides_the_database_password(monkeypatch, caplog, module_name)
         ("postgresql://chronos@db.test/chronos", "postgresql://chronos@db.test/chronos"),
         ("sqlite:////home/me@work/scheduler.db", "sqlite:////home/me@work/scheduler.db"),
         # An "@" that is not encoded ends the password early: its rest is read as host, database or query.
-        ("postgresql://chronos:p@ssw0rd@db.test/chronos", "<unreadable database URL>"),
-        ("postgresql://chronos:a@b/c:d@db.test/chronos", "<unreadable database URL>"),
-        ("postgresql://chronos:a@/b@db.test/chronos", "<unreadable database URL>"),
-        ("postgresql://chronos:a@b?c@db.test/chronos", "<unreadable database URL>"),
+        ("postgresql://chronos:p@ssw0rd@db.test/chronos", NOT_SHOWN),
+        ("postgresql://chronos:a@b/c:d@db.test/chronos", NOT_SHOWN),
+        ("postgresql://chronos:a@/b@db.test/chronos", NOT_SHOWN),
+        ("postgresql://chronos:a@b?c@db.test/chronos", NOT_SHOWN),
         # A "/" in the user name, or one too many before it: the whole password is read as database.
-        ("postgresql://team/chronos:pw@db.test/chronos", "<unreadable database URL>"),
-        ("postgresql:///chronos:pw@db.test/chronos", "<unreadable database URL>"),
+        ("postgresql://team/chronos:pw@db.test/chronos", NOT_SHOWN),
+        ("postgresql:///chronos:pw@db.test/chronos", NOT_SHOWN),
+        ("sqlite+pysqlcipher:///:pw@/data/scheduler.db", NOT_SHOWN),
+        ("sqlite+pysqlcipher://:pw@/data/scheduler.db", "sqlite+pysqlcipher://:***@/data/scheduler.db"),
         (f"not a url {DB_PASSWORD}", "<unreadable database URL>"),
         (f"postgresql://chronos:{DB_PASSWORD}@db.test:port/chronos", "<unreadable database URL>"),
     ],

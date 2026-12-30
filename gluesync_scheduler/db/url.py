@@ -7,6 +7,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 _UNREADABLE = "<unreadable database URL>"
+_NOT_SHOWN = '<database URL not shown: it has an "@" that is not encoded>'
 
 
 def db_url_for_logs(url: str) -> str:
@@ -18,9 +19,9 @@ def db_url_for_logs(url: str) -> str:
         parsed = make_url(url)
     except (ArgumentError, ValueError):  # ValueError: a port that is not a number
         return _UNREADABLE
-    is_file = parsed.get_backend_name() == "sqlite" and parsed.password is None
+    is_file = parsed.drivername in ("sqlite", "sqlite+pysqlite")
     separators = 0 if parsed.username is None and parsed.password is None else 1
     if not is_file and url.count("@") > separators:
-        # A reserved character that is not encoded: a part of the credentials was read as something else.
-        return _UNREADABLE
+        # A part of the credentials may have been read as something else.
+        return _NOT_SHOWN
     return parsed.set(query={}).render_as_string(hide_password=True)
