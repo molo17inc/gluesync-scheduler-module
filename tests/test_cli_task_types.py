@@ -58,6 +58,8 @@ def hub(monkeypatch):
 
     def fake_fetch(self, path, method="GET", body=None, params=None, **kwargs):
         state.calls.append((method, path, params))
+        if method == "GET":  # the entities a redo waits for
+            return {"status": "success", "status_code": 200, "entities": []}
         return state.answer
 
     monkeypatch.setenv("GLUESYNC_HOST", "http://core-hub.test:1717")
@@ -192,3 +194,26 @@ def test_the_command_waits_as_long_as_the_schedule(runner, monkeypatch, task_typ
     monkeypatch.setenv("SCHEDULER_BRAIN_REINDEX_TIMEOUT_SECONDS", "600")
     _, timeout = runner._payload_for_job(_job(task_type, agent_alias="digest"), ["e1"], [])
     assert timeout >= 1234
+
+
+@pytest.mark.parametrize("task_type,fields,targets", [
+    (TaskType.GROUP_REDO, {"group_ids": json.dumps(["g1", "g2", "g3"])}, 3),
+    (TaskType.ENTITY_REDO, {"entity_ids": json.dumps(["e1", "e2"])}, 2),
+    (TaskType.PIPELINE_REDO, {}, 1),
+])
+def test_a_redo_is_waited_for_as_long_as_its_entities_may_take_to_pause(
+        runner, hub, internal_api, monkeypatch, task_type, fields, targets):
+    from gluesync_scheduler.models.models import ExecutionMode
+    from gluesync_scheduler.services.chain_execution_service import ExecutableEvent, chain_execution_service
+
+    event = ExecutableEvent(**{
+        "id": 1, "position": 0, "task_type": task_type, "pipeline_id": "p1", "entity_ids": None, "group_ids": None,
+        "with_snapshot": True, "snapshot_write_method": "UPSERT", "execution_mode": ExecutionMode.ASYNC, **fields})
+    monkeypatch.setenv("ENTITY_START_TIMEOUT", "0")
+    monkeypatch.setenv("CHRONOS_REDO_PAUSE_TIMEOUT", "300")
+    monkeypatch.setenv("SCHEDULER_INTERNAL_HTTP_TIMEOUT", "900")
+    runner.execute_job(_job(task_type, **fields))
+    asyncio.run(chain_execution_service._execute_chained_event(event))
+    if task_type != TaskType.GROUP_REDO:  # scheduled group jobs call Core Hub themselves
+        _run_scheduled(_job(task_type, **fields))
+    assert {call.timeout for call in internal_api} == {900 + 300 * targets}
