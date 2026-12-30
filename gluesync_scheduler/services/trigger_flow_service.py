@@ -195,14 +195,25 @@ class TriggerFlowService:
 
         # Register a webhook in CoreHub for platform event trigger flows
         if data.platform_event:
-            try:
-                chain_execution_service.sync_register_platform_event_webhook(
-                    flow.id, data.platform_event
-                )
-            except Exception as exc:
-                logger.exception("Failed to register platform event webhook for flow %d: %s", flow.id, exc)
+            self._register_platform_webhook(flow.id)
 
         return flow, token
+
+    def _register_platform_webhook(self, flow_id: int) -> None:
+        """Registers the webhook of a flow that is stored already."""
+        # Gives the database connection back: the registration can wait for others, and the one whose turn it is needs one.
+        self.db.commit()
+        try:
+            chain_execution_service.sync_register_platform_event_webhook(flow_id)
+        except Exception:
+            logger.exception("Failed to register platform event webhook for flow %d", flow_id)
+
+    def _delete_platform_webhook(self, flow_id: int) -> None:
+        self.db.commit()  # as for a registration
+        try:
+            chain_execution_service.sync_delete_platform_event_webhook(flow_id)
+        except Exception:
+            logger.exception("Failed to delete platform event webhook for flow %d", flow_id)
 
     def _apply_flow_field_updates(self, flow: TriggerFlow, data: TriggerFlowUpdate) -> None:
         if data.name is not None:
@@ -237,21 +248,9 @@ class TriggerFlowService:
         if requested_event is None or new_event == old_event:
             return
         if old_event:
-            try:
-                chain_execution_service.sync_delete_platform_event_webhook(flow_id)
-            except Exception:
-                logger.exception(
-                    "Failed to delete old platform event webhook for flow %d",
-                    flow_id,
-                )
+            self._delete_platform_webhook(flow_id)
         if new_event:
-            try:
-                chain_execution_service.sync_register_platform_event_webhook(flow_id, new_event)
-            except Exception:
-                logger.exception(
-                    "Failed to register new platform event webhook for flow %d",
-                    flow_id,
-                )
+            self._register_platform_webhook(flow_id)
 
     def update_flow(self, flow_id: int, data: TriggerFlowUpdate) -> Optional[TriggerFlow]:
         flow = self.db.query(TriggerFlow).filter(TriggerFlow.id == flow_id).first()
@@ -286,13 +285,12 @@ class TriggerFlowService:
 
         # Clean up the webhook from CoreHub for platform event trigger flows
         if flow.platform_event:
-            try:
-                chain_execution_service.sync_delete_platform_event_webhook(flow_id)
-            except Exception as exc:
-                logger.exception("Failed to delete platform event webhook for flow %d: %s", flow_id, exc)
+            self._delete_platform_webhook(flow_id)
+            flow = self.db.get(TriggerFlow, flow_id)
 
-        self.db.delete(flow)
-        self.db.commit()
+        if flow is not None:  # None when another request deleted it meanwhile
+            self.db.delete(flow)
+            self.db.commit()
         return True
 
     def regenerate_token(self, flow_id: int) -> Optional[Tuple[TriggerFlow, str]]:
@@ -305,10 +303,7 @@ class TriggerFlowService:
         self.db.refresh(flow)
         if flow.platform_event:
             # The webhook secret is derived from the token: register the webhook again.
-            try:
-                chain_execution_service.sync_register_platform_event_webhook(flow_id, flow.platform_event)
-            except Exception:
-                logger.exception("Failed to re-register platform event webhook for flow %d", flow_id)
+            self._register_platform_webhook(flow_id)
         return self.get_flow(flow_id), token
 
     # ------------------------------------------------------------------
