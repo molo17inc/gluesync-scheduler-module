@@ -529,12 +529,14 @@ def chronos(module, tmp_path, monkeypatch):
     monkeypatch.setattr(database, "SessionLocal", session_factory)
     monkeypatch.setattr(app_module, "plan_missed_runs", module.plan_missed_runs)
     monkeypatch.setattr(app_module, "scheduler_service", module.SchedulerService.get_instance())
+    monkeypatch.setattr(job_service, "scheduler_service", module.SchedulerService.get_instance())
     monkeypatch.setattr(chain_execution_service, "execute_chain", AsyncMock())
     fake = Chronos(module, session_factory)
     monkeypatch.setattr(job_service.JobService, "_execute_job_logic",
                         lambda service, job, **kwargs: fake.execute(service, job, **kwargs))
     yield fake
     module.SchedulerService.get_instance().scheduler.remove_all_jobs()
+    module.SchedulerService.get_instance()._scheduled_since.clear()  # the ids start again in the next test
     engine.dispose()
 
 
@@ -900,6 +902,200 @@ async def test_toggling_on_an_enabled_job_before_the_job_load_keeps_the_miss(chr
     with chronos.session_factory() as db:
         job_service.JobService(db).toggle_job_status(job_id, True)
 
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
+
+
+# ---------------------------------------------------------------------------
+# A run before the job load: next_run is then the only evidence of the runs missed since the previous start
+# ---------------------------------------------------------------------------
+
+def run_by_hand(chronos, job_id):
+    with chronos.session_factory() as db:
+        job_service.JobService(db).run_job(job_id, manual=True)
+
+
+def add_job_scheduled_before_the_load(chronos, *fires, since=5):
+    """An exit that an edit with the same schedule has put in the scheduler, since minutes ago; next_run is the
+    first of its fires, which may be older than that."""
+    job_id = chronos.add_job("exit", fires[0], TaskType.PIPELINE_EXIT_MAINTENANCE)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, job_id).cron_expression = f"{','.join(str(fire.minute) for fire in fires)} * * * *"
+        db.commit()
+        job_service.JobService(db).toggle_job_status(job_id, True)
+    chronos.module.SchedulerService.get_instance()._scheduled_since[job_id] = minutes_ago(since)
+    return job_id
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("starts", [1, 2])
+async def test_a_run_by_hand_before_the_job_load_keeps_the_miss(chronos, fails, starts):
+    """Also when Chronos stops before that load, once or more."""
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    chronos.failing_job = "exit" if fails else None
+    for _ in range(starts):
+        run_by_hand(chronos, job_id)
+    chronos.failing_job = None
+
+    plan = chronos.start()
+    assert [(run.job_id, run.fire_time) for run in plan] == [(job_id, fire)]
+    await chronos.replay(plan)
+    assert chronos.runs == ["exit"] * (starts + 1)
+    assert chronos.start() == []
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_an_exit_by_hand_before_the_job_load_does_not_leave_only_the_enter(chronos, fails):
+    """Both were missed: with the replay of the enter alone the pipeline ends in maintenance."""
+    chronos.add_job("enter", minutes_ago(10))
+    exit_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    chronos.failing_job = "exit" if fails else None
+    run_by_hand(chronos, exit_id)
+    chronos.failing_job = None
+
+    await chronos.replay(chronos.start())
+    assert chronos.runs[-1] == "exit"
+
+
+async def test_a_run_by_hand_does_not_revive_a_fire_that_ran_on_schedule(chronos):
+    """Chronos was killed after the scheduled run was recorded and before its next_run was."""
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE, last_run=fire + timedelta(seconds=1))
+    run_by_hand(chronos, job_id)
+    assert chronos.start() == []
+
+
+async def test_a_run_by_hand_of_a_disabled_job_keeps_no_miss(chronos):
+    job_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE, enabled=False)
+    run_by_hand(chronos, job_id)
+    assert chronos.job(job_id).missed_run_at is None
+
+
+async def test_a_run_by_hand_is_recorded_when_the_cron_cannot_be_read(chronos):
+    job_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, job_id).cron_expression = "0 9 * * 5#2"
+        db.commit()
+    run_by_hand(chronos, job_id)
+    assert chronos.job(job_id).last_successful_run is not None
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("by_hand", [None, "before", "beside"])
+async def test_a_scheduled_run_before_the_job_load_keeps_the_older_miss_only_when_it_fails(
+        module, chronos, fails, by_hand):
+    older = minutes_ago(10)
+    job_id = add_job_scheduled_before_the_load(chronos, older, minutes_ago(1))
+    if by_hand == "before":
+        run_by_hand(chronos, job_id)
+    chronos.blocked_job = "exit"
+    run = threading.Thread(target=module.SchedulerService.get_instance()._execute_job, args=(job_id, "exit"))
+    run.start()
+    try:
+        assert chronos.started.wait(10)
+        chronos.blocked_job = None
+        if by_hand == "beside":
+            run_by_hand(chronos, job_id)
+        chronos.failing_job = "exit" if fails else None
+    finally:
+        chronos.release.set()
+        run.join(10)
+
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == ([(job_id, older)] if fails else [])
+
+
+@pytest.mark.parametrize("exit_ran", [None, "by hand", "on schedule"])
+async def test_an_enter_by_hand_before_the_job_load_drops_the_miss_of_an_exit_that_ran(module, chronos, exit_ran):
+    """The exit ran without success: its miss is in missed_run_at then, and not only in next_run."""
+    exit_id = add_job_scheduled_before_the_load(chronos, minutes_ago(10), minutes_ago(1))
+    enter_id = chronos.add_job("enter", datetime.now(UTC) + timedelta(hours=1))
+    chronos.failing_job = "exit"
+    if exit_ran == "by hand":
+        run_by_hand(chronos, exit_id)
+    elif exit_ran == "on schedule":
+        module.SchedulerService.get_instance()._execute_job(exit_id, "exit")
+    run_by_hand(chronos, enter_id)
+    assert [run.job_id for run in chronos.start()] == ([] if exit_ran else [exit_id])
+
+
+@pytest.mark.parametrize("fires", [(1,), (2, 1)], ids=["its own", "one skipped during the run"])
+@pytest.mark.parametrize("by_hand", [False, True])
+async def test_a_failed_scheduled_run_leaves_no_fire_of_the_scheduler_as_a_miss(module, chronos, fires, by_hand):
+    job_id = add_job_scheduled_before_the_load(chronos, *(minutes_ago(fire) for fire in fires))
+    if by_hand:
+        run_by_hand(chronos, job_id)
+    chronos.failing_job = "exit"
+    module.SchedulerService.get_instance()._execute_job(job_id, "exit")
+    assert chronos.start() == []
+
+
+async def test_scheduling_a_job_again_does_not_make_its_failed_fire_a_miss(module, chronos):
+    """The first time counts: the job load schedules it again, here without storing the new next_run."""
+    job_id = add_job_scheduled_before_the_load(chronos, minutes_ago(1))
+    module.SchedulerService.get_instance().create_job(chronos.job(job_id))
+    chronos.failing_job = "exit"
+    module.SchedulerService.get_instance()._execute_job(job_id, "exit")
+    assert chronos.start() == []
+
+
+async def test_a_fire_due_while_the_job_is_loaded_is_not_a_miss_to_keep(module, chronos):
+    """The load schedules the fires after the time it planned with: one that came due since is not missed."""
+    job_id = chronos.add_job("exit", minutes_ago(1), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    service = module.SchedulerService.get_instance()
+    job = chronos.job(job_id)
+    service.create_job(job, after=minutes_ago(3))
+    assert service.miss_to_keep(job, datetime.now(UTC), job.next_run, None) is None
+
+
+@pytest.mark.parametrize("by_hand_first", [True, False])
+async def test_a_job_runner_run_before_the_job_load_drops_only_a_miss_not_kept_yet(chronos, by_hand_first):
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    if by_hand_first:
+        run_by_hand(chronos, job_id)
+    with chronos.session_factory() as db:  # what the job runner stores
+        db.get(ScheduledJob, job_id).last_run = datetime.now(UTC)
+        db.commit()
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)] * by_hand_first
+
+
+async def test_a_run_by_hand_does_not_store_a_miss_the_job_runner_has_run_meanwhile(module, chronos, monkeypatch):
+    """The run by hand has read the job, and has not stored its outcome yet."""
+    job_id = add_job_scheduled_before_the_load(chronos, minutes_ago(10), minutes_ago(1))
+    service = module.SchedulerService.get_instance()
+    miss_to_keep = service.miss_to_keep
+
+    def run_then_answer(*args):
+        with chronos.session_factory() as db:
+            db.get(ScheduledJob, job_id).last_run = datetime.now(UTC)
+            db.commit()
+        return miss_to_keep(*args)
+
+    monkeypatch.setattr(service, "miss_to_keep", run_then_answer)
+    run_by_hand(chronos, job_id)
+    assert chronos.job(job_id).missed_run_at is None
+
+
+@pytest.mark.parametrize("fold", [0, 1])
+async def test_a_run_by_hand_keeps_a_miss_in_the_repeated_hour(module, chronos, fold):
+    """2026-10-25 in Rome: 02:15 and 02:30 come twice. The older one was missed, before the job was scheduled."""
+    fire = datetime(2026, 10, 25, fold, 15, tzinfo=UTC)
+    job = make_job(cron="*/15 * * * *", tz="Europe/Rome")
+    service = module.SchedulerService.get_instance()
+    service._scheduled_since[job.id] = fire + timedelta(minutes=5)
+    kept = service.miss_to_keep(job, fire + timedelta(minutes=16), fire, fire - timedelta(minutes=15))
+    assert kept.astimezone(UTC) == fire
+
+
+async def test_a_run_by_hand_keeps_a_miss_of_another_time_zone(chronos):
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    in_tokyo = fire.astimezone(get_zone("Asia/Tokyo"))
+    with chronos.session_factory() as db:
+        job = db.get(ScheduledJob, job_id)
+        job.timezone_name, job.cron_expression = "Asia/Tokyo", f"{in_tokyo.minute} {in_tokyo.hour} * * *"
+        db.commit()
+    run_by_hand(chronos, job_id)
     assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
 
 
@@ -1385,6 +1581,41 @@ async def test_a_job_rescheduled_while_its_run_ends_is_replayed_when_its_new_fir
     scheduler.scheduler.remove_all_jobs()  # Chronos is down at the new fire
     monkeypatch.setattr(app_module, "datetime", SimpleNamespace(now=lambda tz: new_fire + timedelta(minutes=10)))
     assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, new_fire)]
+
+
+@pytest.mark.parametrize("result", ["success", "failure"])
+async def test_a_run_by_hand_that_ends_while_the_job_is_rescheduled_does_not_keep_the_old_miss(
+        chronos, monkeypatch, in_the_meantime, result):
+    """The edit has read the job, without a missed run, and has not stored the new schedule yet."""
+    chronos.failing_job = "exit" if result == "failure" else None
+    job_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    start_from_now = job_service.JobService._start_schedule_from_now
+
+    def after_the_run(service, job):
+        in_the_meantime(lambda: run_by_hand(chronos, job_id))
+        start_from_now(service, job)
+
+    monkeypatch.setattr(job_service.JobService, "_start_schedule_from_now", after_the_run)
+    edit(chronos, job_id, "reschedule")
+    await asyncio.to_thread(in_the_meantime.end)
+
+    assert chronos.runs == ["exit"]
+    assert chronos.job(job_id).missed_run_at is None
+    assert chronos.start() == []
+
+
+async def test_a_run_by_hand_that_ends_during_the_job_load_does_not_store_a_miss_it_skipped(
+        chronos, scheduler, monkeypatch, in_the_meantime):
+    """The load has found the miss too old, and has not stored the new next_run yet."""
+    job_id = chronos.add_job("start", minutes_ago(120), TaskType.PIPELINE_START)
+    call_once(monkeypatch, scheduler, "create_job", job_id, before=lambda: in_the_meantime(
+        lambda: run_by_hand(chronos, job_id)))
+
+    assert chronos.start() == []
+    await asyncio.to_thread(in_the_meantime.end)
+
+    assert chronos.runs == ["start"]
+    assert chronos.job(job_id).missed_run_at is None
 
 
 def new_job(name="exit", **fields):

@@ -293,7 +293,7 @@ def _runnable_job(task_type=TaskType.PIPELINE_START, group_ids=None):
         id=11, name="n", task_type=task_type, pipeline_id="p", entity_ids=None,
         group_ids=group_ids, with_snapshot=False, snapshot_write_method="UPSERT",
         last_run=None, last_successful_run=None, last_error_message=None, last_run_error_time=None,
-        missed_run_at=None,
+        missed_run_at=None, enabled=True, next_run=None,
     )
 
 

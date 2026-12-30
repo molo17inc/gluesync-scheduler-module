@@ -27,6 +27,7 @@ def _run_group_job(monkeypatch, group_ids):
     job = SimpleNamespace(
         id=1, name="group", task_type=TaskType.GROUP_START, pipeline_id="p1", entity_ids=None,
         group_ids=group_ids, with_snapshot=False, missed_run_at=None,
+        enabled=True, next_run=None,
     )
     db = MagicMock()
     db.query.return_value.filter.return_value.first.return_value = job
