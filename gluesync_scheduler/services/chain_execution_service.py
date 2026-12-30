@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -318,10 +319,11 @@ def _task_type_to_webhook_events(task_type: TaskType) -> list:
         TaskType.PIPELINE_STOP: ["ENTITY_CDC_STOPPED"],
         TaskType.PIPELINE_SNAPSHOT: ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
         TaskType.PIPELINE_REDO: ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
-        TaskType.GROUP_START: ["GROUP_CDC_STARTED"],
-        TaskType.GROUP_STOP: ["GROUP_CDC_STOPPED"],
-        TaskType.GROUP_SNAPSHOT: ["GROUP_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
-        TaskType.GROUP_REDO: ["GROUP_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
+        # Core Hub declares GROUP_* events but never raises them: see _GROUP_SNAPSHOT_TASK_TYPES.
+        TaskType.GROUP_START: [],
+        TaskType.GROUP_STOP: [],
+        TaskType.GROUP_SNAPSHOT: [],
+        TaskType.GROUP_REDO: [],
         TaskType.PIPELINE_ENTER_MAINTENANCE: ["PIPELINE_ENTER_MAINTENANCE"],
         TaskType.PIPELINE_EXIT_MAINTENANCE: ["PIPELINE_EXIT_MAINTENANCE"],
         TaskType.QUERY_STUDIO: [],
@@ -345,6 +347,14 @@ def _task_type_to_webhook_events(task_type: TaskType) -> list:
     return mapping.get(task_type, ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_CDC_STARTED", "ENTITY_CDC_STOPPED"])
 
 
+# Group steps that can leave a snapshot running when Core Hub answers them. The entity status says when it is over;
+# the events cannot: they are one per entity, and Core Hub 2.3.3 sends the snapshot ones without the group. Core Hub
+# stores the status of every entity before it answers, so a snapshot that is still queued already shows as active.
+_GROUP_SNAPSHOT_TASK_TYPES = (TaskType.GROUP_START, TaskType.GROUP_SNAPSHOT, TaskType.GROUP_REDO)
+_GROUP_TASK_TYPES = (*_GROUP_SNAPSHOT_TASK_TYPES, TaskType.GROUP_STOP)
+_GROUP_POLL_SECONDS = 5.0
+
+
 # ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
@@ -357,7 +367,8 @@ class ChainExecutionService:
     Sync mode   → wait for the preceding step's completion webhook callback
                   from the corehub, then fire the event.  The webhook is
                   persistent (registered at job create/update time) and listens
-                  for the **preceding** step's completion event(s).
+                  for the **preceding** step's completion event(s).  After a
+                  group step the entity status is polled instead.
     """
 
     # Class-level registry so the webhook router can signal a waiting coroutine.
@@ -448,10 +459,10 @@ class ChainExecutionService:
                     pending.append(self._start_async(self._measured_async_step(event, db)))
                     continue
 
-                # Sync: wait for preceding step's callback, then fire the event.
-                # QUERY_STUDIO has no Hub completion webhook — skip wait and use HTTP.
-                preceding = job.task_type if index == 0 else events[index - 1].task_type
-                success = await self._execute_sync_event(event, db, preceding)
+                # Sync: wait for the end of the preceding step, then fire the event.
+                preceding = job if index == 0 else events[index - 1]
+                sent = pending[-1] if index and preceding.execution_mode == ExecutionMode.ASYNC else None
+                success = await self._execute_sync_event(event, db, preceding, sent)
                 chronos_metrics.record_chain_step(event.task_type, ExecutionMode.SYNC, success)
                 if not success:
                     err_msg = self._sync_event_failure_message(event)
@@ -989,36 +1000,67 @@ class ChainExecutionService:
             logger.exception("Event id=%d raised exception: %s", event.id, exc)
             return False
 
-    async def _execute_sync_event(
-        self, event: ChainedJobEvent, db: Session, preceding_task_type: Optional[TaskType] = None
+    @staticmethod
+    async def _wait_for_group_snapshots(step, timeout_seconds: int) -> bool:
+        """Wait until Core Hub snapshots no entity of the groups of ``step`` (a job or chained event).
+
+        A snapshot that failed or was stopped is over too. An answer that cannot be read is asked for again.
+        """
+        from gluesync_scheduler.core.play_pause import CoreHubClient
+        client = CoreHubClient()
+        group_ids = _parse_json_list(step.group_ids)
+        deadline = time.monotonic() + timeout_seconds
+        entity_ids: Optional[Set[str]] = None
+        while True:
+            if entity_ids is None:
+                entity_ids = await asyncio.to_thread(client.get_groups_entity_ids, step.pipeline_id, group_ids)
+            if entity_ids is not None:
+                snapshotting = await asyncio.to_thread(client.get_snapshotting_entity_ids, step.pipeline_id)
+                if snapshotting is not None and not snapshotting & entity_ids:
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(_GROUP_POLL_SECONDS, remaining))
+
+    async def _wait_for_preceding_step(
+        self, event: ChainedJobEvent, preceding, sent: Optional["asyncio.Task"]
     ) -> bool:
-        """Wait for the preceding step's completion callback, then fire the event.
+        """Wait for the end of ``preceding``; False when it failed or did not end within the event's timeout."""
+        timeout = event.webhook_timeout_seconds if event.webhook_timeout_seconds else 3600
+        if preceding.task_type in _GROUP_TASK_TYPES and sent is not None:
+            # An async step may not have reached Core Hub yet: its status would still be the one before it.
+            await asyncio.wait({sent})
+            if sent.exception() is not None or not sent.result():
+                logger.error("Sync event %d does not run: the group step before it failed", event.id)
+                return False
+        if preceding.task_type in _GROUP_SNAPSHOT_TASK_TYPES:
+            completed = await self._wait_for_group_snapshots(preceding, timeout)
+        elif not _task_type_to_webhook_events(preceding.task_type):
+            logger.info(
+                "Skipping webhook wait for event %d — preceding task %s completes via HTTP",
+                event.id, preceding.task_type,
+            )
+            return True
+        else:
+            completed = await self._wait_for_webhook(str(event.id), timeout_seconds=timeout)
+        if not completed:
+            chronos_metrics.record_chain_sync_wait_timeout()
+            logger.warning("Timed out waiting for the end of the preceding step for sync event %d", event.id)
+        return completed
 
-        The webhook is persistent (registered at job create/update time) and
-        listens for the **preceding** step's completion event(s).  Here we
-        wait for that callback, then fire the actual operation.
+    async def _execute_sync_event(
+        self, event: ChainedJobEvent, db: Session, preceding, sent: Optional["asyncio.Task"] = None
+    ) -> bool:
+        """Wait for the end of the preceding step (the job or a chained event), then fire the event.
+
+        ``sent`` is the task that sends the preceding step when that one is ASYNC.
         The active listening window is managed by ``execute_chain``.
-
-        QUERY_STUDIO has no CoreHub completion webhook; when it is the
-        preceding step, skip the wait and treat the HTTP execute as done.
         """
         correlation_key = str(event.id)
         try:
-            if preceding_task_type is not None and not _task_type_to_webhook_events(preceding_task_type):
-                logger.info(
-                    "Skipping webhook wait for event %d — preceding task %s completes via HTTP",
-                    event.id, preceding_task_type,
-                )
-            else:
-                timeout = event.webhook_timeout_seconds if event.webhook_timeout_seconds else 3600
-                completed = await self._wait_for_webhook(correlation_key, timeout_seconds=timeout)
-                if not completed:
-                    chronos_metrics.record_chain_sync_wait_timeout()
-                    logger.warning(
-                        "Timed out waiting for preceding step callback for sync event %d",
-                        event.id,
-                    )
-                    return False
+            if not await self._wait_for_preceding_step(event, preceding, sent):
+                return False
 
             # Preceding step completed — now fire the actual task
             ok = await self._execute_chained_event(event, db)

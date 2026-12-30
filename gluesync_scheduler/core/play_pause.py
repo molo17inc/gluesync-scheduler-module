@@ -29,7 +29,7 @@ import time
 import argparse
 import logging
 import asyncio
-from typing import Dict, List, Optional, Any, Union
+from typing import Dict, List, Optional, Any, Set, Union
 from datetime import datetime, timezone
 
 import requests
@@ -1002,6 +1002,32 @@ class CoreHubClient:
                 if entity_id:
                     group_entity_ids.append(str(entity_id))
         return group_entity_ids
+
+    def _get_list(self, path: str) -> Optional[List[Any]]:
+        """The JSON array Core Hub answers to a GET, or None when it could not be read."""
+        response = self.fetch_core_hub(path, timeout=30)
+        if not isinstance(response, dict) or response.get('status') != 'success':
+            return None
+        entries = response.get('entities')
+        return entries if isinstance(entries, list) else None
+
+    def get_groups_entity_ids(self, pipeline_id: str, group_ids: List[str]) -> Optional[Set[str]]:
+        """IDs of the entities of the given groups, or None when Core Hub's answer could not be read.
+
+        ``_get_group_entity_ids`` cannot tell the two apart, and its ``/config/entities`` route is a 404 on Core Hub.
+        """
+        entries = self._get_list(f'/pipelines/{pipeline_id}/entities')
+        if entries is None:
+            return None
+        entities = [entry['entity'] for entry in entries]
+        return {entity['entityId'] for entity in entities if entity.get('groupId') in group_ids}
+
+    def get_snapshotting_entity_ids(self, pipeline_id: str) -> Optional[Set[str]]:
+        """IDs of the entities whose snapshot is queued or running, or None when it could not be read."""
+        entries = self._get_list(f'/pipelines/{pipeline_id}/entities-status')
+        if entries is None:
+            return None
+        return {entry['entityId'] for entry in entries if entry.get('isMigrationActive')}
 
     def start_entity(self, pipeline_id: str, entity_id: str, with_snapshot: bool = False, snapshot_write_method: str = 'UPSERT') -> bool:
         """Start a specific entity in a pipeline"""

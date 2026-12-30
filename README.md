@@ -882,7 +882,7 @@ Event metrics start at zero when Chronos starts; read them with `rate()` / `incr
 | `chronos_missed_runs_replayed_total` | – | Runs that fell due while Chronos was down and were replayed at start-up. |
 | `chronos_chain_runs_total` | `outcome` | Chains executed after a successful parent run. |
 | `chronos_chain_steps_total` | `task_type`, `mode` (`sync`, `async`), `outcome` | Chained events. |
-| `chronos_chain_sync_wait_timeouts_total` | – | Sync steps that gave up waiting for the previous step's completion callback (`webhook_timeout_seconds`). |
+| `chronos_chain_sync_wait_timeouts_total` | – | Sync steps that gave up waiting for the previous step to end (`webhook_timeout_seconds`). |
 | `chronos_trigger_flow_fires_total`, `chronos_trigger_flow_duration_seconds` | `source`, `outcome` | Trigger flows fired and how long they took. |
 | `chronos_corehub_requests_total` | `method`, `status` (`2xx`, `4xx`, `5xx`, `timeout`, `error`) | HTTP requests to Core Hub; retries count as separate requests. |
 | `chronos_corehub_request_duration_seconds` | `method` | Core Hub response time seen by Chronos. |

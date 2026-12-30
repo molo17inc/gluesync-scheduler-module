@@ -109,5 +109,45 @@ export default {
       },
       evidence: groupEvidence,
     });
+
+    // ---- a sync event after a group step runs once no entity of the group is snapshotting, though Core Hub raises no group event
+    const [quick, slowest, otherGroup] = ents('pl-inventory', 1, 2, 3);
+    const snapshotMs = 7000;
+    await setEntity('pl-inventory', quick, { snapshotMs: 500 });
+    await setEntity('pl-inventory', slowest, { snapshotMs });
+    await setEntity('pl-inventory', otherGroup, { migrating: true });
+    const group = { pipeline_id: 'pl-inventory', group_ids: ['grp-a'] };
+    const next = { task_type: 'pipeline_stop', pipeline_id: 'pl-extra', execution_mode: 'sync', webhook_timeout_seconds: 30 };
+    const steps = [
+      { type: 'group_stop', last: 'stop-group', before: { active: true } },
+      { type: 'group_start', last: 'start-group', before: { active: false } },
+      { type: 'group_start', last: 'start-group', before: { active: false }, with_snapshot: true },
+      { type: 'group_snapshot', last: 'one-time-snapshot-group', before: { active: true }, snapshots: true },
+      { type: 'group_redo', last: 'redo-group', before: { active: true } },
+      { type: 'group_redo', last: 'redo-group', before: { active: true }, with_snapshot: true },
+      { type: 'group_snapshot', last: 'one-time-snapshot-group', before: { active: true }, snapshots: true, chained: true },
+    ];
+    for (const { type, last, before, snapshots, chained, with_snapshot = false } of steps) {
+      const label = `${chained ? 'async chained ' : ''}${type}${with_snapshot ? ' with snapshot' : ''}`;
+      for (const e of [quick, slowest]) await setEntity('pl-inventory', e, { ...before, migrating: false });
+      const spec = { ...group, with_snapshot };
+      const job = await api.createJob(
+        chained
+          ? jobSpec('pipeline_stop', { name: label, pipeline_id: 'pl-orders', chained_events: [{ ...spec, task_type: type, execution_mode: 'async' }, next] })
+          : jobSpec(type, { name: label, ...spec, chained_events: [next] }),
+      );
+      const hookIds = (await chronosHooks()).map(h => h.id);
+      const from = await ctx.mark();
+      await api.runJob(job.json?.id);
+      const isNext = i => i.path.startsWith('/pipelines/pl-extra/commands/sync/stop');
+      const { items } = await waitCalls(ctx, from, 'chronos', all => all.some(isNext), { timeoutMs: 45000, only: /^POST/ });
+      const sent = items.find(i => i.path.startsWith(`/pipelines/pl-inventory/commands/sync/${last}`));
+      const followed = items.find(isNext);
+      const waited = sent && followed ? new Date(followed.ts) - new Date(sent.ts) : undefined;
+      const least = with_snapshot || snapshots ? snapshotMs : 0;
+      ctx.check(`a sync event after ${label} runs ${least ? 'when the last entity of the group is done' : 'without waiting for an event'}`, waited >= least && waited < least + 8000, `sent ${waited} ms after ${last}`);
+      const eventIds = (job.json?.chained_events || []).map(e => `chronos-sync-${e.id}`);
+      ctx.check(`no Core Hub webhook is registered after ${label}`, eventIds.length > 0 && !eventIds.some(id => hookIds.includes(id)), JSON.stringify(hookIds));
+    }
   },
 };

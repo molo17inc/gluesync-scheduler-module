@@ -270,7 +270,7 @@ class VisualizeRefreshValidatorMixin:
 class ChainedEventMode(str, Enum):
     """Execution mode for a chained event"""
     ASYNC = "async"   # fire-and-forget; don't wait for completion
-    SYNC = "sync"     # register a corehub webhook and wait for callback before proceeding
+    SYNC = "sync"     # wait for the preceding step to end before running
 
 
 class ChainedEventBase(
@@ -293,8 +293,8 @@ class ChainedEventBase(
     group_ids: Optional[List[str]] = Field(None, description="Group IDs (required for group operations)")
     with_snapshot: bool = Field(False, description=WITH_SNAPSHOT_DESCRIPTION)
     snapshot_write_method: str = Field("UPSERT", description="Snapshot write method: UPSERT or INSERT", pattern=_SNAPSHOT_WRITE_METHOD_PATTERN)
-    execution_mode: ChainedEventMode = Field(ChainedEventMode.ASYNC, description="async: fire-and-forget; sync: wait for corehub webhook callback before next event")
-    webhook_timeout_seconds: int = Field(3600, description="Timeout in seconds for waiting on webhook callback in sync mode (default: 3600 = 1 hour)", ge=1)
+    execution_mode: ChainedEventMode = Field(ChainedEventMode.ASYNC, description="async: fire-and-forget; sync: wait for the preceding step to end, then run")
+    webhook_timeout_seconds: int = Field(3600, description="Timeout in seconds for waiting on the preceding step in sync mode (default: 3600 = 1 hour)", ge=1)
 
 
 class ChainedEventCreate(ChainedEventBase):
