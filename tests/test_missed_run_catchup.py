@@ -45,9 +45,10 @@ from sqlalchemy.orm import sessionmaker
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from gluesync_scheduler.core import app as app_module
+from gluesync_scheduler.core.timezone_utils import get_zone
 from gluesync_scheduler.db import database
 from gluesync_scheduler.models.models import Base, ScheduledJob, TaskType
-from gluesync_scheduler.models.schemas import JobUpdate
+from gluesync_scheduler.models.schemas import JobCreate, JobUpdate
 from gluesync_scheduler.services import job_service
 from gluesync_scheduler.services.chain_execution_service import chain_execution_service
 
@@ -336,7 +337,9 @@ async def test_run_missed_executes_in_order_and_survives_failures(module, monkey
         return True
 
     monkeypatch.setattr(service, "_execute_job", fake_execute)
+    # These jobs are in no database
     monkeypatch.setattr(service, "_still_waiting", lambda run: True)
+    monkeypatch.setattr(service, "_forget_missed_run", lambda run: None)
     fire = datetime(2026, 6, 10, 12, 30, tzinfo=UTC)
     plan = [module.MissedRun(fire, 1, "a"), module.MissedRun(fire, 2, "b"), module.MissedRun(fire, 3, "c")]
     await service.run_missed(plan)
@@ -869,6 +872,364 @@ async def test_replay_dropped_while_it_is_queued_does_not_run(module, chronos, m
     assert chronos.start() == []
 
 
+# ---------------------------------------------------------------------------
+# A job edited before its miss is planned, or while the catch-up is running
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("change", [
+    {"cron_expression": "same", "timezone_name": "UTC", "enabled": True},  # a form that sends every field
+    {"cron_expression": "same"},
+    {"timezone_name": None},
+    {"schedule": "same"},
+], ids=["form", "cron", "global timezone", "schedule"])
+async def test_saving_the_same_schedule_before_the_job_load_keeps_the_miss(chronos, monkeypatch, change):
+    """Core Hub is not reachable yet: the API answers, but no start has planned the miss."""
+    monkeypatch.setattr(job_service.JobService, "_get_configured_timezone", lambda self: "UTC")
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    same = {
+        "cron_expression": f"{fire.minute} {fire.hour} * * *",
+        "schedule": {"minute": fire.minute, "hour": fire.hour, "days_of_week": []},
+    }
+    change = {field: same[field] if value == "same" else value for field, value in change.items()}
+    with chronos.session_factory() as db:
+        job_service.JobService(db).update_job(job_id, JobUpdate(**change))
+
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+@pytest.mark.parametrize("day, kept", [("*", True), ("1-31", False)])
+async def test_an_every_day_job_saved_with_the_days_the_api_returned(chronos, loaded, day, kept):
+    """The UI sends back schedule_days, all seven for a *; beside a restricted day of the month they are OR-ed."""
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, job_id).cron_expression = f"{fire.minute} {fire.hour} {day} * *"
+        db.commit()
+        if loaded:
+            chronos.start()
+        jobs = job_service.JobService(db)
+        days = jobs.get_jobs()[0][0].schedule_days
+        assert len(days) == 7
+        change = {"schedule": {"minute": fire.minute, "hour": fire.hour, "days_of_week": days}}
+        if day != "*":
+            change = {"cron_expression": f"{fire.minute} {fire.hour} {day} * 0,1,2,3,4,5,6"}
+        jobs.update_job(job_id, JobUpdate(name="renamed", timezone_name="UTC", **change))
+
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == ([(job_id, fire)] if kept else [])
+
+
+async def test_toggling_on_an_enabled_job_before_the_job_load_keeps_the_miss(chronos):
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    with chronos.session_factory() as db:
+        job_service.JobService(db).toggle_job_status(job_id, True)
+
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
+
+
+@pytest.mark.parametrize("change", ["toggle", "update"])
+@pytest.mark.parametrize("timezone_name", ["Europe/Rome", None])
+async def test_a_job_enabled_again_does_not_replay_its_disabled_period(chronos, change, timezone_name):
+    fire = minutes_ago(5) - timedelta(days=30)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE, enabled=False, missed_run_at=fire)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, job_id).timezone_name = timezone_name
+        db.commit()
+        service = job_service.JobService(db)
+        if change == "toggle":
+            service.toggle_job_status(job_id, True)
+        else:
+            service.update_job(job_id, JobUpdate(enabled=True))
+
+    job = chronos.job(job_id)
+    assert job.next_run.replace(tzinfo=UTC) > datetime.now(UTC)
+    assert job.timezone_name == timezone_name
+    assert chronos.start() == []
+
+
+@pytest.mark.parametrize("stored, saved", [
+    ({"timezone_name": "europe/rome"}, {"timezone_name": "Europe/Rome"}),
+    ({"cron_expression": "{m} {h} * * 1,2,3,4,5,6,0"},
+     {"cron_expression": "{m} {h} * * 0,1,2,3,4,5,6", "timezone_name": "Europe/Rome"}),
+], ids=["timezone", "cron"])
+async def test_saving_another_spelling_of_the_schedule_keeps_the_miss(chronos, stored, saved):
+    fire = minutes_ago(5)
+    local = fire.astimezone(get_zone("Europe/Rome"))
+
+    def spelled(fields):
+        return {name: value.format(m=local.minute, h=local.hour) for name, value in fields.items()}
+
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    with chronos.session_factory() as db:
+        job = db.get(ScheduledJob, job_id)
+        stored = {"cron_expression": "{m} {h} * * *", "timezone_name": "Europe/Rome", **stored}
+        for name, value in spelled(stored).items():
+            setattr(job, name, value)
+        db.commit()
+        job_service.JobService(db).update_job(job_id, JobUpdate(**spelled(saved)))
+
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["save", "enable"])
+async def test_next_run_of_a_job_without_a_timezone_is_when_it_fires(module, chronos, monkeypatch, enabled):
+    """The scheduler fires it in the zone of the environment, a save moves it to the timezone setting."""
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setattr(job_service.JobService, "_get_configured_timezone", lambda self: "Asia/Tokyo")
+    service = module.SchedulerService.get_instance()
+    monkeypatch.setattr(job_service, "scheduler_service", service)
+    fire = minutes_ago(-120)
+    job_id = chronos.add_job("job", fire, enabled=enabled)
+    with chronos.session_factory() as db:
+        job = db.get(ScheduledJob, job_id)
+        job.timezone_name = None
+        db.commit()
+        if enabled:
+            job_service.JobService(db).update_job(job_id, JobUpdate(cron_expression=job.cron_expression))
+        else:
+            job_service.JobService(db).toggle_job_status(job_id, True)
+
+    fires_at = service.scheduler.get_job(f"job_{job_id}").next_run_time
+    assert chronos.job(job_id).next_run.replace(tzinfo=UTC) == fires_at.astimezone(UTC)
+
+
+async def test_a_weekday_range_saved_as_a_list_is_a_new_schedule(module, chronos, monkeypatch):
+    """APScheduler counts the weekdays of a range from Monday and those of a list from Sunday."""
+    service = module.SchedulerService.get_instance()
+    monkeypatch.setattr(job_service, "scheduler_service", service)
+    fire = minutes_ago(-120)
+    first = int(fire.strftime("%w")) % 5 + 1
+    job_id = chronos.add_job("job", fire)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, job_id).cron_expression = f"{fire.minute} {fire.hour} * * {first}-{first + 1}"
+        db.commit()
+        chronos.start()
+        job_service.JobService(db).update_job(job_id, JobUpdate(
+            cron_expression=f"{fire.minute} {fire.hour} * * {first},{first + 1}", timezone_name="UTC"))
+
+    fires_at = service.scheduler.get_job(f"job_{job_id}").next_run_time
+    assert chronos.job(job_id).next_run.replace(tzinfo=UTC) == fires_at
+
+
+async def test_enabling_forgets_old_fires_of_a_cron_only_the_scheduler_reads(module, chronos, monkeypatch):
+    service = module.SchedulerService.get_instance()
+    monkeypatch.setattr(job_service, "scheduler_service", service)
+    fire = minutes_ago(5) - timedelta(days=60)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE, enabled=False)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, job_id).cron_expression = f"{fire.minute} {fire.hour} last * *"
+        db.commit()
+        job_service.JobService(db).toggle_job_status(job_id, True)
+    assert chronos.job(job_id).next_run.replace(tzinfo=UTC) == service.next_fire_time(job_id)
+    assert chronos.start() == []
+
+
+@pytest.mark.parametrize("change", [{"cron_expression": "0 9 * * *", "timezone_name": "UTC"}, {"name": "renamed"}],
+                         ids=["same schedule", "rename"])
+async def test_saving_a_disabled_job_moves_an_old_next_run(chronos, change):
+    job_id = chronos.add_job("job", minutes_ago(5) - timedelta(days=30), enabled=False)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, job_id).cron_expression = "0 9 * * *"
+        db.commit()
+        job_service.JobService(db).update_job(job_id, JobUpdate(enabled=False, **change))
+    assert chronos.job(job_id).next_run.replace(tzinfo=UTC) > datetime.now(UTC)
+
+
+@pytest.mark.parametrize("change", ["create", "toggle", "update", "reschedule"])
+async def test_the_first_fire_after_an_edit_is_seen_when_missed(module, chronos, monkeypatch, change):
+    """croniter reads a weekday range a day earlier than the scheduler: its next_run can be too late."""
+    service = module.SchedulerService.get_instance()
+    monkeypatch.setattr(job_service, "scheduler_service", service)
+    fire = minutes_ago(5)
+    today = int(fire.strftime("%w"))
+    first = today - 1 if today else 5  # the range has a fire of the scheduler croniter does not see
+    cron = f"{fire.minute} {fire.hour} * * {first}-{first + 1}"
+    job_id = chronos.add_job("job", fire, enabled=change == "reschedule")
+    with chronos.session_factory() as db:
+        edited = job_service.JobService(db)
+        if change == "create":
+            job_id = edited.create_job(JobCreate(
+                name="new", task_type=TaskType.PIPELINE_START, pipeline_id="p1", cron_expression=cron,
+                timezone_name="UTC")).id
+        elif change == "reschedule":
+            edited.update_job(job_id, JobUpdate(cron_expression=cron, timezone_name="UTC"))
+        else:
+            db.get(ScheduledJob, job_id).cron_expression = cron
+            db.commit()
+            if change == "toggle":
+                edited.toggle_job_status(job_id, True)
+            else:
+                edited.update_job(job_id, JobUpdate(enabled=True))
+
+    fires_at = service.next_fire_time(job_id)
+    assert chronos.job(job_id).next_run.replace(tzinfo=UTC) == fires_at
+    with chronos.session_factory() as db:
+        planned = module.plan_missed_runs([db.get(ScheduledJob, job_id)], fires_at + timedelta(minutes=10))
+    assert [run.fire_time for run in planned] == [fires_at]
+
+
+@pytest.mark.parametrize("change", [
+    {"name": "renamed"},
+    {"cron_expression": "0 9 * * mon-fri", "timezone_name": "Asia/Tokyo"},
+], ids=["rename", "reschedule"])
+async def test_next_run_of_a_disabled_job_with_named_weekdays_survives_a_save(chronos, change):
+    nine_in_tokyo = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    job_id = chronos.add_job("job", nine_in_tokyo, enabled=False)
+    with chronos.session_factory() as db:
+        job = db.get(ScheduledJob, job_id)
+        job.timezone_name = "Asia/Tokyo"
+        if "name" in change:
+            job.cron_expression = "0 9 * * mon-fri"
+        db.commit()
+        job_service.JobService(db).update_job(job_id, JobUpdate(**change))
+    next_run = chronos.job(job_id).next_run
+    assert next_run is not None
+    assert next_run.hour == 0
+
+
+@pytest.mark.parametrize("first, second", [
+    (TaskType.PIPELINE_ENTER_MAINTENANCE, TaskType.PIPELINE_EXIT_MAINTENANCE),
+    (TaskType.PIPELINE_EXIT_MAINTENANCE, TaskType.PIPELINE_ENTER_MAINTENANCE),
+    (TaskType.PIPELINE_STOP, TaskType.PIPELINE_START),
+    (TaskType.PIPELINE_START, TaskType.PIPELINE_STOP),
+])
+@pytest.mark.parametrize("manual, fails, runs", [
+    (True, False, ["long", "second", "second"]),
+    (False, False, ["long", "second"]),
+    (True, True, ["long", "second", "first", "second"]),
+    (False, True, ["long", "second", "first", "second"]),
+])
+async def test_a_run_during_the_catchup_leaves_out_the_replays_it_undoes(
+        module, chronos, first, second, manual, fails, runs):
+    chronos.add_job("long", minutes_ago(15), TaskType.PIPELINE_SNAPSHOT)
+    chronos.add_job("first", minutes_ago(10), first)
+    second_id = chronos.add_job("second", minutes_ago(5), second)
+    chronos.blocked_job = "long"
+    catchup = asyncio.create_task(chronos.replay(chronos.start()))
+    assert await asyncio.to_thread(chronos.started.wait, 10)
+    chronos.failing_job = "second" if fails else None
+    if manual:
+        with chronos.session_factory() as db:
+            job_service.JobService(db).run_job(second_id, manual=True)
+    else:
+        module.SchedulerService.get_instance()._execute_job(second_id, "second")
+    chronos.failing_job = None
+    chronos.release.set()
+    await catchup
+
+    assert chronos.runs == runs
+    assert chronos.start() == []
+
+
+async def test_a_job_deleted_while_it_is_loaded_does_not_stop_the_load(chronos, monkeypatch):
+    deleted_id = chronos.add_job("deleted", minutes_ago(10))
+    kept_id = chronos.add_job("kept", minutes_ago(5))
+    service = chronos.module.SchedulerService.get_instance()
+    create_job = service.create_job
+
+    def create_and_delete(job):
+        scheduler_job_id = create_job(job)
+        if job.id == deleted_id:
+            with chronos.session_factory() as db:
+                db.query(ScheduledJob).filter(ScheduledJob.id == deleted_id).delete()
+                db.commit()
+        return scheduler_job_id
+
+    monkeypatch.setattr(service, "create_job", create_and_delete)
+    plan = chronos.start()
+    assert kept_id in [run.job_id for run in plan]
+    await chronos.replay(plan)
+    assert chronos.runs == ["kept"]
+
+
+def edit(chronos, job_id, change):
+    with chronos.session_factory() as db:
+        service = job_service.JobService(db)
+        if change == "delete":
+            service.delete_job(job_id)
+        elif change == "reschedule":
+            service.update_job(job_id, JobUpdate(cron_expression="0 0 1 1 *"))
+        elif change == "rename":
+            service.update_job(job_id, JobUpdate(name="renamed"))
+        else:
+            service.toggle_job_status(job_id, False)
+            if change == "disable and enable":
+                service.toggle_job_status(job_id, True)
+
+
+EDITS = [("disable", False), ("disable and enable", False), ("reschedule", False), ("delete", False), ("rename", True)]
+
+
+async def test_a_job_enabled_again_during_the_catchup_is_not_replayed(chronos):
+    chronos.add_job("enter", minutes_ago(10))
+    job_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    chronos.add_job("last", minutes_ago(4))
+    chronos.blocked_job = "enter"
+    catchup = asyncio.create_task(chronos.replay(chronos.start()))
+    assert await asyncio.to_thread(chronos.started.wait, 10)
+    edit(chronos, job_id, "disable and enable")
+    chronos.release.set()
+    await catchup
+
+    assert chronos.runs == ["enter", "last"], "a skipped replay does not stop the others"
+
+
+@pytest.fixture
+def failing_load(chronos):
+    """The job load cannot store missed_run_at; what comes after it can write again."""
+    def start():
+        engine = database.engine
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TRIGGER refuse BEFORE UPDATE OF missed_run_at ON scheduled_jobs "
+                "BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        plan = chronos.start()
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TRIGGER refuse")
+        return plan
+    return start
+
+
+@pytest.mark.parametrize("change, replayed", [(None, True), *EDITS])
+async def test_a_miss_the_job_load_could_not_store_is_replayed_unless_edited(chronos, failing_load, change, replayed):
+    job_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    plan = failing_load()
+    assert chronos.job(job_id).missed_run_at is None
+    if change:
+        edit(chronos, job_id, change)
+
+    await chronos.replay(plan)
+    assert len(chronos.runs) == (1 if replayed else 0)
+
+
+async def test_replay_runs_when_its_job_cannot_be_read(chronos, monkeypatch):
+    chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    plan = chronos.start()
+    working = database.SessionLocal
+
+    def fail_once():
+        monkeypatch.setattr(database, "SessionLocal", working)
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(database, "SessionLocal", fail_once)
+    await chronos.replay(plan)
+    assert chronos.runs == ["exit"]
+
+
+@pytest.mark.parametrize("fold", [0, 1])
+async def test_replay_of_a_fire_in_the_repeated_hour(module, chronos, fold):
+    """Python never finds a repeated wall time equal to the same instant in another time zone."""
+    fire = datetime(2026, 10, 25, 2, 30, tzinfo=get_zone("Europe/Rome"), fold=fold)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE, missed_run_at=fire)
+    with chronos.session_factory() as db:
+        db.get(ScheduledJob, job_id).next_run = fire + timedelta(days=1)
+        db.commit()
+    await chronos.replay([module.MissedRun(fire, job_id, "exit")])
+    assert chronos.runs == ["exit"]
+
+
 def test_waiting_replay_follows_the_catchup_window(module):
     now = datetime(2026, 6, 10, 12, 40, tzinfo=UTC)
     fire, tomorrow = now - timedelta(hours=3, minutes=10), now + timedelta(hours=20, minutes=50)
@@ -923,6 +1284,17 @@ async def test_a_dropped_replay_is_reported_as_missed(module, chronos, missed_re
     assert missed_reports == [(enter_id, enter, False)]
     chronos.start()
     assert len(missed_reports) == 1
+
+
+@pytest.mark.parametrize("change, replayed", EDITS)
+async def test_a_miss_dropped_by_an_edit_is_not_reported(chronos, missed_reports, change, replayed):
+    """Whoever changed the job cancelled the run; one that is still replayed is reported as caught up."""
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    plan = chronos.start()
+    edit(chronos, job_id, change)
+    await chronos.replay(plan)
+    assert missed_reports == ([(job_id, fire, True)] if replayed else [])
 
 
 async def test_a_miss_beyond_the_window_is_reported_by_one_start(chronos, missed_reports):

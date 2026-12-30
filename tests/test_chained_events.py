@@ -119,6 +119,7 @@ def test_create_job_persists_chained_events(db_session):
         patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc,
     ):
         mock_svc.create_job.return_value = "sched-id-1"
+        mock_svc.next_fire_time.return_value = None
 
         svc = JobService(db_session)
         job_data = JobCreate(
@@ -165,6 +166,7 @@ def test_update_job_replaces_chained_events(db_session):
         patch("gluesync_scheduler.services.job_service.scheduler_service") as mock_svc,
     ):
         mock_svc.create_job.return_value = "sched-id-2"
+        mock_svc.next_fire_time.return_value = None
         mock_svc.update_job.return_value = "sched-id-2"
 
         svc = JobService(db_session)

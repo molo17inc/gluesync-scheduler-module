@@ -40,7 +40,7 @@ from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.models.models import ScheduledJob, TaskType
 from gluesync_scheduler.core.runs_in_progress import track_run
 from gluesync_scheduler.core.stop_signal import RunLeftToNextStart, is_stopping
-from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone
+from gluesync_scheduler.core.timezone_utils import firing_timezone_name, get_env_timezone, get_zone
 
 logger = logging.getLogger(__name__)
 
@@ -91,11 +91,6 @@ _CRON_DAY_TO_APSCHEDULER = {
 
 # Python weekday() (0=Monday) to the APScheduler day abbreviation
 _PYTHON_WEEKDAY_TO_APSCHEDULER = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-
-
-def _job_timezone_name(job: ScheduledJob) -> str:
-    """The job's timezone, falling back to the global timezone setting."""
-    return getattr(job, 'timezone_name', None) or get_env_timezone('UTC')
 
 
 def _log_run_days(day_of_week: str) -> None:
@@ -154,7 +149,7 @@ def _trigger_for_job(job: ScheduledJob):
         raise ValueError(f"Invalid cron expression: {job.cron_expression}")
     minute, hour, day, month, day_of_week = cron_parts
     cron_dow = _to_apscheduler_day_of_week(day_of_week)
-    tz = get_zone(_job_timezone_name(job))
+    tz = get_zone(firing_timezone_name(job.timezone_name))
     use_or = _day_or_applies(job)
     return _build_trigger(use_or, minute, hour, day, month, cron_dow, tz), cron_dow, use_or, tz
 
@@ -389,6 +384,11 @@ class SchedulerService:
             logger.error(f"Error updating scheduled job: {str(e)}")
             raise RuntimeError(f"Error updating scheduled job: {str(e)}")
     
+    def next_fire_time(self, job_id: int) -> Optional[datetime]:
+        """When the scheduler fires the job next, or None when it is not scheduled."""
+        scheduled = self.scheduler.get_job(f"job_{job_id}")
+        return scheduled.next_run_time if scheduled is not None else None
+
     def remove_job(self, job_id: int) -> None:
         """
         Remove a scheduled job
@@ -429,7 +429,11 @@ class SchedulerService:
                 logger.exception(f"Replay of missed run of job {run.job_id} '{run.job_name}' failed: {e}")
 
     def _replay(self, run: MissedRun) -> bool:
-        """Replay one missed run; returns False, leaving it to the next start, when Chronos is stopping."""
+        """
+        Replay one missed run, unless the plan is out of date for its job.
+
+        Returns False, leaving it to the next start, when Chronos is stopping.
+        """
         if is_stopping():
             return False
         if not self._still_waiting(run):
@@ -453,12 +457,28 @@ class SchedulerService:
         return ran
 
     def _still_waiting(self, run: MissedRun) -> bool:
-        """Whether the run is still to be replayed: what makes it pointless clears its missed_run_at."""
+        """
+        Whether the stored job still has this run to replay.
+
+        The job load moves the evidence from next_run to missed_run_at in one commit. When that commit
+        failed, next_run is still due. A new schedule, or enabling the job again, removes both. A later
+        run removes missed_run_at when it makes the replay out of date (see JobService.run_job); last_run
+        does not tell, since a run by hand of the same job keeps its replay.
+        """
         from gluesync_scheduler.db.database import SessionLocal  # opens the database, see dr_guard
 
-        with SessionLocal() as db:
-            job = db.query(ScheduledJob).filter(ScheduledJob.id == run.job_id).first()
-            return job is not None and job.enabled and job.missed_run_at is not None
+        try:
+            with SessionLocal() as db:
+                job = db.get(ScheduledJob, run.job_id)
+                if job is None or not job.enabled:
+                    return False
+                waiting, next_run = _as_utc(job.missed_run_at), _as_utc(job.next_run)
+        except Exception:
+            logger.exception("Could not read job %s again before its replay: replaying it", run.job_id)
+            return True
+        # In UTC: a wall time repeated on a DST night never equals an instant of another time zone
+        fire_time = run.fire_time.astimezone(timezone.utc)
+        return waiting == fire_time or (next_run is not None and next_run <= fire_time)
 
     def _forget_missed_run(self, run: MissedRun) -> None:
         """Clear the missed_run_at of a run that was replayed, also when it raised before it was recorded."""

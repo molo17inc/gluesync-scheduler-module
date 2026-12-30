@@ -62,12 +62,14 @@ These rules apply to every review, human or AI, of the merge request and of the 
 [Python coding rules](#python-coding-rules) apply too. How a review is run is in
 [Reviewing a merge request](#reviewing-a-merge-request).
 
-- **A fire runs once, at its time, in its time zone.** A job fires in its `timezone_name`, else the global `timezone`
-  setting. Look at the two DST nights for every change to triggers, `next_run` or the catch-up: the skipped wall time
-  (spring forward) fires once at the shifted instant, the repeated one (fall back) fires once, and a `*/15` job keeps
-  running through the repeated hour. croniter 2.0.1 is not fold-aware, so it runs on naive wall time and
-  `next_cron_fire` resolves the instant (!60); APScheduler is the engine that fires, croniter only computes the shown
-  `next_run`. A cron with both day fields restricted is OR-ed unless the job has `day_or = false` (!36).
+- **A fire runs once, at its time, in its time zone.** A job fires in its `timezone_name`; the global `timezone` setting
+  is stored there when a job is created without one, and a row that has none fires in the zone of the environment
+  (`firing_timezone_name`). Look at the two DST nights for every change to triggers, `next_run` or the catch-up: the
+  skipped wall time (spring forward) fires once at the shifted instant, the repeated one (fall back) fires once, and a
+  `*/15` job keeps running through the repeated hour. croniter 2.0.1 is not fold-aware, so it runs on naive wall time
+  and `next_cron_fire` resolves the instant (!60); APScheduler is the engine that fires, and its fire time is stored in
+  `next_run`; croniter only computes it where the job is not scheduled. A cron with both day fields restricted is OR-ed
+  unless the job has `day_or = false` (!36).
 - **A restart neither loses a run nor runs one twice.** Jobs live in a `MemoryJobStore`; at startup they are re-created
   from the database and the latest missed fire per job is replayed once (`plan_missed_runs`), within
   `MISFIRE_GRACE_SECONDS` (one hour) except for `pipeline_exit_maintenance`, whose miss is replayed whatever its age
