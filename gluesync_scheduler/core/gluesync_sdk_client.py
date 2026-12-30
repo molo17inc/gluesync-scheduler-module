@@ -182,6 +182,9 @@ class GluesyncSDKClient:
             # Another login may have started during that disconnect: two clients would stay connected.
             while self._client is not None:
                 await self._discard_client()
+            if self._shut_down:
+                logger.info("Shut down during a forced re-login: not logging in again")
+                return
         elif self._initializing:
             logger.info("Gluesync SDK client is already initializing, skipping duplicate initialization call")
             return
@@ -426,8 +429,8 @@ class GluesyncSDKClient:
     async def _wait_for_token(self, client):
         """Wait for the SDK token to arrive after connection, with a timeout.
 
-        When a newer login replaced this one, its token is what the caller gets; the state and any
-        failure belong to that login.
+        When a newer login replaced this one, its token is what the caller gets, and the shared
+        state is left to that login.
         """
         connection_timeout = 10
         token_check_interval = 0.5
@@ -439,6 +442,10 @@ class GluesyncSDKClient:
             logger.debug(f"Waiting for token... ({total_wait}s/{connection_timeout}s)")
 
         if self._client is not client:
+            if not self._token and not self._shut_down:
+                raise GluesyncAuthenticationError(
+                    "This login was replaced by a newer one, which has no token yet"
+                )
             logger.info("This login to CoreHub was replaced by a newer one or by a shutdown")
         elif self._token:
             self._is_initialized = True

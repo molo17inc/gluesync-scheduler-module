@@ -10,6 +10,7 @@ import pytest
 from unittest.mock import patch, MagicMock
 from gluesync_scheduler.core.play_pause import CoreHubClient
 from gluesync_scheduler.core.gluesync_sdk_client import (
+    GluesyncAuthenticationError,
     GluesyncConnectionError,
     GluesyncLicenseError,
     GluesyncSDKClient,
@@ -441,6 +442,56 @@ async def test_replaced_login_waits_while_a_newer_one_disconnects(clean_sdk_and_
         await asyncio.wait_for(asyncio.gather(replaced, newest), 5)
 
     assert sdk.token == "third_token"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_while_a_forced_login_disconnects(clean_sdk_and_client, corehub_env):
+    sdk = _sdk_with({"connected": True})
+    disconnecting = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def slow_disconnect():
+        disconnecting.set()
+        await disconnected.wait()
+
+    sdk._client.disconnect = slow_disconnect
+
+    with patch('gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient') as new_client:
+        login = asyncio.create_task(sdk.initialize(force_reconnect=True))
+        await disconnecting.wait()
+        await sdk.shutdown()
+        disconnected.set()
+        await asyncio.wait_for(login, 5)
+
+    new_client.assert_not_called()
+    assert sdk.token is None
+    assert not sdk.relogin_failed
+
+
+@pytest.mark.asyncio
+async def test_replaced_login_without_a_token_is_not_a_success(clean_sdk_and_client, corehub_env):
+    """The caller logs success when initialize() returns: there is no token here."""
+    sdk = GluesyncSDKClient.get_instance()
+    first = DiscoveringSdkClient(sdk)
+    broken = FakeSdkClient(sdk, connect_error=GluesyncLicenseError("no licence"))
+
+    async def no_wait(_delay):
+        """Skip the ten seconds of polling for the token."""
+
+    with patch(
+        'gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', side_effect=[first, broken]
+    ):
+        replaced = asyncio.create_task(sdk.initialize())
+        await first.discovering.wait()
+        with pytest.raises(GluesyncLicenseError):
+            await sdk.initialize(force_reconnect=True)
+        first.discovered.set()
+        with patch('gluesync_scheduler.core.gluesync_sdk_client.asyncio.sleep', no_wait):
+            with pytest.raises(GluesyncAuthenticationError):
+                await asyncio.wait_for(replaced, 5)
+
+    # The failure of the newest login still counts.
+    assert sdk.relogin_failed
 
 
 @pytest.mark.asyncio
