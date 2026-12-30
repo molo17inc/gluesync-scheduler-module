@@ -43,6 +43,7 @@ os.environ['DATA_DIR'] = '/app/data'
 from gluesync_scheduler import dr_guard
 dr_guard.activate(wait=False)
 
+from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
 from gluesync_scheduler.core.timezone_utils import as_utc
 from gluesync_scheduler.db.database import get_db, engine, Base
 from gluesync_scheduler.db.url import db_url_for_logs
@@ -223,7 +224,12 @@ _RAW_PIPELINE_ACTIONS = {
     TaskType.ENTITY_SNAPSHOT: "one-time-snapshot",
     TaskType.PIPELINE_REDO: "redo",
     TaskType.ENTITY_REDO: "redo",
+    TaskType.GROUP_START: "start-group",
+    TaskType.GROUP_STOP: "stop-group",
+    TaskType.GROUP_SNAPSHOT: "one-time-snapshot-group",
     TaskType.GROUP_REDO: "redo-group",
+    TaskType.PIPELINE_ENTER_MAINTENANCE: "enter-maintenance",
+    TaskType.PIPELINE_EXIT_MAINTENANCE: "exit-maintenance",
     TaskType.QUERY_STUDIO: "query-studio",
     TaskType.ENTITY_VALIDATE: "validate",
     TaskType.PIPELINE_AUDIT_START: "audit-start",
@@ -258,48 +264,58 @@ def _endpoint_for_job(base_url: str, job: ScheduledJob) -> Optional[str]:
 _SNAPSHOT_TASKS = [
     TaskType.PIPELINE_START,
     TaskType.ENTITY_START,
+    TaskType.GROUP_START,
     TaskType.PIPELINE_REDO,
     TaskType.ENTITY_REDO,
     TaskType.GROUP_REDO,
 ]
 _SNAPSHOT_WRITE_METHOD_TASKS = [
+    TaskType.GROUP_START,
+    TaskType.GROUP_SNAPSHOT,
     TaskType.PIPELINE_SNAPSHOT,
     TaskType.ENTITY_SNAPSHOT,
     TaskType.PIPELINE_REDO,
     TaskType.ENTITY_REDO,
     TaskType.GROUP_REDO,
 ]
+_GROUP_IDS_TASKS = [
+    TaskType.GROUP_START,
+    TaskType.GROUP_STOP,
+    TaskType.GROUP_SNAPSHOT,
+    TaskType.GROUP_REDO,
+    TaskType.PIPELINE_AUDIT_GROUP_START,
+    TaskType.PIPELINE_AUDIT_GROUP_STOP,
+]
 
 
 def _payload_for_job(job: ScheduledJob, entity_ids: list, group_ids: list) -> tuple:
     """Build JSON payload and request timeout for the job."""
     json_data = {}
-    request_timeout = 30
+    # As long as a scheduled run waits: giving up earlier reports a failure for a command that
+    # Core Hub may still apply
+    request_timeout = internal_http_timeout_seconds()
     if job.task_type == TaskType.QUERY_STUDIO:
         from gluesync_scheduler.models.models import query_studio_http_payload
         json_data = query_studio_http_payload(job)
-        request_timeout = 120
     if job.task_type == TaskType.AI_AGENT_RUN:
         from gluesync_scheduler.models.ai_agent_run import ai_agent_run_http_payload
         json_data = ai_agent_run_http_payload(job, wait=True)
-        request_timeout = 120
     if job.task_type == TaskType.ENTITY_VALIDATE:
         from gluesync_scheduler.models.entity_validation import (
             entity_validation_http_payload,
             validation_http_timeout_seconds,
         )
         json_data = entity_validation_http_payload(job, entity_ids)
-        request_timeout = validation_http_timeout_seconds(len(entity_ids))
+        request_timeout = max(request_timeout, validation_http_timeout_seconds(len(entity_ids)))
     if job.task_type == TaskType.BRAIN_REINDEX:
         from gluesync_scheduler.models.brain_reindex import brain_reindex_http_timeout_seconds
-        request_timeout = brain_reindex_http_timeout_seconds()
+        request_timeout = max(request_timeout, brain_reindex_http_timeout_seconds())
     if job.task_type == TaskType.VISUALIZE_REFRESH:
         from gluesync_scheduler.models.visualize_refresh import visualize_internal_payload
         json_data = visualize_internal_payload(job)
     if job.task_type == TaskType.CORE_HUB_BACKUP:
         from gluesync_scheduler.models.corehub_backup import corehub_backup_internal_payload
         json_data = corehub_backup_internal_payload(job)
-        request_timeout = 120
 
     if job.task_type == TaskType.PIPELINE_AUDIT_PURGE:
         from gluesync_scheduler.models.transactions_audit import (
@@ -307,7 +323,7 @@ def _payload_for_job(job: ScheduledJob, entity_ids: list, group_ids: list) -> tu
             purge_http_timeout_seconds,
         )
         json_data = audit_purge_internal_payload(job.audit_older_than_days, entity_ids)
-        request_timeout = purge_http_timeout_seconds()
+        request_timeout = max(request_timeout, purge_http_timeout_seconds())
 
     if job.task_type not in (
         TaskType.QUERY_STUDIO,
@@ -320,9 +336,7 @@ def _payload_for_job(job: ScheduledJob, entity_ids: list, group_ids: list) -> tu
     ) and entity_ids:
         json_data["entity_ids"] = entity_ids
 
-    if group_ids and job.task_type in (
-        TaskType.GROUP_REDO, TaskType.PIPELINE_AUDIT_GROUP_START, TaskType.PIPELINE_AUDIT_GROUP_STOP,
-    ):
+    if group_ids and job.task_type in _GROUP_IDS_TASKS:
         json_data["group_ids"] = group_ids
 
     if job.with_snapshot and job.task_type in _SNAPSHOT_TASKS:
@@ -357,7 +371,6 @@ def execute_job(job: ScheduledJob) -> bool:
         logger.info(f"Executing job {job.cron_job_identifier} - {job.name}")
         logger.info(f"Endpoint: POST {endpoint}")
 
-        from gluesync_scheduler.core.internal_auth import internal_headers
         headers = internal_headers()
         verify = _ssl_verify_flag(ssl_enabled)
 
