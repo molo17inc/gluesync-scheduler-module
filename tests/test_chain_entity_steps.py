@@ -332,16 +332,15 @@ def _hook(webhook_id, events, pipeline_id="q"):
 
 def _cleanup(session_factory, webhooks):
     """Runs the startup cleanup; what it returns, and the list it writes to Core Hub (None when it writes none)."""
-    put = AsyncMock(return_value=SimpleNamespace(status_code=200))
+    put = MagicMock(return_value=SimpleNamespace(status_code=200))
     answer = SimpleNamespace(status_code=200, json=webhooks if callable(webhooks) else lambda: webhooks)
     with patch("gluesync_scheduler.db.database.SessionLocal", session_factory), \
             patch.object(chain_execution_service, "_get_corehub_base", return_value="http://hub"), \
             patch.object(chain_execution_service, "_get_corehub_auth_headers", return_value={}), \
-            patch.object(chain_execution_service, "_get_webhook_list", AsyncMock(return_value=answer)), \
-            patch.object(chain_execution_service, "_put_webhook_list", put), \
-            patch.object(chain_execution_service.chain_execution_service, "_webhook_list_lock", None):
+            patch.object(chain_execution_service.requests, "get", return_value=answer), \
+            patch.object(chain_execution_service.requests, "put", put):
         changed = asyncio.run(ChainExecutionService.cleanup_stale_webhooks())
-    return changed, put.call_args and put.call_args[0][1]
+    return changed, put.call_args and put.call_args.kwargs["json"]
 
 
 def test_the_startup_cleanup_corrects_the_webhooks_of_older_releases(session_factory):

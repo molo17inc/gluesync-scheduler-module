@@ -32,7 +32,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Collection, Dict, List, Optional, Set
+from typing import Any, Callable, Collection, Dict, List, Optional, Set
 
 # Prefix used for all one-shot webhooks created by Chronos.
 _CHRONOS_WEBHOOK_PREFIX = "chronos-sync-"
@@ -249,27 +249,50 @@ _WEBHOOK_PUT_OK = (200, 201, 202, 204)
 _WEBHOOK_RETRY_SECONDS = 10
 
 
-async def _get_webhook_list(
-    config_endpoint: str, auth_headers: dict, ssl_verify: bool
-) -> requests.Response:
-    """GET the CoreHub webhook list in a worker thread."""
-    return await asyncio.to_thread(
-        requests.get, config_endpoint, headers=auth_headers, timeout=10, verify=ssl_verify,
-    )
+# Held while Core Hub's webhook list is read, changed and saved, so that no change overwrites another. A thread lock,
+# because the changes run on several event loops: that of Chronos, and one for each request that saves a job.
+_webhook_list_lock = threading.Lock()
 
 
-async def _put_webhook_list(
-    config_endpoint: str, webhooks: list, auth_headers: dict, ssl_verify: bool
-) -> requests.Response:
-    """PUT the full CoreHub webhook list in a worker thread."""
-    return await asyncio.to_thread(
-        requests.put,
-        config_endpoint,
-        json=webhooks,
-        headers=auth_headers,
-        timeout=10,
-        verify=ssl_verify,
-    )
+class _UnreadableWebhookList(Exception):
+    """Core Hub's webhook list could not be read."""
+
+    def __init__(self, status_code: int):
+        # Without the body of the answer: it can hold the secret headers of the webhooks.
+        super().__init__(f"Core Hub's webhook list could not be read (HTTP {status_code})")
+        self.status_code = status_code
+
+
+async def _change_webhook_list(
+    corehub_url: str, change: Callable[[list], Optional[list]], on_saved: Callable[[], None] = lambda: None
+) -> Optional[requests.Response]:
+    """Read Core Hub's webhook list and save what ``change`` makes of it. Returns the answer to the save.
+
+    Returns None, and saves nothing, when ``change`` returns None. The save replaces the whole list, the webhooks of the
+    user included, so a list that cannot be read is never saved: raises _UnreadableWebhookList. ``on_saved`` runs after a
+    save that Core Hub accepted, before the next change can begin.
+
+    All of it runs in one worker thread. An event loop must not hold the lock while it waits for an answer: a request that
+    saves a job blocks the loop until its own change is done, and that change waits for the lock.
+    """
+    endpoint = f"{corehub_url}/global-config/webhooks"
+    options = {"headers": _get_corehub_auth_headers(), "timeout": 10, "verify": _get_corehub_ssl_verify()}
+
+    def _read_change_save() -> Optional[requests.Response]:
+        with _webhook_list_lock:
+            answer = requests.get(endpoint, **options)
+            webhooks = _json_list(answer) if answer.status_code == 200 else None
+            if webhooks is None:
+                raise _UnreadableWebhookList(answer.status_code)
+            changed = change(webhooks)
+            if changed is None:
+                return None
+            saved = requests.put(endpoint, json=changed, **options)
+            if saved.status_code in _WEBHOOK_PUT_OK:
+                on_saved()
+            return saved
+
+    return await asyncio.to_thread(_read_change_save)
 
 
 def _json_list(response: requests.Response) -> Optional[list]:
@@ -516,19 +539,8 @@ class ChainExecutionService:
     _refresh_after_run: Dict[int, Set[int]] = {}
     _listeners_lock = threading.Lock()
 
-    # Serializes all CoreHub webhook-list mutations (GET-then-PUT) to prevent
-    # concurrent register/delete operations from overwriting each other.
-    # Created lazily per-event-loop because the chain runs in a separate thread.
-    _webhook_list_lock: Optional[asyncio.Lock] = None
-
     # Strong refs for fire-and-forget asyncio tasks (prevent GC before completion).
     _background_tasks: Set[asyncio.Task] = set()
-
-    def _get_webhook_list_lock(self) -> asyncio.Lock:
-        """Get or create the asyncio.Lock for the current event loop."""
-        if self._webhook_list_lock is None:
-            self._webhook_list_lock = asyncio.Lock()
-        return self._webhook_list_lock
 
     # ---------------------------------------------------------------------------
     # Public entry points
@@ -983,23 +995,22 @@ class ChainExecutionService:
     async def _upsert_webhook_with_retry(self, new_webhook: dict, corehub_url: str, on_failure) -> bool:
         """Upsert ``new_webhook`` into CoreHub's webhook list (GET, replace by id, PUT).
 
-        Tries up to 3 times under ``_webhook_list_lock``, calling ``on_failure(attempt, max_attempts, reason)`` after
-        each failed one, and starts none after ``_WEBHOOK_RETRY_SECONDS``. Returns True once a PUT succeeds.
+        Tries up to 3 times, calling ``on_failure(attempt, max_attempts, reason)`` after each failed one, and starts none
+        after ``_WEBHOOK_RETRY_SECONDS``. Returns True once a PUT succeeds.
         """
-        config_endpoint = f"{corehub_url}/global-config/webhooks"
-        auth_headers = _get_corehub_auth_headers()
-        ssl_verify = _get_corehub_ssl_verify()
+        def _upsert(webhooks: list) -> list:
+            return [w for w in webhooks if w.get("id") != new_webhook["id"]] + [new_webhook]
 
         max_attempts = 3
         retry_until = time.monotonic() + _WEBHOOK_RETRY_SECONDS
         for attempt in range(1, max_attempts + 1):
-            async with self._get_webhook_list_lock():
-                try:
-                    reason = await self._upsert_webhook(new_webhook, config_endpoint, auth_headers, ssl_verify)
-                except requests.RequestException as exc:
-                    reason = str(exc)
-            if reason is None:
-                return True
+            try:
+                put_resp = await _change_webhook_list(corehub_url, _upsert)
+                if put_resp.status_code in _WEBHOOK_PUT_OK:
+                    return True
+                reason = f"HTTP {put_resp.status_code}: {put_resp.text[:200]}"
+            except (_UnreadableWebhookList, requests.RequestException) as exc:
+                reason = str(exc)
             on_failure(attempt, max_attempts, reason)
 
             if attempt == max_attempts or time.monotonic() >= retry_until:
@@ -1007,27 +1018,6 @@ class ChainExecutionService:
             await asyncio.sleep(0.5 * attempt)
 
         return False
-
-    @staticmethod
-    async def _upsert_webhook(
-        new_webhook: dict, config_endpoint: str, auth_headers: dict, ssl_verify: bool
-    ) -> Optional[str]:
-        """Read the list, put ``new_webhook`` in it and save it. Returns why that failed, or None.
-
-        The PUT replaces the whole list, the webhooks of the user included, so a list that cannot be read is never saved.
-        """
-        get_resp = await _get_webhook_list(config_endpoint, auth_headers, ssl_verify)
-        existing = _json_list(get_resp) if get_resp.status_code == 200 else None
-        if existing is None:
-            # Without the body: it can hold the secret headers of the webhooks.
-            return f"Core Hub's webhook list could not be read (HTTP {get_resp.status_code})"
-
-        # Remove any existing webhook with the same id (idempotent upsert)
-        updated = [w for w in existing if w.get("id") != new_webhook["id"]] + [new_webhook]
-        put_resp = await _put_webhook_list(config_endpoint, updated, auth_headers, ssl_verify)
-        if put_resp.status_code in _WEBHOOK_PUT_OK:
-            return None
-        return f"HTTP {put_resp.status_code}: {put_resp.text[:200]}"
 
     async def _register_webhooks_batch(
         self, events: List[ChainedJobEvent], job: ScheduledJob, skip: Collection[int] = ()
@@ -1052,33 +1042,27 @@ class ChainExecutionService:
                 logger.warning("Cannot delete webhooks — corehub URL unknown")
                 return
 
-            config_endpoint = f"{corehub_url}/global-config/webhooks"
-            auth_headers = _get_corehub_auth_headers()
-            ssl_verify = _get_corehub_ssl_verify()
-
             ids_to_remove = set(webhook_ids)
+            removed = 0
 
-            async with self._get_webhook_list_lock():
-                get_resp = await _get_webhook_list(config_endpoint, auth_headers, ssl_verify)
-                existing = _json_list(get_resp) if get_resp.status_code == 200 else None
-                if existing is None:
-                    logger.warning("Cannot read the webhook list for batch delete: HTTP %d", get_resp.status_code)
-                    return
+            def _remove(webhooks: list) -> Optional[list]:
+                nonlocal removed
+                kept = [w for w in webhooks if w.get("id") not in ids_to_remove]
+                removed = len(webhooks) - len(kept)
+                return kept if removed else None
 
-                updated = [w for w in existing if w.get("id") not in ids_to_remove]
-                if len(updated) == len(existing):
-                    # Nothing to delete
-                    return
-
-                put_resp = await _put_webhook_list(config_endpoint, updated, auth_headers, ssl_verify)
-                if put_resp.status_code in _WEBHOOK_PUT_OK:
-                    removed = len(existing) - len(updated)
-                    logger.info("Batch deleted %d webhook(s) from corehub", removed)
-                else:
-                    logger.error(
-                        "Failed to batch delete webhooks: HTTP %d — response: %s",
-                        put_resp.status_code, put_resp.text[:300],
-                    )
+            put_resp = await _change_webhook_list(corehub_url, _remove)
+            if put_resp is None:
+                return
+            if put_resp.status_code in _WEBHOOK_PUT_OK:
+                logger.info("Batch deleted %d webhook(s) from corehub", removed)
+            else:
+                logger.error(
+                    "Failed to batch delete webhooks: HTTP %d — response: %s",
+                    put_resp.status_code, put_resp.text[:300],
+                )
+        except _UnreadableWebhookList as exc:
+            logger.warning("Cannot read the webhook list for batch delete: HTTP %d", exc.status_code)
         except Exception as exc:
             logger.warning("Exception during batch webhook delete: %s", exc)
 
@@ -1327,24 +1311,18 @@ class ChainExecutionService:
                 logger.warning("Cannot cleanup stale webhooks — corehub URL unknown")
                 return 0
 
-            config_endpoint = f"{corehub_url}/global-config/webhooks"
-            auth_headers = _get_corehub_auth_headers()
-            ssl_verify = _get_corehub_ssl_verify()
+            expected: Dict[str, dict] = {}
+            corrections = 0
 
-            async with chain_execution_service._get_webhook_list_lock():
-                get_resp = await _get_webhook_list(config_endpoint, auth_headers, ssl_verify)
-                existing = _json_list(get_resp) if get_resp.status_code == 200 else None
-                if existing is None:
-                    logger.warning("Cannot read the webhook list for cleanup: HTTP %d", get_resp.status_code)
-                    return 0
-
+            def _correct(webhooks: list) -> Optional[list]:
+                nonlocal expected, corrections
                 # Read after the list, so that an edit made while Core Hub answered is not undone.
                 expected, valid_platform_ids = cls._stored_webhooks()
 
                 # Find chronos webhooks that nothing waits for, or that listen for the wrong step
                 chronos_prefixes = (_CHRONOS_WEBHOOK_PREFIX, _CHRONOS_PLATFORM_WEBHOOK_PREFIX)
                 chronos_webhooks = [
-                    w for w in existing
+                    w for w in webhooks
                     if str(w.get("id", "")).startswith(chronos_prefixes)
                 ]
                 orphans = [
@@ -1353,27 +1331,35 @@ class ChainExecutionService:
                     and not (w.get("id") in expected and _listens_for_the_same(w, expected[w["id"]]))
                 ]
 
-                known_ids = {w.get("id") for w in existing}
+                known_ids = {w.get("id") for w in webhooks}
                 missing = [webhook for webhook_id, webhook in expected.items() if webhook_id not in known_ids]
 
                 if not orphans and not missing:
                     logger.info("No stale chronos webhooks found in corehub (%d valid)", len(chronos_webhooks))
-                    return 0
+                    return None
 
+                corrections = len(orphans) + len(missing)
                 orphan_ids = {w.get("id") for w in orphans}
-                updated = [w for w in existing if w.get("id") not in orphan_ids]
-                updated += [expected[webhook_id] for webhook_id in orphan_ids if webhook_id in expected] + missing
-                put_resp = await _put_webhook_list(config_endpoint, updated, auth_headers, ssl_verify)
-                if put_resp.status_code in _WEBHOOK_PUT_OK:
-                    changed = len(orphans) + len(missing)
-                    for webhook in expected.values():
-                        cls._webhook_errors.pop(int(webhook["customHeaders"]["X-Event-ID"]), None)
-                    logger.info("Removed, replaced or added %d chronos webhook(s) in corehub", changed)
-                else:
-                    logger.error(
-                        "Failed to cleanup stale webhooks: HTTP %d — response: %s",
-                        put_resp.status_code, put_resp.text[:300],
-                    )
+                corrected = [w for w in webhooks if w.get("id") not in orphan_ids]
+                return corrected + [expected[i] for i in orphan_ids if i in expected] + missing
+
+            def _forget_errors() -> None:
+                for webhook in expected.values():
+                    cls._webhook_errors.pop(int(webhook["customHeaders"]["X-Event-ID"]), None)
+
+            put_resp = await _change_webhook_list(corehub_url, _correct, _forget_errors)
+            if put_resp is None:
+                return 0
+            if put_resp.status_code in _WEBHOOK_PUT_OK:
+                changed = corrections
+                logger.info("Removed, replaced or added %d chronos webhook(s) in corehub", changed)
+            else:
+                logger.error(
+                    "Failed to cleanup stale webhooks: HTTP %d — response: %s",
+                    put_resp.status_code, put_resp.text[:300],
+                )
+        except _UnreadableWebhookList as exc:
+            logger.warning("Cannot read the webhook list for cleanup: HTTP %d", exc.status_code)
         except Exception as exc:
             logger.warning("Exception during stale webhook cleanup: %s", exc)
 
