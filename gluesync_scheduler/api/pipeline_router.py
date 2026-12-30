@@ -430,7 +430,8 @@ async def redo_groups(
     snapshot_write_method: str = Query("UPSERT", description="Write method for snapshot: UPSERT or INSERT."),
     body: dict = Body(default=None)
 ):
-    """Trigger redo for specific groups within a pipeline."""
+    """Trigger redo for specific groups within a pipeline. The snapshot runs only when with_snapshot is
+    set, as in scheduled group_redo jobs (/redo always runs it)."""
     cron_job_identifier = getattr(request.state, 'cron_job_identifier', None)
 
     if body and 'group_ids' in body and body['group_ids']:
@@ -445,11 +446,6 @@ async def redo_groups(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="group_ids must be provided for group redo operations"
         )
-
-    # Force snapshot stage for group redo as well to match pipeline behavior
-    if not with_snapshot:
-        logger.info("Overriding with_snapshot to True for group redo operation")
-        with_snapshot = True
 
     logger.info(f"Received group redo request for pipeline {pipeline_id} | groups={group_ids}")
     logger.info(f"With snapshot: {with_snapshot} | snapshot_write_method={snapshot_write_method}")

@@ -712,6 +712,7 @@ The scheduler supports the following task types for job creation:
 - For group operations: Requires `group_ids` array
 - For pipeline operations: No additional IDs needed (operates on entire pipeline)
 - Snapshot operations support `with_snapshot` (boolean) and `snapshot_write_method` ("UPSERT" or "INSERT")
+- `group_redo` runs a snapshot only when `with_snapshot` is `true` (the default is `false`), in jobs, chained events and trigger flows alike; `entity_redo` and `pipeline_redo` always run one
 
 #### Example Job Creation Requests
 
