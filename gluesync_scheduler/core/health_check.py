@@ -120,19 +120,18 @@ class CoreHubHealthCheck:
         )
 
     async def stop(self) -> None:
-        """Stop the background health-check task and close the HTTP client."""
+        """Stop the background health-check task and close the HTTP client.
+
+        The cancellation of the task ends here; a cancellation of the caller still propagates.
+        """
         self._stopped = True
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                self._task = None
-                if self._client is not None:
-                    await self._client.aclose()
-                    self._client = None
-                logger.info("CoreHub health check stopped")
-                raise
+        task = self._task
+        if task is not None:
+            task.cancel()
+            # Unlike "await task", wait() raises CancelledError only when the caller is cancelled
+            await asyncio.wait({task})
+            if not task.cancelled() and task.exception() is not None:
+                logger.error("CoreHub health check task ended with an error", exc_info=task.exception())
             self._task = None
 
         if self._client is not None:
