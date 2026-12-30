@@ -29,7 +29,13 @@ import os
 from enum import Enum
 from pydantic import BaseModel, Field, validator, field_validator, field_serializer, model_validator, ConfigDict
 
-from gluesync_scheduler.models.models import TaskType, ExecutionMode, require_query_studio_fields, coerce_query_read_only
+from gluesync_scheduler.models.models import (
+    WITH_SNAPSHOT_DESCRIPTION,
+    ExecutionMode,
+    TaskType,
+    coerce_query_read_only,
+    require_query_studio_fields,
+)
 from gluesync_scheduler.models.ai_agent_run import parse_json_list, parse_json_object, require_ai_agent_run_fields
 from gluesync_scheduler.models.transactions_audit import check_older_than_days, require_audit_purge_fields
 from gluesync_scheduler.models.entity_validation import (
@@ -285,11 +291,7 @@ class ChainedEventBase(
     pipeline_id: str = Field("", description="Pipeline ID to operate on. Optional for ai_agent_run, brain_reindex, visualize_refresh, and corehub_backup.")
     entity_ids: Optional[List[str]] = Field(None, description="Entity IDs (required for entity operations)")
     group_ids: Optional[List[str]] = Field(None, description="Group IDs (required for group operations)")
-    with_snapshot: bool = Field(
-        False,
-        description="Whether to include a snapshot. group_redo runs one only when this is true; "
-                    "entity_redo and pipeline_redo always run one",
-    )
+    with_snapshot: bool = Field(False, description=WITH_SNAPSHOT_DESCRIPTION)
     snapshot_write_method: str = Field("UPSERT", description="Snapshot write method: UPSERT or INSERT", pattern=_SNAPSHOT_WRITE_METHOD_PATTERN)
     execution_mode: ChainedEventMode = Field(ChainedEventMode.ASYNC, description="async: fire-and-forget; sync: wait for corehub webhook callback before next event")
     webhook_timeout_seconds: int = Field(3600, description="Timeout in seconds for waiting on webhook callback in sync mode (default: 3600 = 1 hour)", ge=1)
@@ -381,7 +383,7 @@ class JobBase(
     pipeline_id: str = Field("", description="ID of the pipeline to operate on. Optional for ai_agent_run, brain_reindex, visualize_refresh, and corehub_backup.", example="pipeline-123")
     entity_ids: Optional[List[str]] = Field(None, description="List of entity IDs to operate on (required for entity operations)", example=["entity-456", "entity-789"])
     group_ids: Optional[List[str]] = Field(None, description="List of group IDs to operate on (required for group operations)", example=["group-123", "group-456"])
-    with_snapshot: bool = Field(False, description="Whether to include snapshot when starting entities")
+    with_snapshot: bool = Field(False, description=WITH_SNAPSHOT_DESCRIPTION)
     snapshot_write_method: str = Field("UPSERT", description="Write method for snapshot operations (UPSERT or INSERT)", pattern=_SNAPSHOT_WRITE_METHOD_PATTERN)
     enabled: bool = Field(True, description="Whether the job is enabled and should be executed according to schedule")
     is_cron_expression: bool = Field(False, description="Whether the job was created with a cron expression (true) or schedule configuration (false)")
@@ -457,7 +459,7 @@ class JobUpdate(AiAgentRunValidatorMixin, BaseModel):
     pipeline_id: Optional[str] = Field(None, description="Updated pipeline ID", example="pipeline-123")
     entity_ids: Optional[List[str]] = Field(None, description="List of entity IDs to operate on", example=["entity-456", "entity-789"])
     group_ids: Optional[List[str]] = Field(None, description="List of group IDs to operate on", example=["group-123", "group-456"])
-    with_snapshot: Optional[bool] = Field(None, description="Updated snapshot setting")
+    with_snapshot: Optional[bool] = Field(None, description=WITH_SNAPSHOT_DESCRIPTION)
     snapshot_write_method: Optional[str] = Field(None, description="Updated write method for snapshot operations (UPSERT or INSERT)", pattern=_SNAPSHOT_WRITE_METHOD_PATTERN)
     agent_id: Optional[str] = Field(None, description="Updated Query Studio agent ID")
     query_sql: Optional[str] = Field(None, description="Updated Query Studio SQL snapshot")

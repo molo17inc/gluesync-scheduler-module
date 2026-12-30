@@ -61,6 +61,12 @@ class TaskType(enum.Enum):
     CORE_HUB_BACKUP = "corehub_backup"
 
 
+# API description of with_snapshot in jobs, chained events and trigger flow events
+WITH_SNAPSHOT_DESCRIPTION = (
+    "Whether to include a snapshot. group_redo runs one only when this is true; "
+    "entity_redo and pipeline_redo always run one"
+)
+
 QUERY_STUDIO_SQL_PREVIEW_LEN = 200
 
 
