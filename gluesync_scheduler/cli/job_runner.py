@@ -143,7 +143,8 @@ def update_job_status(job_identifier: str, success: bool, error_message: Optiona
 
     started_at is when the run started, the time JobService.run_job stores too: a fire that came
     due during the run is later than last_run, so the next start can tell that it was missed.
-    Without it the current time is stored.
+    Without it the current time is stored. A run that started before the last one on record
+    changes nothing.
     """
     logger.info(f"Updating job status for {job_identifier}: success={success}")
     
@@ -159,10 +160,15 @@ def update_job_status(job_identifier: str, success: bool, error_message: Optiona
             return False
         
         run_time = started_at or datetime.now(timezone.utc)
-        # The server may have run a later fire meanwhile: going back would have it replayed
-        if job.last_run is None or as_utc(job.last_run) < run_time:
-            job.last_run = run_time
-        
+        # The server may have run a later fire meanwhile. The row describes the latest run: going back
+        # would have that fire replayed, and would mix the outcomes of the two runs
+        if started_at is not None and job.last_run is not None and as_utc(job.last_run) > started_at:
+            logger.warning("Job %s: a later run is on record, the status of the run started at %s is not stored",
+                           job_identifier, started_at.isoformat())
+            db.close()
+            return True
+
+        job.last_run = run_time
         if success:
             job.last_successful_run = run_time
             job.last_error_message = None

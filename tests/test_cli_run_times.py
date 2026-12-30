@@ -19,7 +19,7 @@
  *
  * Copyright (C) 2026 MOLO17. All rights reserved.
 
-The run times the command line runner stores (cli/job_runner.py).
+The run times the command line stores (cli/job_runner.py, and core/play_pause.py with --job-id).
 
 They are the time the run starts, as JobService.run_job stores it: a fire due while a long run was
 going on is later than last_run, so the next start of Chronos sees that it was missed.
@@ -126,6 +126,10 @@ def _utc(value):
     return value.replace(tzinfo=UTC)
 
 
+def _status(job):
+    return job.last_run, job.last_successful_run, job.last_run_error_time, job.last_error_message
+
+
 def _run_until_end(monkeypatch, runner, outcome):
     """Run the job from START to END; the outcome is what execute_job returns, or raises."""
     def _execute(_job):
@@ -175,15 +179,51 @@ def test_failure_stores_the_start_of_the_run(monkeypatch, runner, session_factor
     assert (job.last_error_message, _utc(job.last_successful_run)) == (message, last_success)
 
 
-def test_last_run_keeps_a_fire_that_ran_meanwhile(monkeypatch, runner, session_factory, scheduler_module):
-    """The server ran FIRE while the command line run was going on: it is not replayed."""
-    _add_job(session_factory, last_run=FIRE)
+@pytest.mark.parametrize("outcome", [True, False], ids=["success", "failure"])
+@pytest.mark.parametrize(
+    "later_run",
+    [
+        {"last_successful_run": FIRE},
+        {"last_successful_run": START - timedelta(days=1), "last_run_error_time": FIRE, "last_error_message": "later"},
+    ],
+    ids=["later_success", "later_failure"],
+)
+def test_a_fire_that_ran_meanwhile_keeps_its_status(
+    monkeypatch, runner, session_factory, scheduler_module, later_run, outcome
+):
+    """The server ran FIRE while the command line run was going on: its status stays, and it is not replayed."""
+    _add_job(session_factory, last_run=FIRE, **later_run)
+    before = _status(_job(session_factory))
 
-    _run_until_end(monkeypatch, runner, True)
+    assert _run_until_end(monkeypatch, runner, outcome) is outcome
 
     job = _job(session_factory)
-    assert _utc(job.last_run) == FIRE
+    assert _status(job) == before
     assert scheduler_module.plan_missed_runs([job], END) == []
+
+
+@pytest.mark.parametrize("outcome", [True, False, RuntimeError("boom")], ids=["success", "failure", "error"])
+def test_play_pause_script_stores_the_start_of_the_run(monkeypatch, runner, session_factory, outcome):
+    """play_pause.py --job-id is the other command that records a run."""
+    from gluesync_scheduler.core import play_pause
+
+    async def _execute(_self, **_kwargs):
+        runner.clock.now = END
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    _add_job(session_factory)
+    monkeypatch.setattr(play_pause, "datetime", runner.module.datetime)
+    monkeypatch.setattr(play_pause.PipelineManager, "__init__", lambda self: None)
+    monkeypatch.setattr(play_pause.PipelineManager, "execute", _execute)
+    monkeypatch.setattr(sys, "argv", ["play_pause.py", "play", "--pipeline", "p1", "--job-id", IDENTIFIER])
+
+    assert asyncio.run(play_pause.main_async()) == (0 if outcome is True else 1)
+
+    job = _job(session_factory)
+    assert _utc(job.last_run) == START
+    assert _utc(job.last_successful_run if outcome is True else job.last_run_error_time) == START
 
 
 def test_status_update_without_a_run_stores_the_current_time(runner, session_factory):
