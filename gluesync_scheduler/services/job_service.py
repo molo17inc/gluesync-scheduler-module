@@ -69,6 +69,7 @@ from gluesync_scheduler.services.scheduler_service import scheduler_service
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
 from gluesync_scheduler.core import run_context
 from gluesync_scheduler.core.stop_signal import RunLeftToNextStart, is_stopping
+from gluesync_scheduler.core.cron_weekdays import cron_weekday_names, cron_weekdays
 from gluesync_scheduler.services import run_events
 from gluesync_scheduler.core.timezone_utils import firing_timezone_name, get_env_timezone, get_zone, next_cron_fire
 
@@ -321,32 +322,7 @@ class JobService:
                 logger.warning(f"Invalid cron expression format: {cron_expression}")
                 return []
                 
-            day_of_week_part = parts[4]  # 5th part is day of week
-            
-            # Convert cron dow format (0-6) to day names
-            day_names = {
-                "0": "sunday", "1": "monday", "2": "tuesday", "3": "wednesday",
-                "4": "thursday", "5": "friday", "6": "saturday"
-            }
-            
-            # Handle different formats of day_of_week_part
-            if day_of_week_part == "*":
-                # All days
-                return list(day_names.values())
-            else:
-                # Specific days
-                days = []
-                for day in day_of_week_part.split(','):
-                    # Handle ranges like 1-5
-                    if '-' in day:
-                        start, end = day.split('-')
-                        for d in range(int(start), int(end) + 1):
-                            if str(d) in day_names:
-                                days.append(day_names[str(d)])
-                    # Single day
-                    elif day in day_names:
-                        days.append(day_names[day])
-                return days
+            return cron_weekday_names(parts[4])
         except Exception as e:
             logger.error(f"Error parsing cron expression: {e}")
             return []  # Return empty array on error
@@ -848,14 +824,17 @@ class JobService:
         self._validate_and_fix_cron_dow(days_of_week, dow_values, dow_string)
 
     def _schedule_of(self, job: ScheduledJob) -> tuple:
-        """What decides when the job fires, whatever the case and the order of the lists in it.
+        """What decides when the job fires, whatever the case, the order of the lists and the form of the weekdays.
 
-        Any other change, day_or included, makes a new schedule: croniter and APScheduler do not read every cron
-        alike (the weekdays 1-5), so neither tells whether two of them fire at the same times.
+        Any other change, day_or included, makes a new schedule, even when the job fires at the same times.
         """
-        cron_fields = [sorted(field.split(",")) for field in (job.cron_expression or "").lower().split()]
-        if cron_fields[2:3] == [["*"]] and cron_fields[4:] == [list("0123456")]:
-            cron_fields[4] = ["*"]  # every day, as the UI saves it; a restricted day of the month is OR-ed with it
+        fields = (job.cron_expression or "").lower().split()
+        cron_fields = [sorted(field.split(",")) for field in fields]
+        if len(fields) == 5:
+            try:
+                cron_fields[4] = cron_weekdays(fields[4])
+            except ValueError:
+                logger.debug("Weekdays '%s' compared as written: they cannot be read", fields[4])
         return cron_fields, firing_timezone_name(job.timezone_name).lower(), job.day_or
 
     def _apply_schedule_to_update_data(self, update_data: dict) -> bool:

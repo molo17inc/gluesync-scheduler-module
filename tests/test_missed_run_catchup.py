@@ -995,22 +995,19 @@ async def test_next_run_of_a_job_without_a_timezone_is_when_it_fires(module, chr
     assert chronos.job(job_id).next_run.replace(tzinfo=UTC) == fires_at.astimezone(UTC)
 
 
-async def test_a_weekday_range_saved_as_a_list_is_a_new_schedule(module, chronos, monkeypatch):
-    """APScheduler counts the weekdays of a range from Monday and those of a list from Sunday."""
-    service = module.SchedulerService.get_instance()
-    monkeypatch.setattr(job_service, "scheduler_service", service)
-    fire = minutes_ago(-120)
-    first = int(fire.strftime("%w")) % 5 + 1
+@pytest.mark.parametrize("last, replayed", [(1, True), (2, False)], ids=["the same days", "one day more"])
+async def test_a_weekday_range_saved_as_a_list_keeps_its_missed_run(chronos, last, replayed):
+    fire = minutes_ago(5)
+    first = int(fire.strftime("%w"))
     job_id = chronos.add_job("job", fire)
     with chronos.session_factory() as db:
         db.get(ScheduledJob, job_id).cron_expression = f"{fire.minute} {fire.hour} * * {first}-{first + 1}"
         db.commit()
-        chronos.start()
+        days = ",".join(str((first + offset) % 7) for offset in range(last + 1))
         job_service.JobService(db).update_job(job_id, JobUpdate(
-            cron_expression=f"{fire.minute} {fire.hour} * * {first},{first + 1}", timezone_name="UTC"))
+            cron_expression=f"{fire.minute} {fire.hour} * * {days}", timezone_name="UTC"))
 
-    fires_at = service.scheduler.get_job(f"job_{job_id}").next_run_time
-    assert chronos.job(job_id).next_run.replace(tzinfo=UTC) == fires_at
+    assert bool(chronos.start()) == replayed
 
 
 async def test_enabling_forgets_old_fires_of_a_cron_only_the_scheduler_reads(module, chronos, monkeypatch):

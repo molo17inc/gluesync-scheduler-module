@@ -77,7 +77,7 @@ Scenarios that need their own Chronos (clock, time zone, restarts) start contain
 | `dst-fallback-patterns` | matrix: 7 cron patterns x scheduler TZ (Europe/Rome, UTC) x job timezone (Europe/Rome, unset), one container per cell | ~35 min with 6 cells at a time, ~14 min with 16 (estimate) |
 | `dst-springforward` | 2026-03-29 with `30 2 * * *` and an every-minute job | 7 min |
 | `dst-next-run` | the `next_run` answered by create and update on both DST nights (skipped and repeated wall times; Europe/Rome, Europe/London, America/New_York; enabled and disabled jobs), against hand-written expected instants | 1 min |
-| `restart-catchup` | a daily job misses its fire time while Chronos is down | 2 min |
+| `restart-catchup` | a daily job, and one with a weekday range, miss their fire time while Chronos is down; the scheduler fires a range on the days of standard cron | 2 min |
 | `stop-during-catchup` | two jobs miss their fire times and Chronos is stopped again during the first replay: the second one runs at the next start | 2 min |
 | `upgrade-from-ga` | GSSD-1457 upgrade from the published GA image: `next_run` converted when the GA predates the fix, else the marker is already there; runs missed during the upgrade replayed | 2 min |
 | `upgrade-from-pre-utc` | GSSD-1457 conversion: upgrade from 0.3.1, the last release that stored `next_run` as wall clock; the rows are converted and the missed runs replayed | 2 min |
