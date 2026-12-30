@@ -176,7 +176,7 @@ These rules apply to every review, human or AI, of the merge request and of the 
 ## Opening a merge request
 
 **Every merge request is opened the same way**: a Conventional Commits title, target `main` (a hotfix cut from a
-`release-0.3.<n>` tag is merged back into `main` afterwards, as `!65` did), the author as
+`release-*` tag is merged back into `main` afterwards, as `!65` did), the author as
 assignee, `daniele.angeli` as reviewer, and an English description with: what changes, why, how it was tested (the test command as CI runs it and its
 count; the sandbox; a lab or portal run when the change is in a Dockerfile, `entrypoint.sh` or the Windows build), the
 setting and its default for a new behaviour, and the ticket. A change that needs a step outside this repository (Core
