@@ -73,6 +73,16 @@ from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone, n
 
 logger = logging.getLogger(__name__)
 
+_MAINTENANCE = (TaskType.PIPELINE_ENTER_MAINTENANCE, TaskType.PIPELINE_EXIT_MAINTENANCE)
+# Tasks that undo each other: of two runs, the one that was due last decides the state of the target
+_OPPOSITES = [
+    _MAINTENANCE,
+    (TaskType.PIPELINE_STOP, TaskType.PIPELINE_START),
+    (TaskType.ENTITY_STOP, TaskType.ENTITY_START),
+    (TaskType.GROUP_STOP, TaskType.GROUP_START),
+]
+_OPPOSITE_OF = {task: other for pair in _OPPOSITES for task, other in (pair, pair[::-1])}
+
 _DOW_MAP = {
     "sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3,
     "thursday": 4, "friday": 5, "saturday": 6,
@@ -835,6 +845,10 @@ class JobService:
         # was already set above and is not rewritten after missing-day repairs.
         self._validate_and_fix_cron_dow(days_of_week, dow_values, dow_string)
 
+    def _schedule_of(self, job: ScheduledJob) -> tuple:
+        """What decides when the job fires; a job without a timezone fires in the global one."""
+        return job.cron_expression, job.timezone_name or self._get_configured_timezone(), job.day_or
+
     def _apply_schedule_to_update_data(self, update_data: dict) -> bool:
         """Convert schedule/cron fields in update_data. Returns whether cron was updated."""
         if "schedule" in update_data and update_data["schedule"]:
@@ -1041,6 +1055,7 @@ class JobService:
 
             timezone_given, new_timezone = self._pop_update_timezone(update_data)
 
+            schedule_before = self._schedule_of(db_job)
             cron_updated = self._apply_schedule_to_update_data(update_data)
             self._apply_update_fields_to_job(db_job, update_data)
 
@@ -1048,6 +1063,10 @@ class JobService:
                 # Without an explicit timezone_name a schedule change adopts the
                 # global timezone setting (behaviour before per-job timezones).
                 self._recalculate_job_next_run(db_job, job_id, new_timezone)
+
+            # Neither a disabled job, whenever it is enabled again, nor a new schedule replays the old miss
+            if not db_job.enabled or self._schedule_of(db_job) != schedule_before:
+                db_job.missed_run_at = None
 
             self.db.commit()
             self.db.refresh(db_job)
@@ -1116,6 +1135,7 @@ class JobService:
             else:
                 logger.info(f"Disabling job {job_id}")
                 self.scheduler_service.remove_job(job.id)
+                job.missed_run_at = None  # else enabling it much later would replay the old miss
                 # Ensure command is not NULL when disabling
                 if not job.command:
                     job.command = "disabled"
@@ -1133,7 +1153,36 @@ class JobService:
                 detail=f"Error updating job status: {str(e)}"
             )
 
-    def run_job(self, job_id: int, manual: bool = False) -> dict:
+    def _drop_undone_replays(self, job: ScheduledJob, due: datetime) -> None:
+        """Drop the waiting replays of the opposite task on the same target that were due before this run:
+        the next start would undo it with them, and leave a pipeline in maintenance after its exit, say."""
+        opposite = _OPPOSITE_OF.get(job.task_type)
+        if opposite is None:
+            return
+        for waiting in self.db.query(ScheduledJob).filter(
+            ScheduledJob.task_type == opposite,
+            ScheduledJob.pipeline_id == job.pipeline_id,
+            ScheduledJob.missed_run_at < due,
+        ):
+            if opposite not in _MAINTENANCE and self._targets(waiting) != self._targets(job):
+                continue
+            logger.warning("Job %s '%s' is not replayed for its run due at %s: job %s '%s' has run since",
+                           waiting.id, waiting.name, waiting.missed_run_at, job.id, job.name)
+            run_events.report_missed(run_events.context_for_job(waiting), waiting.missed_run_at, None, False)
+            waiting.missed_run_at = None
+
+    def _clear_missed_run(self, job_id: int, success: bool, manual: bool, due: Optional[datetime]) -> None:
+        """In the commit of the outcome. A run by hand and a scheduled run that failed keep the waiting
+        replay: else the next start could replay an older enter and not the exit that follows it."""
+        if due is not None or (success and not manual):
+            # Not through the job read before the run: the job load may have stored the miss since
+            self.db.query(ScheduledJob).filter(ScheduledJob.id == job_id).update(
+                {"missed_run_at": None}, synchronize_session=False)
+
+    def _targets(self, job: ScheduledJob) -> List[set]:
+        return [set(ids or ()) for ids in self._parse_job_entity_and_group_ids(job)]
+
+    def run_job(self, job_id: int, manual: bool = False, due: Optional[datetime] = None) -> dict:
         """
         Run a job immediately
         
@@ -1141,6 +1190,7 @@ class JobService:
             job_id: The ID of the job to run
             manual: True when the run comes from ``POST /api/jobs/{id}/run``
                 rather than the schedule (reported to Core Hub by corehub_backup)
+            due: The fire time of a missed run that is replayed, None for any other run
             
         Returns:
             A dictionary with execution results
@@ -1158,9 +1208,9 @@ class JobService:
         
         ctx = run_events.context_for_job_run(job, manual)
         with run_context.use(ctx):
-            return self._run_reported_job(job, job_id, manual, ctx)
+            return self._run_reported_job(job, job_id, manual, ctx, due)
 
-    def _run_reported_job(self, job: ScheduledJob, job_id: int, manual: bool, ctx) -> dict:
+    def _run_reported_job(self, job: ScheduledJob, job_id: int, manual: bool, ctx, due: Optional[datetime]) -> dict:
         """Run the job as run ctx, reporting it to Core Hub (GS-1495); reporting never changes the result."""
         timer = run_events.RunTimer()
         if ctx.catch_up_due_at is not None:
@@ -1168,7 +1218,7 @@ class JobService:
         run_events.report_started(ctx)
         try:
             result = self._run_loaded_job(
-                job, job_id, manual,
+                job, job_id, manual, due,
                 on_chain_done=lambda chain, error: run_events.report_chain_finished(ctx, timer, chain, error),
             )
         except HTTPException as e:
@@ -1182,7 +1232,8 @@ class JobService:
         run_events.report_finished(ctx, False, timer.elapsed_ms(), result.get("message"), reason, status_code)
         return result
 
-    def _run_loaded_job(self, job: ScheduledJob, job_id: int, manual: bool, on_chain_done=None) -> dict:
+    def _run_loaded_job(self, job: ScheduledJob, job_id: int, manual: bool, due: Optional[datetime],
+                        on_chain_done=None) -> dict:
         """Run a job read from the database and record its outcome on it."""
         # Log complete job details from database for debugging
         logger.info("=== JOB EXECUTION DEBUG FOR JOB %s ===", job_id)
@@ -1235,12 +1286,13 @@ class JobService:
             if not success:
                 message = _with_core_hub_reason(message, job.pipeline_id, started)
             
-            self._apply_job_outcome(job, job_id, success, message, now)
+            self._apply_job_outcome(job, job_id, success, message, now, due or now)
             
+            self._clear_missed_run(job_id, success, manual, due)
+
             # Save the updated job status
             self.db.commit()
 
-            # Fire chained events in the background (non-blocking)
             if success:
                 self._start_chain_thread(job_id, on_chain_done)
 
@@ -1262,12 +1314,14 @@ class JobService:
                 detail=f"Error running job: {str(e)}"
             )
     
-    def _apply_job_outcome(self, job: ScheduledJob, job_id: int, success: bool, message: str, now: datetime) -> None:
-        """Record the outcome of a run on the job (not yet committed)."""
+    def _apply_job_outcome(self, job: ScheduledJob, job_id: int, success: bool, message: str, now: datetime,
+                           due: datetime) -> None:
+        """Record the outcome of a run on the job (not yet committed); due is when the run should have started."""
         if success:
             job.last_successful_run = now
             job.last_error_message = None
             job.last_run_error_time = None
+            self._drop_undone_replays(job, due)
             logger.info("Job %s executed successfully: %s", job_id, message)
         else:
             job.last_error_message = message
