@@ -48,6 +48,7 @@ from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
 from gluesync_scheduler.core.health import router as health_router
 from gluesync_scheduler.core.metrics import router as metrics_router
 from gluesync_scheduler.core.path_resolver import resolve_gluesync_file
+from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.services.job_service import JobService
 from gluesync_scheduler.services.scheduler_service import scheduler_service, plan_missed_runs
 from gluesync_scheduler.models.models import ScheduledJob
@@ -292,7 +293,7 @@ def _log_sqlite_file_state(db_url: str):
 def _init_database(db_url: str):
     try:
         logger.info("Verifying database schema...")
-        logger.info(f"DATABASE: Application DB_URL: {db_url}")
+        logger.info("DATABASE: Application DB_URL: %s", db_url_for_logs(db_url))
         _log_sqlite_file_state(db_url)
 
         from gluesync_scheduler.db.migrate import prepare_database
@@ -491,7 +492,7 @@ def _start_catchup(missed_runs):
 def _log_configuration(db_url: str):
     logger.info(f"Host: {os.getenv('HOST', '0.0.0.0')}")
     logger.info(f"Port: {int(os.getenv('PORT', '8000'))}")
-    logger.info(f"Database URL: {db_url}")
+    logger.info("Database URL: %s", db_url_for_logs(db_url))
     logger.info(f"SSL Enabled: {_ssl_enabled_flag()}")
     logger.info(f"CoreHub URL: {os.getenv('GLUESYNC_HOST', '')}")
     logger.info(f"Gluesync Module Tag: {os.getenv('GLUESYNC_MODULE_TAG', 'chronos')}")

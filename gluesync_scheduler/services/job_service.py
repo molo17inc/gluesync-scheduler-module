@@ -35,7 +35,7 @@ from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from gluesync_scheduler.core import metrics as chronos_metrics
-from gluesync_scheduler.models.models import ScheduledJob, TaskType, Setting, ChainedJobEvent, ExecutionMode, require_query_studio_fields, query_read_only_of, query_studio_http_payload, QUERY_STUDIO_AGENT_ID, QUERY_STUDIO_SQL, QUERY_STUDIO_SAVED_ID
+from gluesync_scheduler.models.models import ScheduledJob, TaskType, Setting, ChainedJobEvent, ExecutionMode, require_query_studio_fields, query_read_only_of, query_studio_http_payload, payload_for_logs, QUERY_STUDIO_AGENT_ID, QUERY_STUDIO_SQL, QUERY_STUDIO_SAVED_ID
 from gluesync_scheduler.models.ai_agent_run import (
     ai_agent_run_http_payload,
     ai_agent_run_orm_kwargs,
@@ -1463,10 +1463,7 @@ class JobService:
             json_data = self._build_execute_payload(job, entity_ids, group_ids, manual=manual, fired_at=fired_at)
 
             logger.info(f"Endpoint: {method} {endpoint}")
-            log_payload = json_data
-            if job.task_type == TaskType.QUERY_STUDIO:
-                log_payload = query_studio_http_payload(job, preview=True)
-            logger.info(f"JSON Payload: {log_payload}")
+            logger.info("JSON Payload: %s", payload_for_logs(json_data))
 
             try:
                 verify, cert = self._http_ssl_options(protocol)
