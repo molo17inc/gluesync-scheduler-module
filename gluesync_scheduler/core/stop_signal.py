@@ -1,8 +1,8 @@
 """Whether a stop of Chronos has begun.
 
 The shutdown event of the app is too late to know: uvicorn sends it after it closed its port and
-waited for the requests in progress, and a job run started in between fails, since it calls the API
-of Chronos itself.
+waited for the requests in progress, and a job run started in between would fail, since it calls the
+API of Chronos itself. Scheduled runs are left to the next start instead.
 """
 
 import signal
@@ -12,6 +12,13 @@ from uvicorn.server import HANDLED_SIGNALS
 
 # A plain flag: a lock taken in a signal handler could already be held by the code it interrupted
 _stopping = False
+
+
+class RunLeftToNextStart(Exception):
+    """The stop closed the API of Chronos before a scheduled run could reach it.
+
+    Nothing was done nor recorded, so the fire is still due and the next start replays it.
+    """
 
 
 def is_stopping() -> bool:

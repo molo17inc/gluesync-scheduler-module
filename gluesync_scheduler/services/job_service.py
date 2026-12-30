@@ -68,6 +68,7 @@ from gluesync_scheduler.models.schemas import JobCreate, JobUpdate, Job, Schedul
 from gluesync_scheduler.services.scheduler_service import scheduler_service
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
 from gluesync_scheduler.core import run_context
+from gluesync_scheduler.core.stop_signal import RunLeftToNextStart, is_stopping
 from gluesync_scheduler.services import run_events
 from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone, next_cron_fire
 
@@ -1197,6 +1198,7 @@ class JobService:
             
         Raises:
             HTTPException: If job not found or error running job
+            RunLeftToNextStart: If Chronos is stopping and the scheduled run could not start
         """
         # Get the job from the database
         job = self.db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
@@ -1221,6 +1223,10 @@ class JobService:
                 job, job_id, manual, due,
                 on_chain_done=lambda chain, error: run_events.report_chain_finished(ctx, timer, chain, error),
             )
+        except RunLeftToNextStart as e:
+            # Already reported started. The next start reports the replay as a run of its own
+            run_events.report_finished(ctx, False, timer.elapsed_ms(), str(e), may_still_apply=False)
+            raise
         except HTTPException as e:
             run_events.report_finished(ctx, False, timer.elapsed_ms(), str(e.detail))
             raise
@@ -1270,19 +1276,7 @@ class JobService:
             
             # Execute the job logic
             started = time.time()
-            try:
-                success, message, _ = self._execute_job_logic(job, manual=manual, fired_at=now)
-            except Exception:
-                chronos_metrics.record_job_run(
-                    job.task_type, manual, chronos_metrics.OUTCOME_ERROR, time.time() - started
-                )
-                raise
-            chronos_metrics.record_job_run(
-                job.task_type,
-                manual,
-                chronos_metrics.OUTCOME_SUCCESS if success else chronos_metrics.OUTCOME_FAILURE,
-                time.time() - started,
-            )
+            success, message = self._execute_and_measure(job, manual, now)
             if not success:
                 message = _with_core_hub_reason(message, job.pipeline_id, started)
             
@@ -1306,6 +1300,9 @@ class JobService:
                 "chain_status": "running" if success else "not_started",
                 "timestamp": str(datetime.now(timezone.utc))
             }
+        except RunLeftToNextStart:
+            self.db.rollback()  # last_run too: it would tell the next start that the job ran
+            raise
         except Exception as e:
             self.db.rollback()
             logger.exception("Error running job")
@@ -1363,6 +1360,26 @@ class JobService:
             daemon=True,
         )
         t.start()
+
+    def _execute_and_measure(self, job: ScheduledJob, manual: bool, fired_at: datetime) -> Tuple[bool, str]:
+        """Execute the job logic and count the run in the metrics, unless it was left to the next start."""
+        started = time.time()
+        try:
+            success, message, _ = self._execute_job_logic(job, manual=manual, fired_at=fired_at)
+        except RunLeftToNextStart:
+            raise
+        except Exception:
+            chronos_metrics.record_job_run(
+                job.task_type, manual, chronos_metrics.OUTCOME_ERROR, time.time() - started
+            )
+            raise
+        chronos_metrics.record_job_run(
+            job.task_type,
+            manual,
+            chronos_metrics.OUTCOME_SUCCESS if success else chronos_metrics.OUTCOME_FAILURE,
+            time.time() - started,
+        )
+        return success, message
 
     def _safe_response(self, response_text: str) -> dict:
         """
@@ -1598,11 +1615,17 @@ class JobService:
                 response_preview = response.text[:100] + '...' if len(response.text) > 100 else response.text
                 logger.info(f"Response preview: {response_preview}")
             except requests.exceptions.RequestException as e:
+                # Uvicorn answers every request it accepted before a stop, so this one never got in.
+                # The caller of a manual run gets the error instead
+                if is_stopping() and not manual and isinstance(e, requests.exceptions.ConnectionError):
+                    raise RunLeftToNextStart(f"Chronos is stopping: job {job.id} did not run") from e
                 logger.error(f"HTTP request failed: {str(e)}")
                 return False, f"HTTP request failed: {str(e)}", {}
 
             return self._interpret_execute_response(response, job.task_type)
 
+        except RunLeftToNextStart:
+            raise
         except Exception as e:
             error_msg = f"Error executing job: {str(e)}"
             logger.error(error_msg)
