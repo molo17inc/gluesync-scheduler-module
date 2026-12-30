@@ -1168,6 +1168,14 @@ class JobService:
                            waiting.id, waiting.name, waiting.missed_run_at, job.id, job.name)
             waiting.missed_run_at = None
 
+    def _clear_missed_run(self, job_id: int, success: bool, manual: bool, due: Optional[datetime]) -> None:
+        """In the commit of the outcome. A run by hand and a scheduled run that failed keep the waiting
+        replay: else the next start could replay an older enter and not the exit that follows it."""
+        if due is not None or (success and not manual):
+            # Not through the job read before the run: the job load may have stored the miss since
+            self.db.query(ScheduledJob).filter(ScheduledJob.id == job_id).update(
+                {"missed_run_at": None}, synchronize_session=False)
+
     def _start_chained_events(self, parent_job_id: int) -> None:
         """Fire the chained events of the job in the background (non-blocking)."""
         import threading
@@ -1276,12 +1284,7 @@ class JobService:
                 job.last_run_error_time = now
                 logger.error(f"Job {job_id} execution failed: {message}")
             
-            # In the commit of the outcome. A run by hand and a scheduled run that failed keep the waiting
-            # replay: else the next start could replay an older enter and not the exit that follows it
-            if due is not None or (success and not manual):
-                # Not through the job read before the run: the job load may have stored the miss since
-                self.db.query(ScheduledJob).filter(ScheduledJob.id == job_id).update(
-                    {"missed_run_at": None}, synchronize_session=False)
+            self._clear_missed_run(job_id, success, manual, due)
 
             # Save the updated job status
             self.db.commit()
