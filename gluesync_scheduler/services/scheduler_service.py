@@ -25,7 +25,7 @@ import asyncio
 import logging
 import os
 import sys
-from typing import Iterable, List, NamedTuple, Optional
+from typing import Dict, Iterable, List, NamedTuple, Optional
 from datetime import datetime, timezone, timedelta
 from apscheduler.events import EVENT_JOB_MISSED
 from apscheduler.jobstores.base import JobLookupError
@@ -184,8 +184,9 @@ class MissedRun(NamedTuple):
 def _fire_to_replay(job: ScheduledJob, now: datetime) -> Optional[datetime]:
     """
     The latest fire time of the job that never ran: one that passed since the persisted next_run, or
-    missed_run_at, which an earlier start planned to replay and did not before it stopped. A last_run
-    after missed_run_at does not count: a run by hand or by the job runner leaves both.
+    missed_run_at, which waits for its replay since an earlier start or since a run before the job load
+    (see miss_to_keep). A last_run after missed_run_at does not count: a run by hand or by the job runner
+    leaves both.
     """
     missed = latest_missed_fire(_trigger_for_job(job)[0], job.next_run, job.last_run, now)
     waiting = _as_utc(job.missed_run_at)
@@ -251,6 +252,9 @@ class SchedulerService:
             cron_log_dir = os.getenv('CRON_LOG_DIR', './logs')
             os.makedirs(cron_log_dir, exist_ok=True)
             
+            # When this process scheduled each job for the first time, see miss_to_keep
+            self._scheduled_since: Dict[int, datetime] = {}
+
             # Initialize the scheduler
             self.scheduler = AsyncIOScheduler(
                 jobstores={
@@ -317,6 +321,7 @@ class SchedulerService:
 
     def _add_job_to_scheduler(self, job: ScheduledJob, job_id: str, trigger, after: datetime) -> None:
         """Add the job to the scheduler; its first run is the first fire time of the trigger later than after."""
+        self._scheduled_since.setdefault(job.id, after)
         self.scheduler.add_job(
             self._execute_job,
             trigger=trigger,
@@ -379,6 +384,18 @@ class SchedulerService:
         """When the scheduler fires the job next, or None when it is not scheduled."""
         scheduled = self.scheduler.get_job(f"job_{job_id}")
         return scheduled.next_run_time if scheduled is not None else None
+
+    def miss_to_keep(self, job: ScheduledJob, started: datetime, next_run: Optional[datetime],
+                     last_run: Optional[datetime]) -> Optional[datetime]:
+        """
+        The missed fire that only the stored next_run and last_run tell, and that the outcome of a run hides.
+
+        started is when that run started. Only a fire from before this process scheduled the job was missed
+        while Chronos was down: the scheduler has run, or skipped, the later ones. After the job load there is
+        none, since next_run is then later than that.
+        """
+        until = min(started, self._scheduled_since.get(job.id, started))
+        return latest_missed_fire(_trigger_for_job(job)[0], next_run, last_run, until)
 
     def remove_job(self, job_id: int) -> None:
         """

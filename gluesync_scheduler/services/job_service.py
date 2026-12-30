@@ -74,7 +74,7 @@ from gluesync_scheduler.core.job_changes import job_changes
 from gluesync_scheduler.core.stop_signal import RunLeftToNextStart, is_stopping
 from gluesync_scheduler.core.cron_weekdays import cron_weekday_names, cron_weekdays
 from gluesync_scheduler.services import run_events
-from gluesync_scheduler.core.timezone_utils import firing_timezone_name, get_env_timezone, get_zone, next_cron_fire
+from gluesync_scheduler.core.timezone_utils import as_utc, firing_timezone_name, get_env_timezone, get_zone, next_cron_fire
 
 logger = logging.getLogger(__name__)
 
@@ -1192,6 +1192,29 @@ class JobService:
             self.db.query(ScheduledJob).filter(ScheduledJob.id == job_id).update(
                 {"missed_run_at": None}, synchronize_session=False)
 
+    def _keep_missed_run(self, job: ScheduledJob, started: datetime) -> None:
+        """In the commit of a run by hand or of a scheduled run that failed: store in missed_run_at a miss that the
+        job load has not planned yet. Until then only next_run tells it, and the last_run of this run hides it.
+        The caller holds job_changes until the commit."""
+        # Not through the job read before the run, for the same reason as in _clear_missed_run
+        stored = self.db.query(
+            ScheduledJob.enabled, ScheduledJob.next_run, ScheduledJob.last_run,
+        ).filter(ScheduledJob.id == job.id).first()
+        if stored is None or not stored.enabled or stored.next_run is None or as_utc(stored.next_run) > started:
+            return
+        try:
+            missed = self.scheduler_service.miss_to_keep(job, started, stored.next_run, stored.last_run)
+        except Exception:
+            logger.exception("Could not work out the missed run of job %s", job.id)  # its cron cannot be read
+            return
+        if missed is None:
+            return
+        # Not when the job runner, a process that does not know job_changes, has run the job since the read
+        self.db.query(ScheduledJob).filter(
+            ScheduledJob.id == job.id,
+            ScheduledJob.last_run.is_not_distinct_from(stored.last_run),
+        ).update({"missed_run_at": missed}, synchronize_session=False)
+
     def _targets(self, job: ScheduledJob) -> List[set]:
         return [set(ids or ()) for ids in self._parse_job_entity_and_group_ids(job)]
 
@@ -1292,12 +1315,12 @@ class JobService:
             if not success:
                 message = _with_core_hub_reason(message, job.pipeline_id, started)
             
-            self._apply_job_outcome(job, job_id, success, message, now, due or now)
-            
-            self._clear_missed_run(job_id, success, manual, due)
-
-            # Save the updated job status
-            self.db.commit()
+            with job_changes:  # else an edit or the job load that has read the job misses the miss stored here
+                self._apply_job_outcome(job, job_id, success, message, now, due or now)
+                if due is None and (manual or not success):
+                    self._keep_missed_run(job, now)
+                self._clear_missed_run(job_id, success, manual, due)
+                self.db.commit()
 
             if success:
                 self._start_chain_thread(job_id, on_chain_done)

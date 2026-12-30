@@ -1072,10 +1072,13 @@ entities or groups. The log names each replay that is dropped. A task that
 runs as a chained event or in a trigger flow drops nothing. All this also
 holds for the replays that wait for their turn while Chronos catches up.
 
-A run by hand follows other rules between a start and the moment Chronos
-loads its jobs, which waits for Core Hub. For a run missed since the
-previous start, it takes the place of the missed run of its own job, even
-when it fails, and drops no missed run of the opposite task.
+Between a start and the moment Chronos loads its jobs, which waits for
+Core Hub, two rules differ for a run missed since the previous start. A
+run by hand or on schedule does not drop the missed run of the opposite
+task, unless the job of that one has since been run by hand, or on schedule
+without success. A run with the `job_runner` command takes the place of the
+missed run of its own job, even when it fails, unless that job has been run by
+hand, or on schedule without success, before it.
 
 ## Disaster recovery
 

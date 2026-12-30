@@ -23,6 +23,7 @@ _mock_svc = MagicMock()
 _mock_svc.create_job.return_value = "mock-scheduler-job-id"
 _mock_svc.update_job.return_value = "mock-scheduler-job-id"
 _mock_svc.next_fire_time.return_value = None  # nothing is scheduled
+_mock_svc.miss_to_keep.return_value = None
 _mock_svc.remove_job.return_value = None
 
 _fake_module = MagicMock()
