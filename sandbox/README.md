@@ -69,7 +69,7 @@ Scenarios that need their own Chronos (clock, time zone, restarts) start contain
 | `ai-agent` | agent run POST, polling, failure, approval wait, validation | <1 min |
 | `core-hub-tasks` | entity validation (differences, reconcile, failure), brain reindex, Visualize refresh (404, 4xx, 5xx retry) | <1 min |
 | `maintenance` | enter/exit jobs and what happens to sync jobs refused with 406 while a pipeline is in maintenance | <1 min |
-| `corehub-faults` | 503 once (retried) and on every attempt, dropped connection, slow answer, introspection failing, revoked module token | <1 min |
+| `corehub-faults` | 503 once (retried) and on every attempt, dropped connection, slow answer, unreadable webhook list (never saved), introspection failing, revoked module token | <1 min |
 | `corehub-outage` | Core Hub down 70 s, dropped WebSocket: how long Chronos needs to recover | 3 min |
 | `corehub-slow` | a command answered after 135 s (the old 120 s internal timeout): the job waits and its outcome matches what Core Hub did | 3 min |
 | `dst-fallback-freeze` | GSSD-1457: every-minute job plus the customer's maintenance jobs, TZ Europe/Rome, clock 02:55:30 CEST on 2026-10-25 | 8 min |

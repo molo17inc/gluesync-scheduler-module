@@ -244,6 +244,10 @@ def _get_corehub_ssl_verify() -> bool:
 # HTTP statuses CoreHub returns for a successful webhook-list PUT.
 _WEBHOOK_PUT_OK = (200, 201, 202, 204)
 
+# No attempt to register a webhook starts later than this after the first one: saving a job waits for the
+# registration on the event loop, and until it ends Chronos answers nothing else.
+_WEBHOOK_RETRY_SECONDS = 10
+
 
 async def _get_webhook_list(
     config_endpoint: str, auth_headers: dict, ssl_verify: bool
@@ -963,10 +967,9 @@ class ChainExecutionService:
                 },
             }
 
-            def _on_failure(attempt: int, max_attempts: int, put_resp: requests.Response) -> None:
+            def _on_failure(attempt: int, max_attempts: int, reason: str) -> None:
                 logger.error(
-                    "Failed to register platform event webhook (attempt %d/%d): HTTP %d — response: %s",
-                    attempt, max_attempts, put_resp.status_code, put_resp.text[:300],
+                    "Failed to register platform event webhook (attempt %d/%d): %s", attempt, max_attempts, reason,
                 )
 
             if await self._upsert_webhook_with_retry(new_webhook, corehub_url, _on_failure):
@@ -980,32 +983,51 @@ class ChainExecutionService:
     async def _upsert_webhook_with_retry(self, new_webhook: dict, corehub_url: str, on_failure) -> bool:
         """Upsert ``new_webhook`` into CoreHub's webhook list (GET, replace by id, PUT).
 
-        Tries up to 3 times under ``_webhook_list_lock``, calling
-        ``on_failure(attempt, max_attempts, put_resp)`` after each rejected PUT.
-        Returns True once a PUT succeeds.
+        Tries up to 3 times under ``_webhook_list_lock``, calling ``on_failure(attempt, max_attempts, reason)`` after
+        each failed one, and starts none after ``_WEBHOOK_RETRY_SECONDS``. Returns True once a PUT succeeds.
         """
         config_endpoint = f"{corehub_url}/global-config/webhooks"
         auth_headers = _get_corehub_auth_headers()
         ssl_verify = _get_corehub_ssl_verify()
-        webhook_id = new_webhook["id"]
 
         max_attempts = 3
+        retry_until = time.monotonic() + _WEBHOOK_RETRY_SECONDS
         for attempt in range(1, max_attempts + 1):
             async with self._get_webhook_list_lock():
-                get_resp = await _get_webhook_list(config_endpoint, auth_headers, ssl_verify)
-                existing = (_json_list(get_resp) if get_resp.status_code == 200 else None) or []
+                try:
+                    reason = await self._upsert_webhook(new_webhook, config_endpoint, auth_headers, ssl_verify)
+                except requests.RequestException as exc:
+                    reason = str(exc)
+            if reason is None:
+                return True
+            on_failure(attempt, max_attempts, reason)
 
-                # Remove any existing webhook with the same id (idempotent upsert)
-                updated = [w for w in existing if w.get("id") != webhook_id] + [new_webhook]
-                put_resp = await _put_webhook_list(config_endpoint, updated, auth_headers, ssl_verify)
-                if put_resp.status_code in _WEBHOOK_PUT_OK:
-                    return True
-                on_failure(attempt, max_attempts, put_resp)
-
-            if attempt < max_attempts:
-                await asyncio.sleep(0.5 * attempt)
+            if attempt == max_attempts or time.monotonic() >= retry_until:
+                break
+            await asyncio.sleep(0.5 * attempt)
 
         return False
+
+    @staticmethod
+    async def _upsert_webhook(
+        new_webhook: dict, config_endpoint: str, auth_headers: dict, ssl_verify: bool
+    ) -> Optional[str]:
+        """Read the list, put ``new_webhook`` in it and save it. Returns why that failed, or None.
+
+        The PUT replaces the whole list, the webhooks of the user included, so a list that cannot be read is never saved.
+        """
+        get_resp = await _get_webhook_list(config_endpoint, auth_headers, ssl_verify)
+        existing = _json_list(get_resp) if get_resp.status_code == 200 else None
+        if existing is None:
+            # Without the body: it can hold the secret headers of the webhooks.
+            return f"Core Hub's webhook list could not be read (HTTP {get_resp.status_code})"
+
+        # Remove any existing webhook with the same id (idempotent upsert)
+        updated = [w for w in existing if w.get("id") != new_webhook["id"]] + [new_webhook]
+        put_resp = await _put_webhook_list(config_endpoint, updated, auth_headers, ssl_verify)
+        if put_resp.status_code in _WEBHOOK_PUT_OK:
+            return None
+        return f"HTTP {put_resp.status_code}: {put_resp.text[:200]}"
 
     async def _register_webhooks_batch(
         self, events: List[ChainedJobEvent], job: ScheduledJob, skip: Collection[int] = ()
@@ -1038,12 +1060,9 @@ class ChainExecutionService:
 
             async with self._get_webhook_list_lock():
                 get_resp = await _get_webhook_list(config_endpoint, auth_headers, ssl_verify)
-                if get_resp.status_code != 200:
-                    logger.warning("Cannot fetch webhook list for batch delete: HTTP %d", get_resp.status_code)
-                    return
-
-                existing = _json_list(get_resp)
+                existing = _json_list(get_resp) if get_resp.status_code == 200 else None
                 if existing is None:
+                    logger.warning("Cannot read the webhook list for batch delete: HTTP %d", get_resp.status_code)
                     return
 
                 updated = [w for w in existing if w.get("id") not in ids_to_remove]
@@ -1258,14 +1277,9 @@ class ChainExecutionService:
 
             webhook_id = new_webhook["id"]
 
-            def _on_failure(attempt: int, max_attempts: int, put_resp: requests.Response) -> None:
-                self._webhook_errors[event.id] = (
-                    f"HTTP {put_resp.status_code}: {put_resp.text[:200]}"
-                )
-                logger.error(
-                    "Failed to register corehub webhook (attempt %d/%d): HTTP %d — response: %s",
-                    attempt, max_attempts, put_resp.status_code, put_resp.text[:300]
-                )
+            def _on_failure(attempt: int, max_attempts: int, reason: str) -> None:
+                self._webhook_errors[event.id] = reason
+                logger.error("Failed to register corehub webhook (attempt %d/%d): %s", attempt, max_attempts, reason)
 
             if await self._upsert_webhook_with_retry(new_webhook, corehub_url, _on_failure):
                 self._webhook_errors.pop(event.id, None)
@@ -1276,61 +1290,6 @@ class ChainExecutionService:
             self._webhook_errors[event.id] = str(exc)
             logger.exception("Exception registering corehub webhook: %s", exc)
             return None
-
-    async def _delete_corehub_webhook(self, webhook_config_id: str) -> None:
-        """Remove the one-shot webhook from the corehub by rebuilding the list without it.
-
-        Retried up to 3 times with exponential backoff to handle transient
-        failures.  The GET-then-PUT cycle is protected by
-        ``_webhook_list_lock`` to prevent concurrent mutations.
-        """
-        max_attempts = 3
-        for attempt in range(1, max_attempts + 1):
-            try:
-                corehub_url = _get_corehub_base()
-                if not corehub_url:
-                    return
-
-                config_endpoint = f"{corehub_url}/global-config/webhooks"
-                auth_headers = _get_corehub_auth_headers()
-                ssl_verify = _get_corehub_ssl_verify()
-
-                async with self._get_webhook_list_lock():
-                    get_resp = await _get_webhook_list(config_endpoint, auth_headers, ssl_verify)
-                    if get_resp.status_code != 200:
-                        logger.warning(
-                            "Cannot fetch webhook list for deletion (attempt %d/%d): HTTP %d",
-                            attempt, max_attempts, get_resp.status_code,
-                        )
-                        if attempt < max_attempts:
-                            await asyncio.sleep(0.5 * attempt)
-                        continue
-
-                    existing = _json_list(get_resp) or []
-                    updated = [w for w in existing if w.get("id") != webhook_config_id]
-                    put_resp = await _put_webhook_list(config_endpoint, updated, auth_headers, ssl_verify)
-                    if put_resp.status_code in _WEBHOOK_PUT_OK:
-                        logger.info("Deleted corehub webhook %s", webhook_config_id)
-                        return
-
-                    logger.warning(
-                        "Failed to delete corehub webhook %s (attempt %d/%d): HTTP %d",
-                        webhook_config_id, attempt, max_attempts, put_resp.status_code,
-                    )
-
-            except Exception as exc:
-                logger.warning(
-                    "Exception deleting corehub webhook %s (attempt %d/%d): %s",
-                    webhook_config_id, attempt, max_attempts, exc,
-                )
-
-            if attempt < max_attempts:
-                await asyncio.sleep(0.5 * attempt)
-
-        logger.error(
-            "Could not delete corehub webhook %s after %d attempts — it may need manual cleanup",
-            webhook_config_id, max_attempts,
-        )
 
     @staticmethod
     def _stored_webhooks() -> tuple:
@@ -1374,12 +1333,9 @@ class ChainExecutionService:
 
             async with chain_execution_service._get_webhook_list_lock():
                 get_resp = await _get_webhook_list(config_endpoint, auth_headers, ssl_verify)
-                if get_resp.status_code != 200:
-                    logger.warning("Cannot fetch webhook list for cleanup: HTTP %d", get_resp.status_code)
-                    return 0
-
-                existing = _json_list(get_resp)
+                existing = _json_list(get_resp) if get_resp.status_code == 200 else None
                 if existing is None:
+                    logger.warning("Cannot read the webhook list for cleanup: HTTP %d", get_resp.status_code)
                     return 0
 
                 # Read after the list, so that an edit made while Core Hub answered is not undone.
