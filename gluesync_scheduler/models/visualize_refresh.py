@@ -12,6 +12,8 @@ from typing import Any, Callable, Dict, Optional
 
 from urllib3.util.retry import Retry
 
+from gluesync_scheduler.core.job_changes import job_changes
+
 logger = logging.getLogger(__name__)
 
 VISUALIZE_REFRESH_TASK = "visualize.refresh"
@@ -185,18 +187,19 @@ def disable_visualize_schedule(schedule_id) -> bool:
 
     db = next(get_db())
     try:
-        job = db.query(ScheduledJob).filter(ScheduledJob.id == int(schedule_id)).first()
-        if job is None:
-            logger.info("No schedule %s to disable", schedule_id)
-            return False
-        job.enabled = False
-        if not job.command:
-            job.command = "disabled"
-        db.commit()
-        try:
-            scheduler_service.remove_job(job.id)
-        except Exception:
-            logger.exception("Failed to remove schedule %s from the scheduler", schedule_id)
+        with job_changes:
+            job = db.query(ScheduledJob).filter(ScheduledJob.id == int(schedule_id)).first()
+            if job is None:
+                logger.info("No schedule %s to disable", schedule_id)
+                return False
+            job.enabled = False
+            if not job.command:
+                job.command = "disabled"
+            db.commit()
+            try:
+                scheduler_service.remove_job(job.id)
+            except Exception:
+                logger.exception("Failed to remove schedule %s from the scheduler", schedule_id)
         logger.info("Disabled visualize refresh schedule %s", schedule_id)
         return True
     finally:

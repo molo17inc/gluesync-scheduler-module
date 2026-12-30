@@ -68,6 +68,7 @@ from gluesync_scheduler.models.schemas import JobCreate, JobUpdate, Job, Schedul
 from gluesync_scheduler.services.scheduler_service import scheduler_service
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
 from gluesync_scheduler.core import run_context
+from gluesync_scheduler.core.job_changes import job_changes
 from gluesync_scheduler.core.stop_signal import RunLeftToNextStart, is_stopping
 from gluesync_scheduler.services import run_events
 from gluesync_scheduler.core.timezone_utils import firing_timezone_name, get_env_timezone, get_zone, next_cron_fire
@@ -1121,6 +1122,10 @@ class JobService:
         Raises:
             HTTPException: If job not found or error updating
         """
+        with job_changes:
+            return self._set_enabled(job_id, enabled)
+
+    def _set_enabled(self, job_id: int, enabled: bool) -> Job:
         job = self.db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
         if not job:
             raise HTTPException(
@@ -1772,12 +1777,13 @@ class JobService:
             from gluesync_scheduler.services.chain_execution_service import chain_execution_service
             chain_execution_service.sync_delete_webhooks_for_job(db_job.id)
 
-            # Delete the scheduled job first
-            self.scheduler_service.remove_job(db_job.id)
-            
-            # Then delete from database (chained events cascade-delete via FK)
-            self.db.delete(db_job)
-            self.db.commit()
+            with job_changes:
+                # Delete the scheduled job first
+                self.scheduler_service.remove_job(db_job.id)
+
+                # Then delete from database (chained events cascade-delete via FK)
+                self.db.delete(db_job)
+                self.db.commit()
         except Exception as e:
             self.db.rollback()
             logger.error(f"Error deleting job: {str(e)}")

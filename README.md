@@ -1041,7 +1041,8 @@ started wait for the next start, which replays them within the same
 limits.
 
 A missed run is not replayed once its job is disabled, deleted or given a
-new schedule or time zone, even while Chronos is replaying the others.
+new schedule or time zone, even while Chronos is loading its jobs or
+replaying the others.
 Saving a job with the schedule it already has keeps its missed run. A job
 that is enabled again starts from that moment: the times that passed
 while it was disabled are not replayed.

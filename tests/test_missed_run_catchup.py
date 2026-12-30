@@ -47,6 +47,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from gluesync_scheduler.core import app as app_module
 from gluesync_scheduler.core.timezone_utils import get_zone
 from gluesync_scheduler.db import database
+from gluesync_scheduler.models import visualize_refresh
 from gluesync_scheduler.models.models import Base, ScheduledJob, TaskType
 from gluesync_scheduler.models.schemas import JobCreate, JobUpdate
 from gluesync_scheduler.services import job_service
@@ -797,33 +798,6 @@ async def test_a_new_schedule_drops_the_waiting_replay(chronos, monkeypatch, cha
     assert [run.job_id for run in chronos.start()] == ([job_id] if kept else [])
 
 
-@pytest.mark.parametrize("change", ["disabled", "rescheduled", "deleted"])
-async def test_job_changed_during_the_job_load_is_not_replayed(chronos, monkeypatch, change):
-    """The API answers during the load: the user changes the second job while the first is scheduled."""
-    first_id = chronos.add_job("first", minutes_ago(10))
-    second_id = chronos.add_job("second", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
-    scheduler = app_module.scheduler_service
-    create_job = scheduler.create_job
-
-    def create_then_change(job):
-        if job.id == first_id:
-            with chronos.session_factory() as db:
-                service = job_service.JobService(db)
-                if change == "disabled":
-                    service.toggle_job_status(second_id, False)
-                elif change == "rescheduled":
-                    service.update_job(second_id, JobUpdate(cron_expression="0 0 1 1 *"))
-                else:
-                    service.delete_job(second_id)
-        return create_job(job)
-
-    monkeypatch.setattr(scheduler, "create_job", create_then_change)
-    assert [run.job_id for run in chronos.start()] == [first_id]
-    if change != "deleted":
-        assert chronos.job(second_id).missed_run_at is None
-    assert (scheduler.scheduler.get_job(f"job_{second_id}") is not None) == (change == "rescheduled")
-
-
 @pytest.mark.parametrize("change, runs", [
     ("exit by hand", ["first", "exit"]),
     ("exit on schedule", ["first", "exit"]),
@@ -1129,8 +1103,8 @@ async def test_a_job_deleted_while_it_is_loaded_does_not_stop_the_load(chronos, 
     service = chronos.module.SchedulerService.get_instance()
     create_job = service.create_job
 
-    def create_and_delete(job):
-        scheduler_job_id = create_job(job)
+    def create_and_delete(job, **kwargs):
+        scheduler_job_id = create_job(job, **kwargs)
         if job.id == deleted_id:
             with chronos.session_factory() as db:
                 db.query(ScheduledJob).filter(ScheduledJob.id == deleted_id).delete()
@@ -1174,6 +1148,190 @@ async def test_a_job_enabled_again_during_the_catchup_is_not_replayed(chronos):
     await catchup
 
     assert chronos.runs == ["enter", "last"], "a skipped replay does not stop the others"
+
+
+# ---------------------------------------------------------------------------
+# A job edited while the job load is running: the API answers from worker threads
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def scheduler(module, chronos, monkeypatch):
+    """The scheduler service, shared by the job load and what edits a job."""
+    service = module.SchedulerService.get_instance()
+    monkeypatch.setattr(job_service, "scheduler_service", service)
+    monkeypatch.setattr(sys.modules["gluesync_scheduler.services.scheduler_service"], "scheduler_service", service)
+    return service
+
+
+def call_once(monkeypatch, scheduler, method, job_id, before=lambda: None, after=lambda: None):
+    """Call before and after around the first call of this scheduler method for the job."""
+    original = getattr(scheduler, method)
+
+    def patched(job, **kwargs):
+        if getattr(job, "id", job) != job_id:
+            return original(job, **kwargs)
+        monkeypatch.setattr(scheduler, method, original)
+        before()
+        result = original(job, **kwargs)
+        after()
+        return result
+
+    monkeypatch.setattr(scheduler, method, patched)
+
+
+def is_scheduled(scheduler, job_id):
+    return scheduler.scheduler.get_job(f"job_{job_id}") is not None
+
+
+@pytest.mark.parametrize("change, scheduled, replayed", [
+    ("disable", False, False),
+    ("delete", False, False),
+    ("disable and enable", True, False),
+    ("reschedule", True, False),
+    ("rename", True, True),
+])
+async def test_a_job_edited_before_its_turn_in_the_job_load(
+        chronos, scheduler, monkeypatch, change, scheduled, replayed):
+    first_id = chronos.add_job("first", minutes_ago(10))
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    last_id = chronos.add_job("last", minutes_ago(4))
+    call_once(monkeypatch, scheduler, "create_job", first_id, before=lambda: edit(chronos, job_id, change))
+
+    plan = chronos.start()
+
+    assert [run.job_id for run in plan] == ([first_id, job_id, last_id] if replayed else [first_id, last_id])
+    assert is_scheduled(scheduler, job_id) == scheduled
+    assert is_scheduled(scheduler, last_id)
+    job = chronos.job(job_id)
+    assert (job is None) == (change == "delete")
+    if job is not None:
+        assert job.missed_run_at == (fire.replace(tzinfo=None) if replayed else None)
+
+
+async def test_a_fire_due_during_the_job_load_is_replayed(chronos, scheduler, monkeypatch):
+    fire = minutes_ago(5)
+    first_id = chronos.add_job("first", fire + timedelta(days=1))
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    clock = [fire - timedelta(seconds=1)]
+    monkeypatch.setattr(app_module, "datetime", SimpleNamespace(now=lambda tz: clock[0]))
+    call_once(monkeypatch, scheduler, "create_job", first_id,
+              after=lambda: clock.append(clock.pop() + timedelta(seconds=2)))
+
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
+
+
+@pytest.mark.parametrize("plan_time, missed", [(timedelta(milliseconds=-1), False), (timedelta(0), True)])
+async def test_a_fire_due_at_the_turn_of_its_job_runs_once(chronos, scheduler, monkeypatch, plan_time, missed):
+    """By the clock of the scheduler the fire has passed: it is either replayed or still scheduled."""
+    fire = minutes_ago(5)
+    job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
+    monkeypatch.setattr(app_module, "datetime", SimpleNamespace(now=lambda tz: fire + plan_time))
+
+    assert [run.fire_time for run in chronos.start()] == ([fire] if missed else [])
+    next_run = fire + timedelta(days=1) if missed else fire
+    assert scheduler.next_fire_time(job_id) == next_run
+    assert chronos.job(job_id).next_run == next_run.replace(tzinfo=None)
+
+
+async def test_the_job_load_reports_a_miss_that_is_too_old_to_replay(chronos, monkeypatch):
+    from gluesync_scheduler.services import run_events
+    reporter = MagicMock()
+    monkeypatch.setattr(run_events, "reporter", reporter)
+    job_id = chronos.add_job("old", minutes_ago(120))
+    chronos.add_job("recent", minutes_ago(5))
+
+    assert [run.job_name for run in chronos.start()] == ["recent"]
+
+    (event,), _ = reporter.report.call_args
+    assert reporter.report.call_count == 1
+    assert (event["event"], event["run"]["scheduleId"], event["catchUp"]) == ("missed", str(job_id), False)
+
+
+async def test_the_job_load_orders_the_replays_by_fire_time(chronos):
+    chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    chronos.add_job("enter", minutes_ago(10))
+    await chronos.replay(chronos.start())
+    assert chronos.runs == ["enter", "exit"]
+
+
+def end_job(chronos, scheduler, job_id, change):
+    """Everything that disables or deletes a job from a thread."""
+    if change == "visualization gone":
+        visualize_refresh.disable_visualize_schedule(job_id)
+    elif change == "FIRE_ONCE":
+        scheduler._execute_job(job_id, "exit")
+    else:
+        edit(chronos, job_id, change)
+
+
+class ReportingLock:
+    """job_changes, telling when a thread has to wait for it."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.waited_for = threading.Event()
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.waited_for.set()
+            self.lock.acquire()
+
+    def __exit__(self, *_exc):
+        self.lock.release()
+
+
+@pytest.fixture
+def in_the_meantime(module, monkeypatch):
+    """Start work in a thread, and go on once it ended or waits for the caller."""
+    lock = ReportingLock()
+    for user in (app_module, job_service, visualize_refresh, module):
+        monkeypatch.setattr(user, "job_changes", lock)
+    threads = []
+
+    def start(work):
+        def run():
+            try:
+                work()
+            finally:
+                lock.waited_for.set()
+
+        threads.append(threading.Thread(target=run))
+        threads[0].start()
+        assert lock.waited_for.wait(10)
+
+    start.end = lambda: threads[0].join(10)
+    return start
+
+
+@pytest.mark.parametrize("change", ["disable", "delete", "visualization gone", "FIRE_ONCE"])
+async def test_a_job_ended_while_it_is_loaded_is_not_left_scheduled(
+        chronos, scheduler, monkeypatch, in_the_meantime, change):
+    monkeypatch.setenv("FIRE_ONCE", str(change == "FIRE_ONCE"))
+    job_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    call_once(monkeypatch, scheduler, "create_job", job_id, before=lambda: in_the_meantime(
+        lambda: end_job(chronos, scheduler, job_id, change)))
+
+    chronos.start()
+    await asyncio.to_thread(in_the_meantime.end)
+
+    job = chronos.job(job_id)
+    assert job is None if change == "delete" else not job.enabled
+    assert not is_scheduled(scheduler, job_id)
+
+
+@pytest.mark.parametrize("change", ["disable", "delete"])
+async def test_a_job_loaded_while_it_is_ended_is_not_left_scheduled(
+        chronos, scheduler, monkeypatch, in_the_meantime, change):
+    job_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    call_once(monkeypatch, scheduler, "remove_job", job_id, after=lambda: in_the_meantime(chronos.start))
+
+    edit(chronos, job_id, change)
+    await asyncio.to_thread(in_the_meantime.end)
+
+    assert not is_scheduled(scheduler, job_id)
+    job = chronos.job(job_id)
+    assert job is None if change == "delete" else job.missed_run_at is None
 
 
 @pytest.fixture
