@@ -148,12 +148,19 @@ def test_the_first_webhook_is_added_to_an_empty_list(connect):
     assert hub.webhooks == [NEW]
 
 
-def test_a_platform_event_webhook_keeps_the_list_too(connect):
-    hub = CoreHub([CUSTOMER], *[UNREADABLE["an error"]] * 3)
+@pytest.mark.parametrize("failed_reads, registered, webhook_ids", [
+    (1, "chronos-platform-1", [CUSTOMER["id"], "chronos-platform-1"]),
+    (3, None, [CUSTOMER["id"]]),
+], ids=["read at the next attempt", "never read"])
+def test_a_platform_event_webhook_keeps_the_list_too(connect, caplog, failed_reads, registered, webhook_ids):
+    hub = CoreHub([CUSTOMER], *[UNREADABLE["an error"]] * failed_reads)
     service = connect(hub)
     with patch.object(chain_execution_service, "_flow_webhook_secret", return_value=SECRET):
-        assert asyncio.run(service._register_platform_event_webhook(1, "TABLE_TRUNCATED")) is None
-    assert hub.webhooks == [CUSTOMER]
+        assert asyncio.run(service._register_platform_event_webhook(1, "TABLE_TRUNCATED")) == registered
+    assert [webhook["id"] for webhook in hub.webhooks] == webhook_ids
+    assert (f"Failed to register platform event webhook (attempt {failed_reads}/3): "
+            "Core Hub's webhook list could not be read (HTTP 500)") in caplog.text
+    assert SECRET not in caplog.text
 
 
 @pytest.mark.parametrize("answer", UNREADABLE.values(), ids=UNREADABLE)
