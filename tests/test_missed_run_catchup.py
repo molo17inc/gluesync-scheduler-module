@@ -363,6 +363,56 @@ def test_a_job_run_counts_as_in_progress(module, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# What a scheduled run leaves behind
+# ---------------------------------------------------------------------------
+
+def run_with_result(chronos, monkeypatch, tmp_path, success, message):
+    """Run a job through the scheduler with this outcome; returns its id and what its two logs hold."""
+    monkeypatch.setenv("CRON_LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(job_service.JobService, "_execute_job_logic", lambda *args, **kwargs: (success, message, {}))
+    job_id = chronos.add_job("job", minutes_ago(10))
+    chronos.start()
+    chronos.module.SchedulerService.get_instance()._execute_job(job_id, "job")
+
+    def log(name):
+        path = tmp_path / name
+        return path.read_text() if path.exists() else ""
+    return job_id, log(f"job_{job_id}.log"), log(f"job_{job_id}.error.log")
+
+
+@pytest.mark.parametrize("fire_once", [False, True])
+async def test_successful_run_is_logged_and_fire_once_disables_the_job(chronos, monkeypatch, tmp_path, fire_once):
+    monkeypatch.setenv("FIRE_ONCE", str(fire_once))
+    job_id, log, error_log = run_with_result(chronos, monkeypatch, tmp_path, True, "done")
+    scheduler = chronos.module.SchedulerService.get_instance().scheduler
+    assert "Job execution succeeded" in log
+    assert "Message: done" in log
+    assert error_log == ""
+    assert chronos.job(job_id).enabled is not fire_once
+    assert (scheduler.get_job(f"job_{job_id}") is None) is fire_once
+    assert ("Job disabled due to FIRE_ONCE setting" in log) is fire_once
+
+
+@pytest.mark.parametrize("message", ["Failed to connect", "Core Hub answered HTTP 409"])
+async def test_failed_run_is_logged_and_does_not_raise(chronos, monkeypatch, tmp_path, message):
+    job_id, log, error_log = run_with_result(chronos, monkeypatch, tmp_path, False, message)
+    assert "Job execution failed" in log
+    assert f"Error in job {job_id}: {message}" in error_log
+    assert chronos.job(job_id).enabled
+
+
+@pytest.mark.parametrize("last_error_time", [None, timedelta(hours=2)])
+async def test_failure_without_a_recent_error_on_the_job_raises(chronos, monkeypatch, tmp_path, last_error_time):
+    monkeypatch.setenv("CRON_LOG_DIR", str(tmp_path))
+    when = last_error_time and datetime.now(UTC) - last_error_time
+    job_id = chronos.add_job("job", minutes_ago(10), last_error_message="old", last_run_error_time=when)
+    monkeypatch.setattr(job_service.JobService, "run_job", lambda *args, **kwargs: {"success": False, "message": "no"})
+    service = chronos.module.SchedulerService.get_instance()
+    with pytest.raises(RuntimeError, match=f"Error in job {job_id}: no"):
+        service._execute_job(job_id, "job")
+
+
+# ---------------------------------------------------------------------------
 # A stop during the catch-up: the replays that did not start wait for the next start
 # ---------------------------------------------------------------------------
 
