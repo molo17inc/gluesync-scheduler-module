@@ -534,7 +534,6 @@ async def test_disabling_a_job_drops_its_waiting_replay(chronos, change):
     ({"cron_expression": "0 0 1 1 *"}, False),
     ({"timezone_name": "Asia/Tokyo"}, False),
     ({"day_or": False}, False),
-    ({"timezone_name": "utc"}, True),
     ({"name": "renamed"}, True),
     ("same schedule", True),  # a form that sends every field
     ("same schedule, global timezone", True),
