@@ -11,6 +11,7 @@ Human-facing TriggerFlow fire URLs still use the concrete callback base
 
 import os
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -87,13 +88,11 @@ class ChronosWebhookUrlTemplateTests(unittest.TestCase):
             "gluesync_scheduler.services.chain_execution_service.requests.put",
             side_effect=fake_put,
         ):
-            webhook_id = asyncio.run(
-                service._register_corehub_webhook(event, TaskType.ENTITY_SNAPSHOT)
-            )
+            job = SimpleNamespace(task_type=TaskType.PIPELINE_EXIT_MAINTENANCE, pipeline_id="pipe-1")
+            asyncio.run(service._register_webhooks_batch([event], job))
 
-        self.assertEqual(webhook_id, "chronos-sync-3")
-        self.assertTrue(captured.get("json"))
         registered = captured["json"][-1]
+        self.assertEqual(registered["id"], "chronos-sync-3")
         self.assertEqual(
             registered["webhookUrl"],
             "{{chronos_address}}/api/webhooks/notify",

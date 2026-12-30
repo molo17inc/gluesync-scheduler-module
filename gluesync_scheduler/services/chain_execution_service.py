@@ -32,7 +32,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Collection, Dict, List, Optional, Set
 
 # Prefix used for all one-shot webhooks created by Chronos.
 _CHRONOS_WEBHOOK_PREFIX = "chronos-sync-"
@@ -306,74 +306,53 @@ def _run_coroutine_blocking(coro_factory, thread_error: str) -> None:
 
 
 def _task_type_to_webhook_events(task_type: TaskType) -> list:
-    """Map a TaskType to the WebhookEventType enum names that signal
-    completion of the operation.
+    """The WebhookEventType enum names (WebhookEventType.kt) that signal the end of a step; empty when none is needed.
 
-    The values must match the enum names in WebhookEventType.kt
-    (not the cloudEventType string).
+    Core Hub answers an exit from maintenance first and restarts the entities afterwards, which their status does not
+    show. The other steps are over when Core Hub answers, or when the status of their entities says so (_StepWatch).
     """
-    mapping = {
-        TaskType.ENTITY_START: ["ENTITY_CDC_STARTED"],
-        TaskType.ENTITY_STOP: ["ENTITY_CDC_STOPPED"],
-        TaskType.ENTITY_SNAPSHOT: ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
-        TaskType.ENTITY_REDO: ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
-        TaskType.PIPELINE_START: ["ENTITY_CDC_STARTED"],
-        TaskType.PIPELINE_STOP: ["ENTITY_CDC_STOPPED"],
-        TaskType.PIPELINE_SNAPSHOT: ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
-        TaskType.PIPELINE_REDO: ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"],
-        # Core Hub declares GROUP_* events but never raises them: see _GROUP_SNAPSHOT_TASK_TYPES.
-        TaskType.GROUP_START: [],
-        TaskType.GROUP_STOP: [],
-        TaskType.GROUP_SNAPSHOT: [],
-        TaskType.GROUP_REDO: [],
-        TaskType.PIPELINE_ENTER_MAINTENANCE: ["PIPELINE_ENTER_MAINTENANCE"],
-        TaskType.PIPELINE_EXIT_MAINTENANCE: ["PIPELINE_EXIT_MAINTENANCE"],
-        TaskType.QUERY_STUDIO: [],
-        TaskType.AI_AGENT_RUN: [],
-        # The validate route already blocks until the run is terminal, so the
-        # HTTP response is the completion signal (no Hub webhook needed).
-        TaskType.ENTITY_VALIDATE: [],
-        # The brain-reindex route blocks until CoreHub reports READY or FAILED.
-        TaskType.BRAIN_REINDEX: [],
-        TaskType.VISUALIZE_REFRESH: [],
-        # The corehub-backup route returns once Core Hub has answered.
-        TaskType.CORE_HUB_BACKUP: [],
-        # The audit routes return once Core Hub has answered: the HTTP answer
-        # is the completion signal, no webhook is awaited.
-        TaskType.PIPELINE_AUDIT_START: [],
-        TaskType.PIPELINE_AUDIT_STOP: [],
-        TaskType.PIPELINE_AUDIT_GROUP_START: [],
-        TaskType.PIPELINE_AUDIT_GROUP_STOP: [],
-        TaskType.PIPELINE_AUDIT_PURGE: [],
-    }
-    return mapping.get(task_type, ["ENTITY_SNAPSHOT_COMPLETED", "ENTITY_CDC_STARTED", "ENTITY_CDC_STOPPED"])
+    return ["PIPELINE_EXIT_MAINTENANCE"] if task_type == TaskType.PIPELINE_EXIT_MAINTENANCE else []
 
 
-# Group steps that can leave a snapshot running when Core Hub answers them. The entity status says when it is over;
-# the events cannot: they are one per entity, and Core Hub 2.3.3 sends the snapshot ones without the group. Core Hub
-# stores the status of every entity before it answers, so a snapshot that is still queued already shows as active.
-_GROUP_SNAPSHOT_TASK_TYPES = (TaskType.GROUP_START, TaskType.GROUP_SNAPSHOT, TaskType.GROUP_REDO)
-_GROUP_TASK_TYPES = (*_GROUP_SNAPSHOT_TASK_TYPES, TaskType.GROUP_STOP)
-_GROUP_POLL_SECONDS = 5.0
+_ONE_TIME_SNAPSHOT_TASK_TYPES = (TaskType.ENTITY_SNAPSHOT, TaskType.PIPELINE_SNAPSHOT, TaskType.GROUP_SNAPSHOT)
+# Steps that can leave a snapshot running when Core Hub answers them. The entity status says when it is over; the events
+# cannot: there is one per entity whose state changes, none when nothing changes, and the end of a snapshot is reported
+# before CDC runs. Core Hub stores the status of every entity before it answers, so a snapshot that is still queued
+# already shows as active.
+_WATCHED_TASK_TYPES = (
+    *_ONE_TIME_SNAPSHOT_TASK_TYPES,
+    TaskType.ENTITY_START, TaskType.PIPELINE_START, TaskType.GROUP_START,
+    TaskType.ENTITY_REDO, TaskType.PIPELINE_REDO, TaskType.GROUP_REDO,
+)
+# Steps that are over when Core Hub answers.
+_ANSWERED_TASK_TYPES = (
+    TaskType.ENTITY_STOP, TaskType.PIPELINE_STOP, TaskType.GROUP_STOP, TaskType.PIPELINE_ENTER_MAINTENANCE,
+)
+_GROUP_TASK_TYPES = (TaskType.GROUP_START, TaskType.GROUP_STOP, TaskType.GROUP_SNAPSHOT, TaskType.GROUP_REDO)
+_STATUS_POLL_SECONDS = 5.0
 # Between the end of a snapshot and CDC, Core Hub shows an entity as doing nothing, and a stop sent then stops nothing.
 # After a start or redo, an entity doing nothing for this long is taken for one that will not run CDC.
-_GROUP_IDLE_SECONDS = 60.0
+_IDLE_SECONDS = 60.0
 
 
 class PrecedingStepError(Exception):
     """The step before a sync event failed or did not end in time; the message says why."""
 
 
-class _GroupStepWatch:
-    """Reads from Core Hub whether a group step (a job or chained event) is over."""
+class _StepWatch:
+    """Reads from Core Hub whether a step (a job or chained event) on entities, groups or a pipeline is over."""
 
     def __init__(self, step):
         from gluesync_scheduler.core.play_pause import CoreHubClient
         self._client = CoreHubClient()
         self._step = step
-        self._entity_ids: Optional[Set[str]] = None
+        # Chronos sends the entity_ids of a pipeline step too. None: the whole pipeline, or groups not read yet.
+        self._by_group = step.task_type in _GROUP_TASK_TYPES
+        self._entity_ids: Optional[Set[str]] = None if self._by_group else set(_parse_json_list(step.entity_ids)) or None
         self._statuses: Optional[List[Dict[str, Any]]] = None
         self._snapshotted: Set[str] = set()
+        self._progress_unread = False
+        self._snapshot_only: Optional[Set[str]] = None
         self._idle_since: Optional[float] = None
 
     def is_over(self) -> bool:
@@ -382,14 +361,17 @@ class _GroupStepWatch:
         Core Hub retries a snapshot whose read fails, and shows it as active meanwhile.
         """
         pipeline_id = self._step.pipeline_id
-        if self._entity_ids is None:
+        if self._by_group and self._entity_ids is None:
             self._entity_ids = self._client.get_groups_entity_ids(pipeline_id, _parse_json_list(self._step.group_ids))
-        statuses = None if self._entity_ids is None else self._client.read_entity_statuses(pipeline_id)
+            if self._entity_ids is None:
+                return False
+        statuses = self._client.read_entity_statuses(pipeline_id)
         if statuses is None:
             return False
-        self._statuses = [s for s in statuses if s["entityId"] in self._entity_ids]
+        self._statuses = [s for s in statuses if self._entity_ids is None or s["entityId"] in self._entity_ids]
         snapshotting = {s["entityId"] for s in self._statuses if s.get("isMigrationActive")}
         self._snapshotted |= snapshotting
+        self._progress_unread = False
         if snapshotting:
             self._idle_since = None
             return False
@@ -403,16 +385,25 @@ class _GroupStepWatch:
         unfinished = self._client.get_unfinished_snapshots(self._step.pipeline_id, snapshotted)
         if unfinished:
             raise PrecedingStepError(f"the snapshot of {', '.join(unfinished)} stopped before its end")
-        return unfinished is not None
+        self._progress_unread = unfinished is None
+        return not self._progress_unread
+
+    def _idle(self) -> List[str]:
+        return [s["entityId"] for s in self._statuses
+                if not s.get("isSyncActive") and s["entityId"] not in (self._snapshot_only or ())]
 
     def _cdc_settled(self) -> bool:
-        idle = [s["entityId"] for s in self._statuses if not s.get("isSyncActive")]
-        if self._step.task_type == TaskType.GROUP_SNAPSHOT or not idle:
+        if self._step.task_type in _ONE_TIME_SNAPSHOT_TASK_TYPES or not self._idle():
+            return True
+        if self._snapshot_only is None:
+            self._snapshot_only = self._client.get_snapshot_only_entity_ids(self._step.pipeline_id)
+        idle = self._idle()
+        if not idle:
             return True
         now = time.monotonic()
         if self._idle_since is None:
             self._idle_since = now
-        if now - self._idle_since < _GROUP_IDLE_SECONDS:
+        if now - self._idle_since < _IDLE_SECONDS:
             return False
         logger.warning("Entities %s do not run CDC after %s", idle, self._step.task_type)
         return True
@@ -428,14 +419,55 @@ class _GroupStepWatch:
                 snapshotting.append(f"{status['entityId']} ({error})" if error else status["entityId"])
         if snapshotting:
             return f"still snapshotting {', '.join(snapshotting)}"
-        idle = [s["entityId"] for s in self._statuses if not s.get("isSyncActive")]
-        return f"{', '.join(idle)} not running CDC yet (an idle entity is waited for up to {_GROUP_IDLE_SECONDS:.0f} s)"
+        if self._progress_unread:
+            return "the progress of its snapshots could not be read"
+        return f"{', '.join(self._idle())} not running CDC yet (an idle entity is waited for up to {_IDLE_SECONDS:.0f} s)"
 
 
-def _follows_group_step(webhook: Dict[str, Any]) -> bool:
-    """Whether an older release registered this webhook for a sync event after a group step."""
-    return str(webhook.get("id", "")).startswith(_CHRONOS_WEBHOOK_PREFIX) and any(
-        str(event).startswith("GROUP_") for event in webhook.get("enabledEvents") or [])
+def _sync_events_with_preceding(events: list, job) -> list:
+    """(event, step before it) for each SYNC event of the chain of ``job``."""
+    by_position = {event.position: event for event in events}
+    return [
+        (event, by_position.get(event.position - 1, job))
+        for event in events if event.execution_mode == ExecutionMode.SYNC
+    ]
+
+
+def _completion_webhook(event, preceding) -> Optional[Dict[str, Any]]:
+    """The Core Hub webhook that tells ``event`` that the step before it is over; None when it needs none."""
+    enabled_events = _task_type_to_webhook_events(preceding.task_type)
+    if not enabled_events:
+        return None
+    correlation_key = str(event.id)
+    return {
+        "id": f"{_CHRONOS_WEBHOOK_PREFIX}{correlation_key}",
+        "name": f"chronos-event-{event.id}",
+        # CoreHub expands {{chronos_address}} to the connected Chronos module.
+        # Never use localhost here — that makes CoreHub POST to itself.
+        "webhookUrl": _corehub_chronos_webhook_url("/api/webhooks/notify"),
+        "enabled": True,
+        "enabledEvents": enabled_events,
+        # What the preceding step acts on, not the event: they can be on different pipelines.
+        "pipelineFilter": [preceding.pipeline_id] if preceding.pipeline_id else [],
+        "entityFilter": [],
+        "groupFilter": [],
+        "customHeaders": {
+            "X-Event-ID": correlation_key,
+            "EXT_MODULE": "chronos",
+        },
+        "skipTlsVerification": True,
+        "retryConfig": {
+            "maxRetries": 0,
+            "initialDelayMs": 0,
+            "backoffMultiplier": 1.0,
+            "maxDelayMs": 0,
+        },
+    }
+
+
+def _listens_for_the_same(webhook: Dict[str, Any], expected: Dict[str, Any]) -> bool:
+    return all((webhook.get(key) or []) == expected[key]
+               for key in ("enabledEvents", "pipelineFilter", "entityFilter", "groupFilter"))
 
 
 # ---------------------------------------------------------------------------
@@ -447,11 +479,11 @@ class ChainExecutionService:
 
     Async mode  → fire-and-forget; the next event starts immediately after
                   the previous one has been *triggered* (not waited on).
-    Sync mode   → wait for the preceding step's completion webhook callback
-                  from the corehub, then fire the event.  The webhook is
-                  persistent (registered at job create/update time) and listens
-                  for the **preceding** step's completion event(s).  After a
-                  group step the entity status is polled instead.
+    Sync mode   → wait for the end of the preceding step, then fire the event.
+                  Core Hub's answer ends a stop; after a start, snapshot or redo
+                  the entity status is polled.  Only an exit from maintenance is
+                  waited for with a webhook, persistent and registered at job
+                  create/update time.
     """
 
     # Class-level registry so the webhook router can signal a waiting coroutine.
@@ -471,6 +503,14 @@ class ChainExecutionService:
     # manual pipeline action that fires the same webhook outside the
     # scheduled window) are not consumed by the next chain run.
     _active_listeners: Set[str] = set()
+
+    # Why the webhook of an event could not be registered, by event ID.
+    _webhook_errors: Dict[int, str] = {}
+
+    # Jobs edited while their chain ran: the webhooks the run listens for are refreshed at its end. By job ID, the IDs of
+    # their events.
+    _refresh_after_run: Dict[int, Set[int]] = {}
+    _listeners_lock = threading.Lock()
 
     # Serializes all CoreHub webhook-list mutations (GET-then-PUT) to prevent
     # concurrent register/delete operations from overwriting each other.
@@ -500,33 +540,31 @@ class ChainExecutionService:
                 # Clean up any stale pre-arrival buffer from a previous run
                 self._pre_arrival.pop(key, None)
 
-        self._active_listeners.update(sync_event_keys)
+        with self._listeners_lock:
+            self._active_listeners.update(sync_event_keys)
         logger.info(
             "Active listening window opened for job %d: %d sync event(s) %s",
             job.id, len(sync_event_keys), sorted(sync_event_keys) if sync_event_keys else "[]",
         )
         return sync_event_keys
 
-    def _close_sync_listening_window(self, sync_event_keys: Set[str], job_id: int) -> None:
-        """Close the listening window and clear pre-arrival buffers for these keys."""
-        self._active_listeners.difference_update(sync_event_keys)
+    def _close_sync_listening_window(self, sync_event_keys: Set[str], job_id: int) -> Optional[Set[int]]:
+        """Close the listening window and clear pre-arrival buffers for these keys.
+
+        When the job was edited meanwhile, returns the IDs of the events whose webhooks were left as they were.
+        """
+        with self._listeners_lock:
+            self._active_listeners.difference_update(sync_event_keys)
+            edited_event_ids = self._refresh_after_run.pop(job_id, None)
         for key in sync_event_keys:
             self._pre_arrival.pop(key, None)
         logger.info("Active listening window closed for job %d", job_id)
+        return edited_event_ids
 
-    def _sync_event_failure_message(self, event: ChainedJobEvent, reason: Optional[str]) -> str:
-        if reason:
-            return f"Chained event pos={event.position} ({event.task_type}) did not run: {reason}"
-        webhook_detail = getattr(self, '_last_webhook_error', None)
-        if webhook_detail:
-            return (
-                f"Chained event pos={event.position} "
-                f"({event.task_type}) failed: {webhook_detail}"
-            )
-        return (
-            f"Chained event pos={event.position} "
-            f"({event.task_type}) failed or timed out"
-        )
+    @staticmethod
+    def _sync_event_failure_message(event: ChainedJobEvent, reason: Optional[str]) -> str:
+        outcome = f"did not run: {reason}" if reason else "failed"
+        return f"Chained event pos={event.position} ({event.task_type}) {outcome}"
 
     async def _run_chained_events(
         self, job: ScheduledJob, events: List[ChainedJobEvent], db: Session, errors: list
@@ -631,13 +669,16 @@ class ChainExecutionService:
             job.id, job.name, len(events)
         )
 
+        job_id = job.id
         sync_event_keys = self._open_sync_listening_window(events, job)
         errors: list[str] = []
 
         try:
             await self._run_chained_events(job, events, db, errors)
         finally:
-            self._close_sync_listening_window(sync_event_keys, job.id)
+            edited_event_ids = self._close_sync_listening_window(sync_event_keys, job_id)
+            if edited_event_ids is not None:
+                await self._refresh_webhooks_after_run(job_id, edited_event_ids)
 
         chain_success = len(errors) == 0
         chronos_metrics.record_chain_run(chain_success)
@@ -730,28 +771,63 @@ class ChainExecutionService:
         return sync_ok and not async_failures
 
     def sync_register_webhooks_for_events(
-        self, events: List[ChainedJobEvent], main_job_task_type: TaskType
+        self, events: List[ChainedJobEvent], job: ScheduledJob, skip: Collection[int] = ()
     ) -> None:
         """Sync wrapper to register persistent webhooks for SYNC chained events.
 
         Called from JobService.create_job / update_job (sync context).
-        ASYNC events are skipped (they don't use webhooks).
-        ``main_job_task_type`` is the parent job's task type — used to determine
-        which completion event the first SYNC event should listen for.
-        ``events`` is the full list of chained events (both SYNC and ASYNC)
-        so that the preceding step's task type can be resolved correctly even
-        when the preceding event is ASYNC.
+        ``events`` is the full list of chained events of ``job``, SYNC and ASYNC: the step
+        before a SYNC event can be ASYNC.  Those whose ID is in ``skip`` get no webhook.
         """
-        sync_events = [e for e in events if e.execution_mode == ExecutionMode.SYNC]
-        if not sync_events:
+        if not any(_completion_webhook(*pair) for pair in _sync_events_with_preceding(events, job)):
             return
         try:
             _run_coroutine_blocking(
-                lambda: self._register_webhooks_batch(events, main_job_task_type),
+                lambda: self._register_webhooks_batch(events, job, skip),
                 "Failed to register webhooks in thread",
             )
         except Exception as exc:
             logger.exception("Failed to register webhooks for events: %s", exc)
+
+    def sync_refresh_webhooks_for_events(
+        self, events: List[ChainedJobEvent], job: ScheduledJob, old_event_ids: Set[int]
+    ) -> None:
+        """Bring the webhooks of a chain in line with an edit: they depend on its events and on the task and pipeline of
+        its job. ``old_event_ids`` are the events it had before.
+
+        The webhooks a running chain listens for are left to its end.
+        """
+        with self._listeners_lock:
+            busy = {event_id for event_id in old_event_ids if str(event_id) in self._active_listeners}
+            if busy:
+                self._refresh_after_run.setdefault(job.id, set()).update(busy)
+        needed = {event.id for event, preceding in _sync_events_with_preceding(events, job)
+                  if _completion_webhook(event, preceding)}
+        self.sync_delete_webhooks_for_events(sorted(old_event_ids - needed - busy))
+        self.sync_register_webhooks_for_events(events, job, skip=busy)
+
+    async def _refresh_webhooks_after_run(self, job_id: int, old_event_ids: Set[int]) -> None:
+        def refresh():
+            from gluesync_scheduler.db.database import SessionLocal
+            db = SessionLocal()
+            try:
+                # SQLite gives the ID of a deleted event again: by now it can be the one of another job.
+                taken = db.query(ChainedJobEvent.id).filter(
+                    ChainedJobEvent.id.in_(old_event_ids), ChainedJobEvent.parent_job_id != job_id)
+                own_ids = old_event_ids - {event_id for (event_id,) in taken}
+                job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
+                if job:
+                    events = db.query(ChainedJobEvent).filter(ChainedJobEvent.parent_job_id == job_id).all()
+                    self.sync_refresh_webhooks_for_events(events, job, own_ids)
+                else:
+                    self.sync_delete_webhooks_for_events(sorted(own_ids))
+            finally:
+                db.close()
+
+        try:
+            await asyncio.to_thread(refresh)
+        except Exception as exc:
+            logger.exception("Failed to refresh the webhooks of job %d after its chain: %s", job_id, exc)
 
     def sync_delete_webhooks_for_events(self, event_ids: List[int]) -> None:
         """Sync wrapper to delete persistent webhooks for the given event IDs.
@@ -760,6 +836,8 @@ class ChainExecutionService:
         """
         if not event_ids:
             return
+        for event_id in event_ids:
+            self._webhook_errors.pop(event_id, None)
         webhook_ids = [f"{_CHRONOS_WEBHOOK_PREFIX}{eid}" for eid in event_ids]
         try:
             _run_coroutine_blocking(
@@ -930,36 +1008,13 @@ class ChainExecutionService:
         return False
 
     async def _register_webhooks_batch(
-        self, events: List[ChainedJobEvent], main_job_task_type: TaskType
+        self, events: List[ChainedJobEvent], job: ScheduledJob, skip: Collection[int] = ()
     ) -> None:
-        """Register persistent webhooks for multiple events sequentially.
-
-        For each SYNC event, the webhook listens for the **preceding** step's
-        completion event(s) — that's the signal that tells Chronos to proceed.
-        ``events`` is the full list of chained events (both SYNC and ASYNC)
-        so the preceding step's task type can be resolved even when it is ASYNC.
-        """
-        # Build a lookup of ALL events by position to find preceding siblings.
-        # This must include ASYNC events so that a SYNC event whose preceding
-        # sibling is ASYNC resolves the correct task type instead of falling
-        # back to the parent job's task type.
-        all_events_by_pos = {e.position: e for e in events}
-        sync_events = [e for e in events if e.execution_mode == ExecutionMode.SYNC]
-        for event in sync_events:
-            if event.position == 0:
-                preceding_task_type = main_job_task_type
-            else:
-                prev = all_events_by_pos.get(event.position - 1)
-                preceding_task_type = prev.task_type if prev else main_job_task_type
-            if not _task_type_to_webhook_events(preceding_task_type):
-                logger.info(
-                    "Skipping webhook registration for event %d — preceding task %s has no Hub completion webhook",
-                    event.id, preceding_task_type,
-                )
-                continue
-            webhook_id = await self._register_corehub_webhook(event, preceding_task_type)
-            if not webhook_id:
-                detail = getattr(self, '_last_webhook_error', 'unknown error')
+        """Register the webhook of each SYNC event of ``job`` whose preceding step needs one."""
+        for event, preceding in _sync_events_with_preceding(events, job):
+            webhook = None if event.id in skip else _completion_webhook(event, preceding)
+            if webhook and not await self._register_corehub_webhook(event, webhook):
+                detail = self._webhook_errors.get(event.id, 'unknown error')
                 logger.error(
                     "Could not register persistent webhook for event %d: %s",
                     event.id, detail,
@@ -1101,60 +1156,67 @@ class ChainExecutionService:
             return False
 
     @staticmethod
-    async def _wait_for_group_step(step, deadline: float) -> None:
-        """Wait until the snapshots of the groups of ``step`` are over and CDC runs; TimeoutError at ``deadline``."""
+    async def _wait_for_entities(step, deadline: float) -> None:
+        """Wait until the snapshots of ``step`` are over and CDC runs; TimeoutError at most one poll interval after ``deadline``."""
         from gluesync_scheduler.core.play_pause import CoreHubRejected
-        watch = _GroupStepWatch(step)
+        watch = _StepWatch(step)
         try:
-            while not await asyncio.to_thread(watch.is_over):
+            while True:
+                # One poll can be several reads with retries. The last one starts at the deadline, so it gets an interval.
+                poll_seconds = max(_STATUS_POLL_SECONDS, deadline - time.monotonic())
+                try:
+                    over = await asyncio.wait_for(asyncio.to_thread(watch.is_over), poll_seconds)
+                except TimeoutError as exc:
+                    # Its thread goes on and changes the watch, so what the watch saw is not told.
+                    raise TimeoutError("Core Hub did not answer in time about its entities") from exc
+                if over:
+                    return
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(watch.describe())
-                await asyncio.sleep(min(_GROUP_POLL_SECONDS, remaining))
+                await asyncio.sleep(min(_STATUS_POLL_SECONDS, remaining))
         except CoreHubRejected as exc:
-            raise PrecedingStepError(f"the end of the group step before it cannot be read ({exc})") from exc
+            raise PrecedingStepError(f"the end of the step before it cannot be read ({exc})") from exc
+        except (KeyError, TypeError, AttributeError) as exc:
+            logger.exception("Unexpected answer of Core Hub about pipeline %s", step.pipeline_id)
+            raise PrecedingStepError(f"Core Hub's answer about the step before it was not understood ({exc!r})") from exc
 
-    async def _wait_for_preceding_group_step(
-        self, preceding, sent: Optional["asyncio.Task"], timeout_seconds: int
-    ) -> None:
-        """Wait at most ``timeout_seconds`` for ``preceding`` to be sent and over; raises PrecedingStepError otherwise."""
-        deadline = time.monotonic() + timeout_seconds
-        logger.info("Waiting up to %d s for the end of %s on groups %s",
-                    timeout_seconds, preceding.task_type, preceding.group_ids)
-        try:
-            if sent is not None:
-                # Not sent yet, the step would be judged by the status of the entities before it.
-                done, _ = await asyncio.wait({sent}, timeout=timeout_seconds)
-                if not done:
-                    raise TimeoutError("Core Hub has not answered it")
-                if sent.exception() is not None or not sent.result():
-                    raise PrecedingStepError("the group step before it failed")
-            if preceding.task_type in _GROUP_SNAPSHOT_TASK_TYPES:
-                await self._wait_for_group_step(preceding, deadline)
-            logger.info("%s on groups %s is over", preceding.task_type, preceding.group_ids)
-        except TimeoutError as exc:
-            chronos_metrics.record_chain_sync_wait_timeout()
-            raise PrecedingStepError(f"the group step before it did not end within {timeout_seconds} s: {exc}") from exc
+    @staticmethod
+    async def _wait_until_sent(sent: "asyncio.Task", timeout_seconds: int) -> None:
+        """Wait for Core Hub's answer to an ASYNC step: before it, the entities still show what they did before the step."""
+        done, _ = await asyncio.wait({sent}, timeout=timeout_seconds)
+        if not done:
+            raise TimeoutError("Core Hub has not answered it")
+        if sent.exception() is not None or not sent.result():
+            raise PrecedingStepError("the step before it failed")
 
     async def _wait_for_preceding_step(
         self, event: ChainedJobEvent, preceding, sent: Optional["asyncio.Task"]
-    ) -> bool:
-        """Wait for the end of ``preceding``; False, or PrecedingStepError, when the event must not run."""
-        timeout = event.webhook_timeout_seconds if event.webhook_timeout_seconds else 3600
-        if preceding.task_type in _GROUP_TASK_TYPES:
-            await self._wait_for_preceding_group_step(preceding, sent, timeout)
-            return True
-        if not _task_type_to_webhook_events(preceding.task_type):
-            logger.info(
-                "Skipping webhook wait for event %d — preceding task %s completes via HTTP",
-                event.id, preceding.task_type,
-            )
-            return True
-        completed = await self._wait_for_webhook(str(event.id), timeout_seconds=timeout)
-        if not completed:
+    ) -> None:
+        """Wait for the end of ``preceding``; raises PrecedingStepError when the event must not run."""
+        needs_webhook = bool(_task_type_to_webhook_events(preceding.task_type))
+        if not needs_webhook and preceding.task_type not in (*_WATCHED_TASK_TYPES, *_ANSWERED_TASK_TYPES):
+            logger.info("Event %d does not wait: %s completes via HTTP", event.id, preceding.task_type)
+            return
+        timeout = event.webhook_timeout_seconds or 3600
+        deadline = time.monotonic() + timeout
+        logger.info("Event %d waits up to %d s for the end of %s on pipeline %s",
+                    event.id, timeout, preceding.task_type, preceding.pipeline_id)
+        try:
+            if sent is not None:
+                await self._wait_until_sent(sent, timeout)
+            if preceding.task_type in _WATCHED_TASK_TYPES:
+                await self._wait_for_entities(preceding, deadline)
+            elif needs_webhook and not await self._wait_for_webhook(
+                str(event.id), timeout_seconds=max(0, deadline - time.monotonic())
+            ):
+                error = self._webhook_errors.get(event.id)
+                raise TimeoutError("Core Hub did not report the end of the maintenance"
+                                   + (f"; its webhook was not registered: {error}" if error else ""))
+        except TimeoutError as exc:
             chronos_metrics.record_chain_sync_wait_timeout()
-            logger.warning("Timed out waiting for the end of the preceding step for sync event %d", event.id)
-        return completed
+            raise PrecedingStepError(f"the step before it did not end within {timeout} s: {exc}") from exc
+        logger.info("%s on pipeline %s is over", preceding.task_type, preceding.pipeline_id)
 
     async def _execute_sync_event(
         self, event: ChainedJobEvent, db: Session, preceding, sent: Optional["asyncio.Task"] = None
@@ -1166,8 +1228,7 @@ class ChainExecutionService:
         """
         correlation_key = str(event.id)
         try:
-            if not await self._wait_for_preceding_step(event, preceding, sent):
-                return False
+            await self._wait_for_preceding_step(event, preceding, sent)
 
             # Preceding step completed — now fire the actual task
             ok = await self._execute_chained_event(event, db)
@@ -1180,65 +1241,25 @@ class ChainExecutionService:
             self._pre_arrival.pop(correlation_key, None)
 
     async def _register_corehub_webhook(
-        self, event: ChainedJobEvent, preceding_task_type: TaskType
+        self, event: ChainedJobEvent, new_webhook: Dict[str, Any]
     ) -> Optional[str]:
         """Register a persistent webhook configuration in the corehub.
 
         The webhook is keyed by the chained event's database ID and stays
         in CoreHub until the event is deleted or updated.
-        ``preceding_task_type`` determines which completion event(s) the webhook
-        listens for — this is the **preceding** step's task type, so the
-        callback signals that the preceding step is done and this event
-        can proceed.
         Returns the webhook id on success, or None on failure.
         """
         try:
             corehub_url = _get_corehub_base()
             if not corehub_url:
-                self._last_webhook_error = "CoreHub URL unknown"
+                self._webhook_errors[event.id] = "CoreHub URL unknown"
                 logger.error("Cannot register webhook — corehub URL unknown")
                 return None
 
-            # CoreHub expands {{chronos_address}} to the connected Chronos module.
-            # Never use localhost here — that makes CoreHub POST to itself.
-            callback_url = _corehub_chronos_webhook_url("/api/webhooks/notify")
-            correlation_key = str(event.id)
-            webhook_id = f"{_CHRONOS_WEBHOOK_PREFIX}{correlation_key}"
-
-            # Map the **preceding** step's task type to the webhook event(s)
-            # that signal its completion.  This is what tells Chronos that
-            # the preceding step is done and this event can fire.
-            enabled_events = _task_type_to_webhook_events(preceding_task_type)
-
-            # Build filters so the webhook only fires for the specific
-            # pipeline / entity / group being targeted.
-            entity_ids = _parse_json_list(event.entity_ids)
-            group_ids = _parse_json_list(event.group_ids)
-
-            new_webhook = {
-                "id": webhook_id,
-                "name": f"chronos-event-{event.id}",
-                "webhookUrl": callback_url,
-                "enabled": True,
-                "enabledEvents": enabled_events,
-                "pipelineFilter": [event.pipeline_id] if event.pipeline_id else [],
-                "entityFilter": entity_ids if entity_ids else [],
-                "groupFilter": group_ids if group_ids else [],
-                "customHeaders": {
-                    "X-Event-ID": correlation_key,
-                    "EXT_MODULE": "chronos",
-                },
-                "skipTlsVerification": True,
-                "retryConfig": {
-                    "maxRetries": 0,
-                    "initialDelayMs": 0,
-                    "backoffMultiplier": 1.0,
-                    "maxDelayMs": 0,
-                },
-            }
+            webhook_id = new_webhook["id"]
 
             def _on_failure(attempt: int, max_attempts: int, put_resp: requests.Response) -> None:
-                self._last_webhook_error = (
+                self._webhook_errors[event.id] = (
                     f"HTTP {put_resp.status_code}: {put_resp.text[:200]}"
                 )
                 logger.error(
@@ -1247,11 +1268,12 @@ class ChainExecutionService:
                 )
 
             if await self._upsert_webhook_with_retry(new_webhook, corehub_url, _on_failure):
+                self._webhook_errors.pop(event.id, None)
                 logger.info("Registered corehub webhook %s for event %d", webhook_id, event.id)
                 return webhook_id
             return None
         except Exception as exc:
-            self._last_webhook_error = str(exc)
+            self._webhook_errors[event.id] = str(exc)
             logger.exception("Exception registering corehub webhook: %s", exc)
             return None
 
@@ -1310,43 +1332,41 @@ class ChainExecutionService:
             webhook_config_id, max_attempts,
         )
 
+    @staticmethod
+    def _stored_webhooks() -> tuple:
+        """What the database asks for: the webhooks of the sync events, by ID, and the IDs of the platform event ones."""
+        from gluesync_scheduler.db.database import SessionLocal
+        from gluesync_scheduler.models.models import TriggerFlow
+        db = SessionLocal()
+        try:
+            chains: Dict[int, list] = {}
+            for event in db.query(ChainedJobEvent).all():
+                chains.setdefault(event.parent_job_id, []).append(event)
+            expected = {}
+            for job in db.query(ScheduledJob).filter(ScheduledJob.id.in_(list(chains))).all():
+                webhooks = [_completion_webhook(*pair) for pair in _sync_events_with_preceding(chains[job.id], job)]
+                expected.update({webhook["id"]: webhook for webhook in webhooks if webhook})
+            flows = db.query(TriggerFlow).filter(TriggerFlow.platform_event.isnot(None)).all()
+            return expected, {f"{_CHRONOS_PLATFORM_WEBHOOK_PREFIX}{f.id}" for f in flows}
+        finally:
+            db.close()
+
     @classmethod
     async def cleanup_stale_webhooks(cls) -> int:
-        """Remove orphaned ``chronos-sync-*`` webhooks from CoreHub.
+        """Bring the webhooks of Chronos in CoreHub in line with the database.
 
-        Called at startup.  Compares the webhooks in CoreHub against the
-        ChainedJobEvent table:
-          - Webhooks whose event ID no longer exists in DB are removed (orphans).
-          - Webhooks whose event still exists are left in place (persistent), but those an
-            older release registered after a group step: nothing waits for them any more.
-        Returns the number of orphaned webhooks removed.
+        Called at startup.  Removes those whose event or trigger flow no longer exists, and those an older
+        release registered for a sync event that waits for no webhook any more; replaces those that listen
+        for something else than the step before their event; adds those that are missing, because Core Hub was away
+        or Chronos stopped before it could register them.
+        Returns the number of webhooks removed, replaced or added.
         """
-        removed = 0
+        changed = 0
         try:
             corehub_url = _get_corehub_base()
             if not corehub_url:
                 logger.warning("Cannot cleanup stale webhooks — corehub URL unknown")
                 return 0
-
-            # Fetch all SYNC event IDs from the DB
-            from gluesync_scheduler.db.database import SessionLocal
-            from gluesync_scheduler.models.models import TriggerFlow
-            db = SessionLocal()
-            try:
-                valid_events = db.query(ChainedJobEvent).filter(
-                    ChainedJobEvent.execution_mode == ExecutionMode.SYNC
-                ).all()
-                valid_ids = {f"{_CHRONOS_WEBHOOK_PREFIX}{e.id}" for e in valid_events}
-
-                # Also collect valid platform event webhook IDs
-                valid_flows = db.query(TriggerFlow).filter(
-                    TriggerFlow.platform_event.isnot(None)
-                ).all()
-                valid_ids.update(
-                    {f"{_CHRONOS_PLATFORM_WEBHOOK_PREFIX}{f.id}" for f in valid_flows}
-                )
-            finally:
-                db.close()
 
             config_endpoint = f"{corehub_url}/global-config/webhooks"
             auth_headers = _get_corehub_auth_headers()
@@ -1362,33 +1382,46 @@ class ChainExecutionService:
                 if existing is None:
                     return 0
 
-                # Find chronos webhooks that are orphans (event/flow no longer in DB)
+                # Read after the list, so that an edit made while Core Hub answered is not undone.
+                expected, valid_platform_ids = cls._stored_webhooks()
+
+                # Find chronos webhooks that nothing waits for, or that listen for the wrong step
                 chronos_prefixes = (_CHRONOS_WEBHOOK_PREFIX, _CHRONOS_PLATFORM_WEBHOOK_PREFIX)
                 chronos_webhooks = [
                     w for w in existing
                     if str(w.get("id", "")).startswith(chronos_prefixes)
                 ]
-                orphans = [w for w in chronos_webhooks if w.get("id") not in valid_ids or _follows_group_step(w)]
+                orphans = [
+                    w for w in chronos_webhooks
+                    if w.get("id") not in valid_platform_ids
+                    and not (w.get("id") in expected and _listens_for_the_same(w, expected[w["id"]]))
+                ]
 
-                if not orphans:
-                    logger.info("No orphaned chronos webhooks found in corehub (%d valid)", len(chronos_webhooks))
+                known_ids = {w.get("id") for w in existing}
+                missing = [webhook for webhook_id, webhook in expected.items() if webhook_id not in known_ids]
+
+                if not orphans and not missing:
+                    logger.info("No stale chronos webhooks found in corehub (%d valid)", len(chronos_webhooks))
                     return 0
 
                 orphan_ids = {w.get("id") for w in orphans}
                 updated = [w for w in existing if w.get("id") not in orphan_ids]
+                updated += [expected[webhook_id] for webhook_id in orphan_ids if webhook_id in expected] + missing
                 put_resp = await _put_webhook_list(config_endpoint, updated, auth_headers, ssl_verify)
                 if put_resp.status_code in _WEBHOOK_PUT_OK:
-                    removed = len(orphans)
-                    logger.info("Cleaned up %d orphaned chronos webhook(s) from corehub", removed)
+                    changed = len(orphans) + len(missing)
+                    for webhook in expected.values():
+                        cls._webhook_errors.pop(int(webhook["customHeaders"]["X-Event-ID"]), None)
+                    logger.info("Removed, replaced or added %d chronos webhook(s) in corehub", changed)
                 else:
                     logger.error(
-                        "Failed to cleanup orphaned webhooks: HTTP %d — response: %s",
+                        "Failed to cleanup stale webhooks: HTTP %d — response: %s",
                         put_resp.status_code, put_resp.text[:300],
                     )
         except Exception as exc:
             logger.warning("Exception during stale webhook cleanup: %s", exc)
 
-        return removed
+        return changed
 
     async def _wait_for_webhook(self, correlation_key: str, timeout_seconds: int = 3600) -> bool:
         """Block until ``notify_webhook_received`` signals this key, or timeout.

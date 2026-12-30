@@ -301,7 +301,8 @@ const halt = e => {
 
 // Like Core Hub 2.3.3.5 (measured): one event per entity whose state changes and never a GROUP_* one, none for a redo
 // without snapshot, and the end of a snapshot is reported without the group. Between a snapshot and CDC the entity shows
-// as doing nothing and a stop does not reach it. `snapshotMs` and `resumeMs` are settable per entity.
+// as doing nothing and a stop does not reach it. An entity that is `snapshotOnly` never runs CDC. That, `snapshotMs` and
+// `resumeMs` are settable per entity.
 const syncCommand = (p, action, q, tag) => {
   const targets = selectEntities(p, q);
   if (!targets) return json(404, { message: q.get('entity') ? `Entity ${q.get('entity')} not found` : `Group ${q.get('groupId')} not found` });
@@ -334,21 +335,25 @@ const syncCommand = (p, action, q, tag) => {
       if (halt(e)) report('ENTITY_CDC_STOPPED', e);
     } else if (verb === 'redo') {
       if (e.active || e.migrating) return; // left as it is
-      if (withSnapshot) snapshot(e, true);
-      else e.active = true;
+      if (withSnapshot) snapshot(e, !e.snapshotOnly);
+      else e.active = !e.snapshotOnly;
     } else if (e.active || e.migrating) {
       // already running: Core Hub only warns
     } else if (verb === 'one-time-snapshot') {
       snapshot(e, false);
     } else if (withSnapshot) {
-      snapshot(e, true);
-    } else {
+      snapshot(e, !e.snapshotOnly);
+    } else if (!e.snapshotOnly) {
       e.active = true;
       report('ENTITY_CDC_STARTED', e);
     }
   });
   return json(200, { status: 'OK', message: `${action} accepted for ${targets.length} entit${targets.length === 1 ? 'y' : 'ies'}` });
 };
+
+// Core Hub answers an exit first, resumes the entities in the background and reports it at the end; an exit from a
+// pipeline that is not in maintenance does nothing and reports nothing.
+const EXIT_MAINTENANCE_MS = 3000;
 
 const maintenanceCommand = (p, action, tag) => {
   if (action === 'enter') {
@@ -368,8 +373,8 @@ const maintenanceCommand = (p, action, tag) => {
       e.active = p.prevActive?.[e.id] ?? true;
     });
     p.prevActive = null;
+    setTimeout(() => emit('PIPELINE_EXIT_MAINTENANCE', { pipelineId: p.id, tag }), EXIT_MAINTENANCE_MS);
   }
-  emit('PIPELINE_EXIT_MAINTENANCE', { pipelineId: p.id, tag });
   return json(200, { status: 'OK', message: `Pipeline ${p.id} left maintenance` });
 };
 
@@ -446,6 +451,10 @@ const coreHub = async (req, path, q, body, who) => {
     if (seg[2] === 'entities' && seg.length === 4 && m === 'GET') {
       const e = p.entities.find(x => x.id === seg[3]);
       return e ? json(200, entityJson(e)) : json(404, { message: `Entity ${seg[3]} not found` });
+    }
+    if (rest === 'entities-list' && m === 'GET') {
+      const sides = e => [{ role: 'Source', ...(e.snapshotOnly && { snapshotOnly: true }) }, { role: 'Target' }];
+      return json(200, p.entities.map(e => ({ ...entityJson(e).entity, agentEntities: sides(e) })));
     }
     if (rest === 'entities-status' && m === 'GET') return json(200, p.entities.map(statusJson));
     if (rest === 'config/groups' && m === 'GET') return json(200, p.groups);
