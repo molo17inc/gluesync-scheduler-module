@@ -198,6 +198,8 @@ class ScheduledJob(Base):
     timezone_name = Column(String, nullable=True)
     is_cron_expression = Column(Boolean, default=False, nullable=False)
     day_or = Column(Boolean, default=True, nullable=False, server_default=true())
+    # Fire time of a run missed while Chronos was down, until its replay has run (see plan_missed_runs)
+    missed_run_at = Column(UTCDateTime, nullable=True)
 
 
 class ExecutionMode(enum.Enum):

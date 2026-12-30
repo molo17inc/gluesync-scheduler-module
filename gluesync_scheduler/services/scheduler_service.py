@@ -39,6 +39,7 @@ from sqlalchemy.orm import Session
 from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.models.models import ScheduledJob, TaskType
 from gluesync_scheduler.core.runs_in_progress import track_run
+from gluesync_scheduler.core.stop_signal import is_stopping
 from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone
 
 logger = logging.getLogger(__name__)
@@ -211,6 +212,17 @@ class MissedRun(NamedTuple):
     job_name: str
 
 
+def _fire_to_replay(job: ScheduledJob, now: datetime) -> Optional[datetime]:
+    """
+    The latest fire time of the job that never ran: one that passed since the persisted next_run, or
+    missed_run_at, which an earlier start planned to replay and did not before it stopped. A last_run
+    after missed_run_at does not count: a run by hand or by the job runner leaves both.
+    """
+    missed = latest_missed_fire(_trigger_for_job(job)[0], job.next_run, job.last_run, now)
+    waiting = _as_utc(job.missed_run_at)
+    return max((fire for fire in (missed, waiting) if fire is not None), default=None)
+
+
 def plan_missed_runs(jobs: Iterable[ScheduledJob], now: Optional[datetime] = None,
                      skipped: Optional[List[MissedRun]] = None) -> List[MissedRun]:
     """
@@ -223,8 +235,7 @@ def plan_missed_runs(jobs: Iterable[ScheduledJob], now: Optional[datetime] = Non
     plan: List[MissedRun] = []
     for job in jobs:
         try:
-            trigger = _trigger_for_job(job)[0]
-            missed = latest_missed_fire(trigger, job.next_run, job.last_run, now)
+            missed = _fire_to_replay(job, now)
             if missed is None:
                 continue
             age = (now - missed).total_seconds()
@@ -402,22 +413,50 @@ class SchedulerService:
             raise RuntimeError(f"Error removing scheduled job: {str(e)}")
     
     async def run_missed(self, plan: List[MissedRun]) -> None:
-        """Replay the missed runs one after the other, oldest first; a failing run does not stop the rest."""
+        """
+        Replay the missed runs one after the other, oldest first; a failing run does not stop the rest.
+
+        A stop does: the runs not started keep their missed_run_at, and the next start replays them.
+        """
         loop = asyncio.get_running_loop()
         for run in plan:
             try:
-                logger.info(f"Replaying run of job {run.job_id} '{run.job_name}' missed at {run.fire_time.isoformat()}")
-                # _execute_job is blocking (APScheduler runs it in a thread), keep the loop free
-                chronos_metrics.record_missed_run_replayed()
-                # The replay is the run of the missed fire: reported missed (catch-up), then started
-                from gluesync_scheduler.core.run_context import run_with
-                from gluesync_scheduler.services.run_events import catch_up_placeholder
-                await loop.run_in_executor(
-                    None, run_with, catch_up_placeholder(run.job_id, run.fire_time),
-                    self._execute_job, run.job_id, run.job_name,
-                )
+                # _replay is blocking, keep the loop free
+                if not await loop.run_in_executor(None, self._replay, run):
+                    logger.info("Chronos is stopping: the missed runs not replayed yet are left to the next start")
+                    return
             except Exception as e:
                 logger.exception(f"Replay of missed run of job {run.job_id} '{run.job_name}' failed: {e}")
+
+    def _replay(self, run: MissedRun) -> bool:
+        """Replay one missed run; returns False, leaving it to the next start, when Chronos is stopping."""
+        # A run reaches Core Hub through the HTTP server of Chronos, which a stop closes first
+        if is_stopping():
+            return False
+        from gluesync_scheduler.core.run_context import run_with
+        from gluesync_scheduler.services.run_events import catch_up_placeholder
+
+        logger.info("Replaying run of job %s '%s' missed at %s", run.job_id, run.job_name, run.fire_time.isoformat())
+        chronos_metrics.record_missed_run_replayed()
+        try:
+            # The replay is the run of the missed fire: reported missed (catch-up), then started
+            run_with(catch_up_placeholder(run.job_id, run.fire_time),
+                     self._execute_job, run.job_id, run.job_name, run.fire_time)
+        finally:
+            # In this thread, which goes on when a stop cancels run_missed. A failed run counts too
+            self._forget_missed_run(run)
+        return True
+
+    def _forget_missed_run(self, run: MissedRun) -> None:
+        """Clear the missed_run_at of a run that was replayed, also when it raised before it was recorded."""
+        from gluesync_scheduler.db.database import SessionLocal  # opens the database, see dr_guard
+
+        try:
+            with SessionLocal() as db:
+                db.query(ScheduledJob).filter(ScheduledJob.id == run.job_id).update({"missed_run_at": None})
+                db.commit()
+        except Exception:
+            logger.exception("Could not clear the missed run of job %s", run.job_id)
 
     @staticmethod
     def _on_job_missed(event) -> None:
@@ -433,13 +472,14 @@ class SchedulerService:
         report_missed_fire(job_id, event.scheduled_run_time)
 
     @track_run()
-    def _execute_job(self, job_id: int, job_name: str) -> None:
+    def _execute_job(self, job_id: int, job_name: str, due: Optional[datetime] = None) -> None:
         """
         Execute a job
         
         Args:
             job_id: The ID of the job to execute
             job_name: The name of the job (for logging)
+            due: The fire time of a missed run that is replayed, None for a scheduled run
         """
         try:
             cron_log_dir = os.getenv('CRON_LOG_DIR', './logs')
@@ -454,105 +494,13 @@ class SchedulerService:
             # This avoids any potential recursion issues with JSON serialization
             logger.info(f"Executing scheduled job {job_id}: {job_name}")
             
-            # Import here to avoid circular imports
-            from gluesync_scheduler.db.database import get_db
-            from gluesync_scheduler.services.job_service import JobService
-            from gluesync_scheduler.models.models import ScheduledJob
+            from gluesync_scheduler.db.database import get_db  # opens the database, see dr_guard
             
             # Get a database connection
             db = next(get_db())
             
             try:
-                # Create job service and run the job directly
-                job_service = JobService(db)
-                result = job_service.run_job(job_id)
-
-                # Persist the next scheduled fire time so list views stay accurate
-                try:
-                    sched_job = self.scheduler.get_job(f"job_{job_id}")
-                    if sched_job and sched_job.next_run_time:
-                        job_row = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
-                        if job_row:
-                            job_row.next_run = sched_job.next_run_time
-                            db.commit()
-                except Exception as refresh_error:
-                    logger.warning(f"Failed to refresh next_run for job {job_id}: {refresh_error}")
-
-                # Extract values from the result dictionary
-                success = result.get('success', False)
-                message = result.get('message', 'Unknown result')
-                details = result  # Use the whole result dict as details
-                
-                # Log the results without serializing the entire response
-                with open(log_file, 'a') as f:
-                    f.write(f"[{datetime.now(timezone.utc)}] Job execution {'succeeded' if success else 'failed'}\n")
-                    f.write(f"Message: {message}\n")
-                    
-                    # Only log a limited set of details to avoid recursion issues
-                    if isinstance(details, dict):
-                        safe_details = {
-                            k: str(v)[:100] if not isinstance(v, (int, float, bool)) else v 
-                            for k, v in details.items()
-                        }
-                        f.write(f"Details: {safe_details}\n")
-                
-                # Log success or failure
-                if success:
-                    logger.info(f"Successfully executed job {job_id}: {message}")
-                    
-                    # If FIRE_ONCE is enabled, disable the job after successful execution
-                    fire_once = os.getenv('FIRE_ONCE', 'False').lower() in ('true', '1', 't')
-                    if fire_once:
-                        logger.info(f"FIRE_ONCE is enabled. Disabling job {job_id} after first execution")
-                        
-                        # Get the job from database
-                        job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
-                        if job:
-                            # Disable the job
-                            job.enabled = False
-                            job.updated_at = datetime.now(timezone.utc)
-                            db.commit()
-                            
-                            # Remove the job from the scheduler
-                            scheduler_job_id = f"job_{job_id}"
-                            if self.scheduler.get_job(scheduler_job_id):
-                                self.scheduler.remove_job(scheduler_job_id)
-                                logger.info(f"Removed job {scheduler_job_id} from scheduler due to FIRE_ONCE setting")
-                            
-                            # Log the disabling
-                            with open(log_file, 'a') as f:
-                                f.write(f"[{datetime.now(timezone.utc)}] Job disabled due to FIRE_ONCE setting\n")
-                else:
-                    error_message = f"Error in job {job_id}: {message}"
-                    with open(error_file, 'a') as f:
-                        f.write(f"[{datetime.now(timezone.utc)}] {error_message}\n")
-                    logger.error(error_message)
-                    
-                    # Check if we should fail silently or raise exception
-                    # If SDK connection issues, we should continue instead of crashing
-                    if "Failed to connect" in message or "WebSocket" in message or "SDK" in message:
-                        logger.warning(f"Job {job_id} failed due to connection issue - continuing scheduler operation")
-                        # Don't raise exception for connection issues, just log
-                    else:
-                        # For other errors, still propagate as exception so APScheduler marks job as failed
-                        # But limit how many times we retry before giving up
-                        job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
-                        if job and job.last_error_message:
-                            # Check if this is a recurring error
-                            if job.last_run_error_time:
-                                last_error_time = job.last_run_error_time
-                                if last_error_time.tzinfo is None:
-                                    last_error_time = last_error_time.replace(tzinfo=timezone.utc)
-
-                                current_time = datetime.now(timezone.utc)
-                                time_since_last_error = current_time - last_error_time
-                                if time_since_last_error < timedelta(hours=1):
-                                    # If errors are happening frequently, log but don't raise to prevent scheduler crash
-                                    logger.warning(f"Job {job_id} experiencing recurring errors - skipping exception raise to prevent scheduler crash")
-                                    return
-                        
-                        # Otherwise, raise the exception
-                        raise RuntimeError(error_message)
+                self._run_and_record(db, job_id, due, log_file, error_file)
             
             except Exception as e:
                 error_message = f"Exception occurred while executing job {job_id}: {str(e)}"
@@ -582,6 +530,75 @@ class SchedulerService:
             
             # Re-raise so APScheduler marks the job as failed
             raise
+
+    def _run_and_record(self, db: Session, job_id: int, due: Optional[datetime], log_file: str,
+                        error_file: str) -> None:
+        """Run the job and write its outcome to its logs."""
+        from gluesync_scheduler.services.job_service import JobService  # job_service imports this module
+
+        result = JobService(db).run_job(job_id, due=due)
+        self._store_next_run(db, job_id)
+
+        success = result.get('success', False)
+        message = result.get('message', 'Unknown result')
+        with open(log_file, 'a') as f:
+            f.write(f"[{datetime.now(timezone.utc)}] Job execution {'succeeded' if success else 'failed'}\n")
+            f.write(f"Message: {message}\n")
+            # Only a limited set of details, to avoid recursion issues
+            safe_details = {
+                k: v if isinstance(v, (int, float, bool)) else str(v)[:100] for k, v in result.items()
+            }
+            f.write(f"Details: {safe_details}\n")
+
+        if not success:
+            self._record_failure(db, job_id, message, error_file)
+            return
+        logger.info("Successfully executed job %s: %s", job_id, message)
+        if os.getenv('FIRE_ONCE', 'False').lower() in ('true', '1', 't'):
+            self._disable_after_first_run(db, job_id, log_file)
+
+    def _store_next_run(self, db: Session, job_id: int) -> None:
+        """Persist the next scheduled fire time, so that the list views stay accurate."""
+        try:
+            sched_job = self.scheduler.get_job(f"job_{job_id}")
+            if sched_job and sched_job.next_run_time:
+                job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
+                if job:
+                    job.next_run = sched_job.next_run_time
+                    db.commit()
+        except Exception:
+            logger.warning("Failed to refresh next_run for job %s", job_id, exc_info=True)
+
+    def _disable_after_first_run(self, db: Session, job_id: int, log_file: str) -> None:
+        """FIRE_ONCE: disable the job after its first successful execution."""
+        logger.info("FIRE_ONCE is enabled. Disabling job %s after first execution", job_id)
+        job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
+        if not job:
+            return
+        job.enabled = False
+        job.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        self.remove_job(job_id)
+        with open(log_file, 'a') as f:
+            f.write(f"[{datetime.now(timezone.utc)}] Job disabled due to FIRE_ONCE setting\n")
+
+    def _record_failure(self, db: Session, job_id: int, message: str, error_file: str) -> None:
+        """Log a failed run; raises, so that APScheduler marks it as failed, unless that would only repeat."""
+        error_message = f"Error in job {job_id}: {message}"
+        with open(error_file, 'a') as f:
+            f.write(f"[{datetime.now(timezone.utc)}] {error_message}\n")
+        logger.error(error_message)
+
+        if "Failed to connect" in message or "WebSocket" in message or "SDK" in message:
+            logger.warning("Job %s failed due to connection issue - continuing scheduler operation", job_id)
+            return
+        job = db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
+        last_error_time = _as_utc(job.last_run_error_time) if job and job.last_error_message else None
+        if last_error_time and datetime.now(timezone.utc) - last_error_time < timedelta(hours=1):
+            logger.warning("Job %s experiencing recurring errors - skipping exception raise to prevent "
+                           "scheduler crash", job_id)
+            return
+        raise RuntimeError(error_message)
 
 # Create a global instance for easy import
 scheduler_service = SchedulerService.get_instance()
