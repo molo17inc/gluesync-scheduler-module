@@ -16,12 +16,12 @@ A Chronos release is not finished until its changelog is in the docs. Every rele
 
    All four pipelines must succeed. These are the kits whose compose uses `GSCHRONOSVERSION`; re-check with `git grep -l GSCHRONOSVERSION` in gluesync-demo-kits when kits change.
 
-   The upgrade kit starts from the newest GA in the portal's Versions table, so every GA listed there must have its image on Docker Hub. `0.3.10` does not: it was announced but never tagged. Its row is removed before this step (or the kit runs with `GSPREVIOUSCHRONOSVERSION=0.3.9`), and is not renumbered to a GA that is not out yet.
+   The upgrade kit starts from the newest GA in the portal's Versions table, so every GA listed there must have its image on Docker Hub. `0.3.10` does not: it was announced but never tagged. Before this step, first remove its entry from `chronos-changelog.adoc` on docs `master`, then its row from the table: while the entry is there, the docs sync sends the row again. Do not renumber either to a GA that is not out yet.
 4. **Beta.** Tag `beta-v0.1.<n>` on the same commit; its pipeline must pass, `sign-images` included: it is the first run of the signing, which alphas skip. Then run the same four e2e tests with the beta image tag (`0.1.<n>`).
 5. **GA.** Tag `release-<year>.<major>.<patch>` on the same commit ([GA version numbers](#ga-version-numbers)); its pipeline must pass. It publishes the images, moves `latest`, signs the images and sets the GA version in the agent catalog. When `sign-images` fails, `latest` already points to images without a signature: what to do is in the [quality gates](AGENTS.md#quality-gates).
 6. **Docs changelog** (gluesync-docs-contents, MR to `master`):
    - add the release to `src/gluesync/v2.3/modules/gs-modules/pages/chronos-changelog.adoc`: what changed for the user since the previous GA, one bullet per change, with the support ticket where there is one (compare `git log --first-parent release-<previous>..release-<new>`; a hotfix GA cut from a branch may not contain everything that is on `main`);
-   - in the first GA numbered by year, say that Chronos versions are now `<year>.<major>.<patch>` and that it comes after `0.3.9`, and replace the `0.3.10` entry, which was never released, with it, moving what that entry says into it;
+   - in the first GA numbered by year, say that Chronos versions are now `<year>.<major>.<patch>` and that it comes after `0.3.9`, and include what the removed `0.3.10` entry said (the images are signed with cosign);
    - update the configuration table in `chronos-intro.adoc` when environment variables or their defaults change.
 
    Merging the docs MR publishes the release notes to the portal.
