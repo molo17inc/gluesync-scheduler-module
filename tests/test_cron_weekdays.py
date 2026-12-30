@@ -136,6 +136,13 @@ def test_a_job_fires_when_shown_with_the_day_of_month_too(module, field, day_or)
     assert fires == shown_fires(job, START, END)
 
 
+@pytest.mark.parametrize("field", [field for field, days in WEEKDAYS if days == EVERY_DAY])
+def test_all_seven_weekdays_leave_the_day_of_month_alone(module, field):
+    """They are not OR-ed with it, as * is not: a job saved in either way keeps its missed run."""
+    fires = trigger_fires(module, make_job(f"0 9 15 * {field}", tz="UTC"), START, END)
+    assert fires == [datetime(2026, 3, 15, 9, tzinfo=UTC)]
+
+
 @pytest.mark.parametrize("field, days", WEEKDAYS, ids=IDS)
 def test_the_scheduler_accepts_the_job(module, field, days):
     service = module.SchedulerService.get_instance()

@@ -899,9 +899,9 @@ async def test_saving_the_same_schedule_before_the_job_load_keeps_the_miss(chron
 
 
 @pytest.mark.parametrize("loaded", [False, True])
-@pytest.mark.parametrize("day, kept", [("*", True), ("1-31", False)])
-async def test_an_every_day_job_saved_with_the_days_the_api_returned(chronos, loaded, day, kept):
-    """The UI sends back schedule_days, all seven for a *; beside a restricted day of the month they are OR-ed."""
+@pytest.mark.parametrize("day", ["*", "1-31"])
+async def test_an_every_day_job_saved_with_the_days_the_api_returned(chronos, loaded, day):
+    """The UI sends back schedule_days, all seven for a *; croniter reads them as *, whatever the day of the month."""
     fire = minutes_ago(5)
     job_id = chronos.add_job("exit", fire, TaskType.PIPELINE_EXIT_MAINTENANCE)
     with chronos.session_factory() as db:
@@ -917,7 +917,7 @@ async def test_an_every_day_job_saved_with_the_days_the_api_returned(chronos, lo
             change = {"cron_expression": f"{fire.minute} {fire.hour} {day} * 0,1,2,3,4,5,6"}
         jobs.update_job(job_id, JobUpdate(name="renamed", timezone_name="UTC", **change))
 
-    assert [(run.job_id, run.fire_time) for run in chronos.start()] == ([(job_id, fire)] if kept else [])
+    assert [(run.job_id, run.fire_time) for run in chronos.start()] == [(job_id, fire)]
 
 
 async def test_toggling_on_an_enabled_job_before_the_job_load_keeps_the_miss(chronos):
