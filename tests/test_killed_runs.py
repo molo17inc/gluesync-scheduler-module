@@ -365,7 +365,8 @@ async def test_run_in_progress_at_the_job_load_is_not_taken_for_a_killed_one(chr
     fire(chronos, job_id)
     assert seen == [None]
     job = chronos.job(job_id)
-    assert job.last_successful_run and notes(chronos) == 0
+    assert job.last_successful_run
+    assert notes(chronos) == 0
 
 
 @pytest.mark.parametrize("fails", [False, True])
