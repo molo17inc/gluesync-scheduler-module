@@ -23,6 +23,13 @@ class PipelineChange(NamedTuple):
         # Only ids of the same level tell two targets apart: an entity may be in the group
         return self.level != other.level or not self.ids or not other.ids or bool(self.ids & other.ids)
 
+    def covers(self, other: "PipelineChange") -> bool:
+        """Whether this one surely changes all that the other one changes."""
+        if self.pipeline_id != other.pipeline_id:
+            return False
+        return self.level == "pipeline" or (
+            self.level == other.level and bool(other.ids) and other.ids <= self.ids)
+
 
 # None stands for the changes of a job that could not be read: it may change anything
 PipelineChanges = Optional[Set[PipelineChange]]

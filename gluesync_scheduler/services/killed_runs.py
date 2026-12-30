@@ -39,6 +39,8 @@ OUTCOME_UNKNOWN = ("Chronos ended before it stored the outcome of this run, whos
 
 # The ids of the runs that this process has begun: a job can fire before the job load
 _begun_here: Set[int] = set()
+# Those of them that ended without their outcome being stored: the note stays until a later run of the job stores its own
+_ended: Set[int] = set()
 
 
 def may_repeat(job: ScheduledJob) -> bool:
@@ -58,6 +60,7 @@ def note_begun(db: Session, job_id: int, began: datetime, due: Optional[datetime
             db.add(begun)
             db.commit()
             _begun_here.add(begun.id)
+            _ended.discard(begun.id)  # SQLite gives the id of a deleted row again
             return begun.id
     except Exception:
         # The run matters more than what happens if it is killed
@@ -66,10 +69,30 @@ def note_begun(db: Session, job_id: int, began: datetime, due: Optional[datetime
         return None
 
 
-def forget_begun(db: Session, begun: Optional[int]) -> None:
-    """Delete the note of a run; the caller commits it, with the outcome if there is one."""
+def note_ended(begun: Optional[int]) -> None:
+    """The run has ended, but its outcome could not be stored."""
     if begun is not None:
-        db.query(BegunRun).filter(BegunRun.id == begun).delete(synchronize_session=False)
+        _ended.add(begun)
+
+
+def forget_begun(db: Session, job_id: int, begun: Optional[int]) -> None:
+    """Delete the note of a run, and those left by runs of the job that have ended; the caller commits it, with the
+    outcome."""
+    ids = _ended if begun is None else _ended | {begun}
+    if ids:
+        db.query(BegunRun).filter(BegunRun.job_id == job_id, BegunRun.id.in_(ids)).delete(synchronize_session=False)
+
+
+def forget_not_sent(db: Session, job_id: int, begun: Optional[int]) -> None:
+    """Delete the note of a run that is left to the next start, which would take it for a killed one. Never raises."""
+    for _ in range(2 if begun is not None else 0):
+        try:
+            forget_begun(db, job_id, begun)
+            db.commit()
+            return
+        except Exception:
+            db.rollback()
+            logger.exception("Could not delete the note that a run of job %s has begun", job_id)
 
 
 def settle_killed_runs(db: Session) -> None:

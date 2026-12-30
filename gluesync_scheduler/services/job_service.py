@@ -91,6 +91,7 @@ _OPPOSITES = [
     (TaskType.GROUP_STOP, TaskType.GROUP_START),
 ]
 _STOPS = (TaskType.PIPELINE_STOP, TaskType.ENTITY_STOP, TaskType.GROUP_STOP)
+_SNAPSHOTS = (TaskType.PIPELINE_SNAPSHOT, TaskType.ENTITY_SNAPSHOT, TaskType.GROUP_SNAPSHOT)
 _OPPOSITE_OF = {task: other for pair in _OPPOSITES for task, other in (pair, pair[::-1])}
 
 _DOW_MAP = {
@@ -1239,16 +1240,18 @@ class JobService:
             self._drop_undone_replay(waiting, job, loading, now)
 
     def drop_stops_before(self, job: ScheduledJob, due: datetime) -> None:
-        """Drop the waiting stops of what a killed run of the job may have started again, when they were due before
-        it. They would undo it, and it is not sent again after them."""
+        """Drop what waits since before a killed run of the job and would stop what the run may have started again,
+        since the run is not sent again after it. Not what stops more than that, nor what goes on with chained events
+        that change a pipeline: they may start it again, or end a maintenance."""
         if job.task_type not in STATE_TASK_TYPES:
             return
+        stopping = _STOPS if job.task_type in _SNAPSHOTS else _STOPS + _SNAPSHOTS  # a snapshot stops its target
         for waiting in self.db.query(ScheduledJob).filter(
-            ScheduledJob.enabled.is_(True), ScheduledJob.task_type.in_(_STOPS),
+            ScheduledJob.enabled.is_(True), ScheduledJob.task_type.in_(stopping),
             ScheduledJob.pipeline_id == job.pipeline_id,
             or_(ScheduledJob.missed_run_at < due, ScheduledJob.next_run < due),
         ):
-            if change_of(waiting).may_undo(change_of(job)):
+            if change_of(job).covers(change_of(waiting)) and not chained_events_change_pipelines(self.db, waiting.id):
                 self._drop_undone_replay(waiting, job, True, due)
 
     def _drop_undone_replay(self, waiting: ScheduledJob, job: ScheduledJob, loading: bool, now: datetime) -> None:
@@ -1260,13 +1263,13 @@ class JobService:
             missed_at = not_loaded
             waiting.next_run = now  # the job load still finds a fire that came due during this run
         if missed_at is not None:
-            logger.warning("Job %s '%s' is not replayed for its run due at %s: job %s '%s' has run since",
+            logger.warning("Job %s '%s' is not replayed for its run due at %s: job %s '%s' has begun since",
                            waiting.id, waiting.name, missed_at, job.id, job.name)
             run_events.report_missed(run_events.context_for_job(waiting), missed_at, None, False)
         if not has_run:
             waiting.forget_missed_run()
         elif not chained_events_change_pipelines(self.db, waiting.id):
-            logger.info("Job %s '%s' is not sent again: job %s '%s' has run since",
+            logger.info("Job %s '%s' is not sent again: job %s '%s' has begun since",
                         waiting.id, waiting.name, job.id, job.name)
             waiting.forget_missed_run()
         # else the opposite job did not undo its chained events: both are sent again, in this order
@@ -1450,6 +1453,7 @@ class JobService:
                     "group_ids_raw": job.group_ids
                 }
         
+        begun = None
         try:
             # Update last run time
             now = datetime.now(timezone.utc)
@@ -1472,7 +1476,7 @@ class JobService:
                 if due is None and (manual or not success):
                     self._keep_missed_run(job, now)
                 self._settle_missed_run(job_id, success, manual, due, now, run)
-                killed_runs.forget_begun(self.db, begun)
+                killed_runs.forget_begun(self.db, job_id, begun)
                 self.db.commit()
 
             if success:
@@ -1490,11 +1494,11 @@ class JobService:
             }
         except RunLeftToNextStart:
             self.db.rollback()  # last_run too: it would tell the next start that the job ran
-            killed_runs.forget_begun(self.db, begun)
-            self.db.commit()
+            killed_runs.forget_not_sent(self.db, job_id, begun)
             raise
         except Exception as e:
             self.db.rollback()
+            killed_runs.note_ended(begun)
             logger.exception("Error running job")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

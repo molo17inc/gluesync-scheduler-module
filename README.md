@@ -1054,8 +1054,12 @@ run killed before its result is recorded depends on its task:
   sent again. The job shows the run as failed with an unknown outcome:
   check in CoreHub whether it took place. A snapshot or a redo stops its
   target first, so the kill can leave it stopped. The chained events of the
-  run do not take place either. A stop of the same target that was due
-  before a killed snapshot, redo or start, and still waited, is dropped.
+  run do not take place either. A stop that was due before a killed
+  snapshot, redo or start, and still waited, is dropped when the killed run
+  covers all that it stops; so is a snapshot due before a killed redo or
+  start. One with chained events that change a pipeline is still replayed,
+  and so is one that stops more: they can leave stopped what the killed run
+  had started again.
 
 For long runs, give the container a longer grace period
 (`stop_grace_period` in Compose, `docker stop -t`). The chained events of

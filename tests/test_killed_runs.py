@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import HTTPException
 
 from test_missed_run_catchup import chronos, minutes_ago, module  # noqa: F401 (fixtures)
 from gluesync_scheduler.core.runs_in_progress import job_runs_in_progress
@@ -176,6 +177,76 @@ async def test_older_stop_does_not_undo_the_killed_run(chronos, reported, loaded
     assert chronos.start() == []
     assert chronos.job(stop_id).missed_run_at is None
     assert [event["event"] for event in reported()] == ["missed", "failed"]
+
+
+def change(chronos, job_id, **columns):  # noqa: F811
+    with chronos.session_factory() as db:
+        for name, value in columns.items():
+            setattr(db.get(ScheduledJob, job_id), name, value)
+        db.commit()
+
+
+@pytest.mark.parametrize("stop, stop_ids, task_type, ids, replayed", [
+    (STOP, {}, TaskType.ENTITY_REDO, {"entity_ids": '["e1"]'}, True),
+    (TaskType.ENTITY_STOP, {"entity_ids": '["e1", "e2"]'}, TaskType.ENTITY_SNAPSHOT, {"entity_ids": '["e2", "e3"]'}, True),
+    (TaskType.GROUP_STOP, {"group_ids": '["g1"]'}, TaskType.ENTITY_REDO, {"entity_ids": '["e9"]'}, True),
+    (TaskType.ENTITY_STOP, {"entity_ids": "not json"}, TaskType.ENTITY_REDO, {"entity_ids": '["e1"]'}, True),
+    (TaskType.ENTITY_STOP, {"entity_ids": '["e1"]'}, TaskType.ENTITY_REDO, {"entity_ids": '["e1", "e2"]'}, False),
+    (TaskType.GROUP_STOP, {"group_ids": '["g1"]'}, TaskType.PIPELINE_REDO, {}, False),
+    (TaskType.PIPELINE_SNAPSHOT, {}, TaskType.PIPELINE_REDO, {}, False),
+    (TaskType.PIPELINE_SNAPSHOT, {}, TaskType.PIPELINE_START, {"with_snapshot": True}, False),
+    (TaskType.PIPELINE_SNAPSHOT, {}, TaskType.ENTITY_REDO, {"entity_ids": '["e1"]'}, True),
+    (TaskType.PIPELINE_SNAPSHOT, {}, TaskType.PIPELINE_SNAPSHOT, {}, True),
+], ids=["whole pipeline", "some of the entities", "a group", "ids not readable", "fewer entities", "a group of the pipeline",
+        "snapshot before a redo", "snapshot before a start", "snapshot of more", "snapshot before a snapshot"])
+async def test_only_a_stop_that_the_killed_run_covers_is_dropped(
+        chronos, stop, stop_ids, task_type, ids, replayed):  # noqa: F811
+    stop_id = chronos.add_job("older", minutes_ago(20), stop)
+    job_id = chronos.add_job("job", minutes_ago(10), task_type)
+    change(chronos, stop_id, **stop_ids)
+    change(chronos, job_id, **ids)
+    note(chronos, job_id, minutes_ago(10) + timedelta(seconds=1))
+    assert [run.job_name for run in chronos.start()] == (["older"] if replayed else [])
+
+
+async def test_older_stop_with_a_chained_change_is_replayed(chronos, monkeypatch):  # noqa: F811
+    """Its chained events may end a maintenance."""
+    stop_id = chronos.add_job("older", minutes_ago(20), STOP)
+    job_id = chronos.add_job("job", minutes_ago(10), TaskType.PIPELINE_REDO)
+    monkeypatch.setattr(job_service, "chained_events_change_pipelines", lambda db, job: job == stop_id)
+    note(chronos, job_id, minutes_ago(10) + timedelta(seconds=1))
+    assert [run.job_name for run in chronos.start()] == ["older"]
+
+
+def outcome_not_stored(chronos, job_id, monkeypatch):  # noqa: F811
+    with monkeypatch.context() as patch:
+        patch.setattr(job_service.JobService, "_settle_missed_run", MagicMock(side_effect=RuntimeError("locked")))
+        with pytest.raises(HTTPException):
+            fire(chronos, job_id)
+    assert notes(chronos) == 1, "it still keeps the run from being repeated"
+
+
+async def test_note_of_an_outcome_not_stored_goes_with_the_next_outcome(chronos, monkeypatch):  # noqa: F811
+    job_id = chronos.add_job("job", minutes_ago(5), TaskType.PIPELINE_SNAPSHOT)
+    outcome_not_stored(chronos, job_id, monkeypatch)
+    fire(chronos, job_id)
+    assert notes(chronos) == 0
+
+
+async def test_note_of_another_job_stays(chronos, monkeypatch):  # noqa: F811
+    job_id = chronos.add_job("job", minutes_ago(5), TaskType.PIPELINE_SNAPSHOT)
+    other = chronos.add_job("other", minutes_ago(5), TaskType.PIPELINE_SNAPSHOT)
+    outcome_not_stored(chronos, job_id, monkeypatch)
+    fire(chronos, other)
+    assert notes(chronos) == 1
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_note_that_cannot_be_deleted_does_not_hide_that_the_run_was_left(failures):
+    db = MagicMock()
+    db.commit.side_effect = [RuntimeError("locked")] * failures + [None]
+    killed_runs.forget_not_sent(db, 1, 7)
+    assert (db.rollback.call_count, db.commit.call_count) == (failures, 2)
 
 
 async def test_stop_due_after_the_killed_replay_is_replayed(chronos):  # noqa: F811
