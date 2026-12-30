@@ -22,7 +22,7 @@
 #   CI_NODE_INDEX / CI_NODE_TOTAL   the shard (default 1/1: every shard's scenarios, one after the other)
 #   SANDBOX_IMAGE_MIRROR            registry/repo holding the sandbox's base images (sandbox/lib/env.mjs)
 #   SANDBOX_*_BUDGET                phase budgets in seconds, see below
-#   SANDBOX_PATTERNS_CONCURRENCY    cells at a time of dst-fallback-patterns (shard 4), default 6
+#   SANDBOX_PATTERNS_CONCURRENCY    cells at a time of dst-fallback-patterns (shard 4), default 16
 #   SANDBOX_*                       name and port overrides, see sandbox/lib/env.mjs
 #
 # The exit status of the scenarios is the sandbox's own (sandbox/lib/gate.mjs): known findings
@@ -39,17 +39,21 @@ IMAGE_TAG=chronos-sandbox/chronos:repo
 IMAGE_ARCHIVE="$ROOT/sandbox/image/chronos-sandbox-image.tar.gz"
 
 # Real time of each shard (README scenario table) with room to spare. A shard that exceeds its budget
-# is killed with a message; the job's own timeout is 60 minutes.
-SHARD_1="jobs-crud task-types chains triggers webhooks internal-api settings query-studio ai-agent core-hub-tasks maintenance corehub-faults"
-SHARD_1_BUDGET=1500   # ~3 min measured, the rest is room for a slow runner
-SHARD_2="corehub-outage corehub-slow restart-catchup upgrade-from-ga upgrade-from-pre-utc dst-next-run"
-SHARD_2_BUDGET=1500   # ~15 min (upgrade-from-ga and upgrade-from-pre-utc: ~3 min each, plus pulling and overlaying their images; dst-next-run ~2 min)
-SHARD_3="dst-fallback-freeze dst-fallback-customer dst-springforward"
-SHARD_3_BUDGET=2100   # ~28 min
+# is killed with a message; the job's own timeout is 60 minutes. The shards run side by side, so the
+# slowest one sets the pipeline's time: keep them even. dst-fallback-customer (~14 min) is the longest
+# scenario that cannot be split. Within a shard, keep the order of sandbox/scenarios/index.mjs.
+SHARD_1="jobs-crud task-types chains triggers webhooks internal-api settings query-studio ai-agent core-hub-tasks maintenance corehub-faults corehub-outage corehub-slow dst-next-run restart-catchup upgrade-from-ga upgrade-from-pre-utc"
+SHARD_1_BUDGET=1800   # ~14 min
+SHARD_2="dst-fallback-customer"
+SHARD_2_BUDGET=1800   # ~14 min
+SHARD_3="dst-fallback-freeze dst-springforward"
+SHARD_3_BUDGET=1800   # ~14 min
 SHARD_4="dst-fallback-patterns"
-SHARD_4_BUDGET=2700   # ~30-35 min with 6 cells at a time (a frozen Chronos burns one CPU)
+SHARD_4_BUDGET=2700   # ~14 min with 16 cells at a time; the rest is room for cells that start late and retry
 
-PATTERNS_CONCURRENCY=${SANDBOX_PATTERNS_CONCURRENCY:-6}
+# The cells wait on the clock and use little CPU. 16 is the least that takes the shortest time: the 4
+# cells of the 11-minute window run next to two rounds of the other 24.
+PATTERNS_CONCURRENCY=${SANDBOX_PATTERNS_CONCURRENCY:-16}
 
 log() { printf '[sandbox-job] %s\n' "$*"; }
 die() { log "$*"; exit 1; }

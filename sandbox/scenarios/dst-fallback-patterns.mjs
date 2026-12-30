@@ -1,6 +1,6 @@
 import { env } from '../lib/env.mjs';
 import { fakeNow } from '../lib/stack.mjs';
-import { mapLimit } from '../lib/util.mjs';
+import { mapLimit, sleep } from '../lib/util.mjs';
 import { at, commandTimes, harmlessJob, iso, ROME, romeWall, setJobTimezone, spyTop, stackMentionsScheduler, watch } from './dst-lib.mjs';
 
 // Fall-back night 2026-10-25 (Europe/Rome). Each pattern has the instant (UTC) at
@@ -17,6 +17,8 @@ const PATTERNS = [
 const SCHED_TZ = [ROME, 'UTC'];
 const JOB_TZ = [ROME, null];
 const MARGIN_MS = 100000;
+// Between the first cells: started all at once they slow each other down and get ready too late.
+const STAGGER_MS = 2000;
 
 const cellName = (p, s, j) => `${p.cron} | sched ${s} | job ${j || 'unset'}`;
 
@@ -37,7 +39,11 @@ const runCell = async (ctx, cell, n) => {
         ctx.note(`${label}: started too late (${iso(readyAt)}), retrying`);
         continue;
       }
-      const result = await watch(ctx, inst, { untilMs: at(cell.until), label, postFreezeMs: 10000, failsToFreeze: 3, maxRealMs: 12 * 60 * 1000 });
+      // The clock runs at x1, so the watch needs the rest of the window; the 2 minutes are for a slow host.
+      const maxRealMs = at(cell.until) - readyAt + 120000;
+      const result = await watch(ctx, inst, { untilMs: at(cell.until), label, postFreezeMs: 10000, failsToFreeze: 3, maxRealMs });
+      const lastProbe = result.timeline.at(-1)?.fake;
+      if (!result.frozen && !(at(lastProbe) >= at(cell.until))) return { ...cell, error: `watched only until ${lastProbe}, not ${cell.until}` };
       const runs = commandTimes(result.calls, pipeline, 'sync/stop');
       const job = (await api.getJob(created.json.id)).json;
       return {
@@ -67,9 +73,13 @@ export default {
     const filter = ctx.options.patterns ? ctx.options.patterns.split(';').map(s => s.trim()) : null;
     const cells = [];
     PATTERNS.filter(p => !filter || filter.includes(p.cron)).forEach(p => SCHED_TZ.forEach(s => JOB_TZ.forEach(j => cells.push({ ...p, schedTz: s, jobTz: j, name: cellName(p, s, j) }))));
+    // Longest window first, so that no long cell starts last and runs alone.
+    const windowMs = c => at(c.until) - at(c.trigger);
+    cells.sort((a, b) => windowMs(b) - windowMs(a));
     const concurrency = ctx.options.concurrency || 6;
     ctx.note(`${cells.length} cell(s), ${concurrency} at a time, image ${env.chronosImageTag()}`);
     const results = await mapLimit(cells, concurrency, async (cell, i) => {
+      if (i < concurrency) await sleep(i * STAGGER_MS);
       try {
         const r = await runCell(ctx, cell, i);
         const state = r.error ? `error ${r.error}` : r.frozen ? `FROZEN after ${r.lastApiAnswerRome}` : `ok, ${r.runCount} run(s)`;

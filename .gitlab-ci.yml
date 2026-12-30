@@ -528,7 +528,10 @@ sandbox_image:
   interruptible: true
   timeout: 40m
   variables:
-    DOCKER_HOST: unix:///var/run/docker.sock
+    # Empty on purpose: the runner sets tcp://docker:2375 and, when DOCKER_HOST is not empty, waits 60 s
+    # for a docker service these jobs do not have, then starts dockerd itself. Empty skips both: the
+    # script starts dockerd, on the default socket.
+    DOCKER_HOST: ""
   script:
     - sh ci/sandbox-job.sh build
   artifacts:
@@ -551,7 +554,10 @@ sandbox:
   timeout: 60m
   parallel: 4
   variables:
-    DOCKER_HOST: unix:///var/run/docker.sock
+    # Empty on purpose: the runner sets tcp://docker:2375 and, when DOCKER_HOST is not empty, waits 60 s
+    # for a docker service these jobs do not have, then starts dockerd itself. Empty skips both: the
+    # script starts dockerd, on the default socket.
+    DOCKER_HOST: ""
     SANDBOX_IMAGE_MIRROR: nexus.hq.molo17.com/molo17-local
   script:
     # parallel: 4 sets CI_NODE_INDEX (1-based) and CI_NODE_TOTAL; the script reads them.
