@@ -48,6 +48,7 @@ from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
 from gluesync_scheduler.core.health import router as health_router
 from gluesync_scheduler.core.metrics import router as metrics_router
 from gluesync_scheduler.core.path_resolver import resolve_gluesync_file
+from gluesync_scheduler.core.run_reporter import reporter as run_event_reporter
 from gluesync_scheduler.core.runs_in_progress import runs_ended, runs_in_progress
 from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.services.job_service import JobService
@@ -576,6 +577,7 @@ async def startup_event():
 
 # Together they stay below the default grace period of a container (10 seconds)
 RUNS_TIMEOUT_SECONDS = 5  # for the runs in progress to end
+RUN_EVENTS_TIMEOUT_SECONDS = 1  # for Core Hub to receive the events of those runs
 SDK_DISCONNECT_TIMEOUT_SECONDS = 3  # for Core Hub to answer the closing handshake
 
 
@@ -609,6 +611,14 @@ async def _disconnect_sdk():
         logger.warning("%d job run(s) still in progress after %s seconds: leaving the Core Hub connection "
                        "to them, it closes with the process", runs_in_progress(), RUNS_TIMEOUT_SECONDS)
         return
+    # The end of those runs is reported to Core Hub with the SDK token too
+    try:
+        # flush() has the same limit, but it does not start while every worker thread is busy
+        await asyncio.wait_for(asyncio.to_thread(run_event_reporter.flush, RUN_EVENTS_TIMEOUT_SECONDS),
+                               timeout=RUN_EVENTS_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("Run events not confirmed by Core Hub within %s second(s), leaving them",
+                       RUN_EVENTS_TIMEOUT_SECONDS)
     try:
         await asyncio.wait_for(gluesync_sdk_client.shutdown(), timeout=SDK_DISCONNECT_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
@@ -658,6 +668,13 @@ async def shutdown_event():
         await _disconnect_sdk()
     except Exception:
         logger.exception("Error shutting down Gluesync SDK client")
+
+    # Drop the run events still queued for Core Hub (best effort, GS-1495). Last, since the runs that
+    # were in progress report their end
+    try:
+        run_event_reporter.shutdown()
+    except Exception:
+        logger.exception("Error stopping the run event reporter")
 
 # Middleware class for HTTPS redirection is defined above
 

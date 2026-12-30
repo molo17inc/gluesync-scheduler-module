@@ -1011,8 +1011,8 @@ On a stop of the Linux images (`docker stop`, SIGTERM) Chronos first
 waits for the HTTP requests in progress, with no time limit of its own.
 Most job runs are such a request, from Chronos to its own API. Then it stops firing jobs
 and the health check, waits up to 5 seconds for the runs still in
-progress, and disconnects from CoreHub, waiting up to 3 seconds for the
-answer. When a run is still in progress after those 5 seconds, the
+progress and up to 1 second for their run events to reach CoreHub, and
+disconnects from CoreHub, waiting up to 3 seconds for the answer. When a run is still in progress after those 5 seconds, the
 connection stays open for it until the process ends.
 
 Docker kills the container when all this takes longer than its grace

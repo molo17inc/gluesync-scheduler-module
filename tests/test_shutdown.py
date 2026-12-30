@@ -5,6 +5,7 @@ import asyncio
 import os
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from gluesync_scheduler.core import app as app_module
 from gluesync_scheduler.core import health_check as health_check_module
 from gluesync_scheduler.core.health_check import CoreHubHealthCheck
+from gluesync_scheduler.core.run_reporter import RunEventReporter
 from gluesync_scheduler.core.runs_in_progress import track_run
 from gluesync_scheduler.security import corehub_introspect
 
@@ -32,9 +34,13 @@ async def stack():
     scheduler.start()
     sdk_client = MagicMock(is_initialized=False, shutdown=AsyncMock())
     introspector = MagicMock(aclose=AsyncMock())
+    # Not the one of the process: the shutdown stops it for good
+    post_event = MagicMock(return_value={"outcome": "answered", "status_code": 202})
+    run_events = RunEventReporter(post=post_event)
     with patch.object(health_check, "_check_once", AsyncMock()), \
             patch.object(health_check_module, "health_check", health_check), \
             patch.object(app_module, "gluesync_sdk_client", sdk_client), \
+            patch.object(app_module, "run_event_reporter", run_events), \
             patch.object(app_module, "scheduler_service", SimpleNamespace(scheduler=scheduler)), \
             patch.object(corehub_introspect, "get_introspector", return_value=introspector), \
             patch.object(app_module, "_corehub_link_task", None), \
@@ -42,7 +48,7 @@ async def stack():
         health_check.start()
         await asyncio.sleep(0)  # the loop of the check is now in its sleep
         yield SimpleNamespace(health_check=health_check, scheduler=scheduler, sdk_client=sdk_client,
-                              introspector=introspector)
+                              introspector=introspector, run_events=run_events, post_event=post_event)
         if scheduler.running:
             scheduler.shutdown(wait=False)
             await asyncio.sleep(0)
@@ -99,6 +105,47 @@ async def test_sdk_stays_connected_for_a_run_in_progress(stack, ends_in_time):
         release.set()
     await loop.shutdown_default_executor()
     assert ended == ["answered"]
+
+
+async def test_end_of_a_run_in_progress_is_reported_before_the_sdk_disconnects(stack, monkeypatch):
+    """The event needs the SDK token, and Core Hub would otherwise show the run as never ended."""
+    monkeypatch.setenv("CHRONOS_RUN_EVENTS_ENABLED", "true")
+    loop = asyncio.get_running_loop()
+    started, steps = asyncio.Event(), []
+
+    def slow_post(body, _timeout):
+        time.sleep(0.1)
+        steps.append(body["event"])
+        return {"outcome": "answered", "status_code": 202}
+
+    stack.post_event.side_effect = slow_post
+    stack.sdk_client.shutdown.side_effect = lambda: steps.append("disconnect")
+
+    @track_run()
+    def run():
+        loop.call_soon_threadsafe(started.set)
+        time.sleep(0.2)
+        stack.run_events.report({"event": "completed", "run": {"runId": "r1"}})
+
+    stack.scheduler.add_job(run, next_run_time=datetime.now(timezone.utc))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    await asyncio.wait_for(app_module.shutdown_event(), timeout=5)
+
+    assert steps == ["completed", "disconnect"]
+    assert not stack.run_events.report({"event": "started", "run": {"runId": "r2"}}), "stopped for good"
+
+
+async def test_run_event_that_hangs_does_not_hold_the_stop(stack, monkeypatch):
+    monkeypatch.setenv("CHRONOS_RUN_EVENTS_ENABLED", "true")
+    release = threading.Event()
+    stack.post_event.side_effect = lambda *_: release.wait(5)
+    try:
+        assert stack.run_events.report({"event": "completed", "run": {"runId": "r1"}})
+        with patch.object(app_module, "RUN_EVENTS_TIMEOUT_SECONDS", 0.05):
+            await asyncio.wait_for(app_module.shutdown_event(), timeout=3)
+    finally:
+        release.set()
+    stack.sdk_client.shutdown.assert_awaited_once()
 
 
 async def test_run_still_queued_is_dropped(stack):
