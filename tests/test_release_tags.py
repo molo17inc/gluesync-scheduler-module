@@ -32,14 +32,18 @@ TAGS = [
 def test_the_version_is_read_from_the_tag(job, tag, version, _channel):
     patterns = VERSION_PATTERNS[job]
     assert len(patterns) == 1, f"{job}: the line that reads the version from the tag was not found once"
+    # grep -E, .NET and Python agree on these characters; anything else needs a check of its own.
+    assert re.fullmatch(r"[\[\]0-9\\.+*()-]+", patterns[0]), f"{job}: the pattern uses more than plain digits and dots"
     match = re.search(patterns[0], tag)
-    assert match and match.group(0) == version
+    assert match is not None
+    assert match.group(0) == version
 
 
 def _linux_channels():
-    """One {prefix: channel} for each job of .gitlab-ci.yml that sets RELEASE_TYPE."""
-    pairs = re.findall(r'"\$CI_COMMIT_TAG" == ([a-z]+-)\* \]\]; then\n\s+RELEASE_TYPE="(\w+)"', LINUX_CI)
-    return [dict(pairs[i:i + 3]) for i in range(0, len(pairs), 3)]
+    """{prefix: channel} for each job of .gitlab-ci.yml that sets RELEASE_TYPE."""
+    jobs = re.split(r"^(?=\S[^\n]*:\s*$)", LINUX_CI, flags=re.MULTILINE)
+    channels = [dict(re.findall(r'"\$CI_COMMIT_TAG" == ([a-z]+-)\* \]\]; then\n\s+RELEASE_TYPE="(\w+)"', job)) for job in jobs]
+    return [prefixes for prefixes in channels if prefixes]
 
 
 def _windows_channels():
