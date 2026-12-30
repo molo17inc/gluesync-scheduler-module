@@ -24,13 +24,15 @@
 import os
 import json
 import re
+import sys
 import threading
 import time
 import argparse
 import logging
+import logging.handlers
 import asyncio
 from typing import Dict, List, Optional, Any, Tuple, Union
-from datetime import datetime
+from datetime import datetime, timezone
 
 import requests
 from urllib.parse import quote_plus, urlparse, urljoin
@@ -2082,13 +2084,15 @@ class PipelineManager:
         self.client = CoreHubClient()
         self.job_identifier = None  # Will be set from the API request
     
-    async def update_job_status(self, success: bool, error_message: Optional[str] = None):
+    def update_job_status(self, success: bool, error_message: Optional[str] = None,
+                          started_at: Optional[datetime] = None):
         """
         Update the job's execution status in the database.
         
         Args:
             success: Whether the job execution was successful
             error_message: Error message if the job failed (None if successful)
+            started_at: When the run started (the current time if None)
         """
         if not self.job_identifier:
             logger.warning("No job identifier set, cannot update job status")
@@ -2096,8 +2100,7 @@ class PipelineManager:
         
         try:
             from gluesync_scheduler.cli.job_runner import update_job_status
-            update_job_status(self.job_identifier, success, error_message)
-            logger.info(f"Updated job status for {self.job_identifier}: success={success}")
+            update_job_status(self.job_identifier, success, error_message, started_at=started_at)
         except Exception as e:
             logger.error(f"Error updating job status: {str(e)}")
     
@@ -2471,35 +2474,18 @@ class PipelineManager:
             return False
     
     async def resync_groups(self, pipeline_id: str, group_ids: List[str], snapshot_write_method: str = 'UPSERT') -> bool:
-        """Trigger a one-time snapshot for all entities in specific groups within a pipeline
-        
-        Args:
-            pipeline_id: Pipeline ID
-            group_ids: List of group IDs to resync
-            snapshot_write_method: Write method for the snapshot (default: UPSERT)
-            
-        Returns:
-            bool: True if all operations were successful, False otherwise
-        """
-        try:
-            logger.info(f"Resyncing groups {group_ids} in pipeline {pipeline_id} (method={snapshot_write_method})")
-            
-            # Get all entity IDs for the specified groups
-            entity_ids = await group_service.get_multiple_groups_entities(pipeline_id, group_ids)
-            
-            if not entity_ids:
-                logger.warning(f"No entities found in groups {group_ids} for pipeline {pipeline_id}")
-                return True  # Consider this successful since there's nothing to resync
-            
-            logger.info(f"Found {len(entity_ids)} entities in groups {group_ids}: {entity_ids}")
-            
-            # Resync the entities using existing entity-level functionality
-            return await self.resync_entities(pipeline_id, entity_ids, snapshot_write_method)
-            
-        except Exception as e:
-            logger.error(f"Error resyncing groups {group_ids} in pipeline {pipeline_id}: {str(e)}")
-            return False
-    
+        """Snapshot each group with Core Hub's one-time-snapshot-group command, as scheduled group jobs do."""
+        loop = asyncio.get_running_loop()
+        success = True
+        for group_id in group_ids:
+            logger.info("Snapshotting group %s in pipeline %s (method=%s)", group_id, pipeline_id, snapshot_write_method)
+            if not await loop.run_in_executor(
+                None, self.client.resync_group, pipeline_id, group_id, snapshot_write_method
+            ):
+                logger.error("Failed to snapshot group %s", group_id)
+                success = False
+        return success
+
     async def enter_maintenance_mode(self, pipeline_id: str) -> bool:
         """Enter maintenance mode for a pipeline
         
@@ -2616,6 +2602,7 @@ class PipelineManager:
 
 async def main_async():
     """Async main entry point for the script"""
+    started_at = datetime.now(timezone.utc)
     parser = argparse.ArgumentParser(description="Control Gluesync pipelines and entities")
     parser.add_argument("action", choices=["play", "pause", "resync", "list"], help="Action to perform")
     parser.add_argument("--pipeline", help="Pipeline ID")
@@ -2663,7 +2650,8 @@ async def main_async():
         
         # Update job status if job ID is provided
         if args.job_id:
-            await pipeline_manager.update_job_status(success, None if success else "Action failed")
+            pipeline_manager.update_job_status(
+                success, None if success else "Action failed", started_at=started_at)
         
         # Exit with appropriate status code
         return 0 if success else 1
@@ -2672,7 +2660,7 @@ async def main_async():
         
         # Update job status if job ID is provided
         if args.job_id:
-            await pipeline_manager.update_job_status(False, str(e))
+            pipeline_manager.update_job_status(False, str(e), started_at=started_at)
         
         return 1
 

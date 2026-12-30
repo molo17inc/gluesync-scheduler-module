@@ -211,6 +211,7 @@ def test_query_studio_is_known_task_type():
 
 def test_job_runner_query_studio_is_not_unknown(monkeypatch):
     from gluesync_scheduler.cli.job_runner import execute_job
+    from gluesync_scheduler.core.internal_auth import internal_http_timeout_seconds
 
     posted = {}
 
@@ -239,7 +240,7 @@ def test_job_runner_query_studio_is_not_unknown(monkeypatch):
     assert execute_job(job) is True
     assert posted["url"].endswith("/api/pipelines/pipe-1/query-studio")
     assert posted["json"] == {"agent_id": "agent-9", "query_sql": "SELECT 1", "query_read_only": True}
-    assert posted["timeout"] == 120
+    assert posted["timeout"] == internal_http_timeout_seconds()
 
 
 def test_list_query_studio_agents_forwards_to_hub():

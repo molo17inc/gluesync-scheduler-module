@@ -424,7 +424,7 @@ async def redo_pipeline(
 @router.post(
     "/{pipeline_id}/redo-group",
     response_model=OperationResponse,
-    summary="Trigger redo (snapshot + CDC restart) for specific groups"
+    summary="Trigger redo (CDC restart, after a snapshot when with_snapshot is true) for specific groups"
 )
 async def redo_groups(
     request: Request,
@@ -434,7 +434,8 @@ async def redo_groups(
     snapshot_write_method: str = Query("UPSERT", description="Write method for snapshot: UPSERT or INSERT."),
     body: dict = Body(default=None)
 ):
-    """Trigger redo for specific groups within a pipeline."""
+    """Trigger redo for specific groups within a pipeline. The snapshot runs only when with_snapshot is
+    set, as in scheduled group_redo jobs (/redo always runs it)."""
     cron_job_identifier = getattr(request.state, 'cron_job_identifier', None)
 
     if body and 'group_ids' in body and body['group_ids']:
@@ -450,10 +451,11 @@ async def redo_groups(
             detail="group_ids must be provided for group redo operations"
         )
 
-    # Force snapshot stage for group redo as well to match pipeline behavior
     if not with_snapshot:
-        logger.info("Overriding with_snapshot to True for group redo operation")
-        with_snapshot = True
+        logger.warning(
+            "group_redo of groups %s in pipeline %s runs without a snapshot (with_snapshot is off): "
+            "changes made while the groups are stopped are not copied", group_ids, pipeline_id,
+        )
 
     logger.info(f"Received group redo request for pipeline {pipeline_id} | groups={group_ids}")
     logger.info(f"With snapshot: {with_snapshot} | snapshot_write_method={snapshot_write_method}")
@@ -556,9 +558,9 @@ async def start_groups(
     pipeline_id: str = Path(..., description=_GROUP_PIPELINE_ID_DESCRIPTION),
     body: dict = Body(default=None),
 ):
-    """Start groups with Core Hub's start-group command, one call per group (chained events and
-    trigger flows; scheduled group jobs call Core Hub directly). Body: group_ids, with_snapshot,
-    snapshot_write_method. **INTERNAL USE ONLY**."""
+    """Start groups with Core Hub's start-group command, one call per group (chained events,
+    trigger flows and the command line runner; scheduled group jobs call Core Hub directly).
+    Body: group_ids, with_snapshot, snapshot_write_method. **INTERNAL USE ONLY**."""
     return await _group_start_stop(request, pipeline_id, body, start=True)
 
 
@@ -852,7 +854,8 @@ async def resync_groups(
     snapshot_write_method: str = Query("UPSERT", description="Snapshot write method"),
     body: dict = Body(default=None),
 ):
-    """Internal endpoint used by scheduled and trigger-flow group snapshot events."""
+    """Snapshot groups with Core Hub's one-time-snapshot-group command, one call per group (chained
+    events, trigger flows and the command line runner; scheduled group jobs call Core Hub directly)."""
     cron_job_identifier = getattr(request.state, 'cron_job_identifier', None)
     if body and body.get('group_ids'):
         group_ids = body['group_ids']

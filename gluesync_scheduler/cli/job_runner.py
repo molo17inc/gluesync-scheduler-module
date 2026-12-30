@@ -24,11 +24,14 @@
 import argparse
 import json
 import logging
+import logging.handlers
 import os
 import requests
 import sys
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
+
+from sqlalchemy import or_
 
 # Add the parent directory to sys.path to allow imports from the package
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -42,6 +45,7 @@ os.environ['DATA_DIR'] = '/app/data'
 from gluesync_scheduler import dr_guard
 dr_guard.activate(wait=False)
 
+from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
 from gluesync_scheduler.db.database import get_db, engine, Base
 from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.models.models import ScheduledJob, TaskType, payload_for_logs
@@ -134,45 +138,59 @@ def get_job_by_identifier(job_identifier: str) -> Optional[ScheduledJob]:
         logger.error(f"Error getting job details: {str(e)}")
         return None
 
-def update_job_status(job_identifier: str, success: bool, error_message: Optional[str] = None) -> bool:
-    """Update the job status in the database"""
+def update_job_status(job_identifier: str, success: bool, error_message: Optional[str] = None,
+                      started_at: Optional[datetime] = None) -> bool:
+    """
+    Update the job status in the database.
+
+    started_at is when the run started, the time JobService.run_job stores too: a fire that came
+    due during the run is later than last_run, so the next start can tell that it was missed.
+    Without it the current time is stored. A run that started before the last one on record
+    changes nothing.
+    """
     logger.info(f"Updating job status for {job_identifier}: success={success}")
     
+    run_time = started_at or datetime.now(timezone.utc)
+    values = {ScheduledJob.last_run: run_time}
+    if success:
+        values.update({
+            ScheduledJob.last_successful_run: run_time,
+            ScheduledJob.last_error_message: None,
+            ScheduledJob.last_run_error_time: None,
+        })
+    else:
+        values.update({
+            ScheduledJob.last_error_message: error_message,
+            ScheduledJob.last_run_error_time: run_time,
+        })
+
+    db = None
     try:
-        # Create a new database session
         db = next(get_db())
-        
-        # Query the job by its identifier
-        job = db.query(ScheduledJob).filter(ScheduledJob.cron_job_identifier == job_identifier).first()
-        
-        if not job:
-            logger.error(f"Job with identifier {job_identifier} not found in the database")
+        job = db.query(ScheduledJob).filter(ScheduledJob.cron_job_identifier == job_identifier)
+        if job.count() == 0:
+            logger.error("Job with identifier %s not found in the database", job_identifier)
             return False
-        
-        # Update the job status with timezone-aware datetime
-        now = datetime.now(timezone.utc)
-        job.last_run = now
-        
-        if success:
-            job.last_successful_run = now
-            job.last_error_message = None
-            job.last_run_error_time = None
-        else:
-            job.last_error_message = error_message
-            job.last_run_error_time = now
-        
-        # Commit the changes
+
+        # The server may have run a later fire meanwhile. The row describes the latest run: going back
+        # would have that fire replayed, and would mix the outcomes of the two runs. The condition is in
+        # the UPDATE because the server can store that fire at any moment
+        if started_at is not None:
+            job = job.filter(or_(ScheduledJob.last_run.is_(None), ScheduledJob.last_run <= started_at))
+        updated = job.update(values, synchronize_session=False)
         db.commit()
-        
-        logger.info(f"Job status updated successfully")
-        
-        # Close the database session
-        db.close()
-        
+        if updated:
+            logger.info("Job status updated successfully")
+        else:
+            logger.warning("Job %s: a later run is on record, the status (success=%s) of the run started at %s "
+                           "is not stored", job_identifier, success, run_time.isoformat())
         return True
-    except Exception as e:
-        logger.error(f"Error updating job status: {str(e)}")
+    except Exception:
+        logger.exception("Error updating job status")
         return False
+    finally:
+        if db is not None:
+            db.close()
 
 
 def _parse_json_id_list(raw_value, field_name: str) -> list:
@@ -207,7 +225,12 @@ _RAW_PIPELINE_ACTIONS = {
     TaskType.ENTITY_SNAPSHOT: "one-time-snapshot",
     TaskType.PIPELINE_REDO: "redo",
     TaskType.ENTITY_REDO: "redo",
+    TaskType.GROUP_START: "start-group",
+    TaskType.GROUP_STOP: "stop-group",
+    TaskType.GROUP_SNAPSHOT: "one-time-snapshot-group",
     TaskType.GROUP_REDO: "redo-group",
+    TaskType.PIPELINE_ENTER_MAINTENANCE: "enter-maintenance",
+    TaskType.PIPELINE_EXIT_MAINTENANCE: "exit-maintenance",
     TaskType.QUERY_STUDIO: "query-studio",
     TaskType.ENTITY_VALIDATE: "validate",
     TaskType.PIPELINE_AUDIT_START: "audit-start",
@@ -242,48 +265,58 @@ def _endpoint_for_job(base_url: str, job: ScheduledJob) -> Optional[str]:
 _SNAPSHOT_TASKS = [
     TaskType.PIPELINE_START,
     TaskType.ENTITY_START,
+    TaskType.GROUP_START,
     TaskType.PIPELINE_REDO,
     TaskType.ENTITY_REDO,
     TaskType.GROUP_REDO,
 ]
 _SNAPSHOT_WRITE_METHOD_TASKS = [
+    TaskType.GROUP_START,
+    TaskType.GROUP_SNAPSHOT,
     TaskType.PIPELINE_SNAPSHOT,
     TaskType.ENTITY_SNAPSHOT,
     TaskType.PIPELINE_REDO,
     TaskType.ENTITY_REDO,
     TaskType.GROUP_REDO,
 ]
+_GROUP_IDS_TASKS = [
+    TaskType.GROUP_START,
+    TaskType.GROUP_STOP,
+    TaskType.GROUP_SNAPSHOT,
+    TaskType.GROUP_REDO,
+    TaskType.PIPELINE_AUDIT_GROUP_START,
+    TaskType.PIPELINE_AUDIT_GROUP_STOP,
+]
 
 
 def _payload_for_job(job: ScheduledJob, entity_ids: list, group_ids: list) -> tuple:
     """Build JSON payload and request timeout for the job."""
     json_data = {}
-    request_timeout = 30
+    # As long as a scheduled run waits: giving up earlier reports a failure for a command that
+    # Core Hub may still apply
+    request_timeout = internal_http_timeout_seconds()
     if job.task_type == TaskType.QUERY_STUDIO:
         from gluesync_scheduler.models.models import query_studio_http_payload
         json_data = query_studio_http_payload(job)
-        request_timeout = 120
     if job.task_type == TaskType.AI_AGENT_RUN:
         from gluesync_scheduler.models.ai_agent_run import ai_agent_run_http_payload
         json_data = ai_agent_run_http_payload(job, wait=True)
-        request_timeout = 120
     if job.task_type == TaskType.ENTITY_VALIDATE:
         from gluesync_scheduler.models.entity_validation import (
             entity_validation_http_payload,
             validation_http_timeout_seconds,
         )
         json_data = entity_validation_http_payload(job, entity_ids)
-        request_timeout = validation_http_timeout_seconds(len(entity_ids))
+        request_timeout = max(request_timeout, validation_http_timeout_seconds(len(entity_ids)))
     if job.task_type == TaskType.BRAIN_REINDEX:
         from gluesync_scheduler.models.brain_reindex import brain_reindex_http_timeout_seconds
-        request_timeout = brain_reindex_http_timeout_seconds()
+        request_timeout = max(request_timeout, brain_reindex_http_timeout_seconds())
     if job.task_type == TaskType.VISUALIZE_REFRESH:
         from gluesync_scheduler.models.visualize_refresh import visualize_internal_payload
         json_data = visualize_internal_payload(job)
     if job.task_type == TaskType.CORE_HUB_BACKUP:
         from gluesync_scheduler.models.corehub_backup import corehub_backup_internal_payload
         json_data = corehub_backup_internal_payload(job)
-        request_timeout = 120
 
     if job.task_type == TaskType.PIPELINE_AUDIT_PURGE:
         from gluesync_scheduler.models.transactions_audit import (
@@ -291,7 +324,7 @@ def _payload_for_job(job: ScheduledJob, entity_ids: list, group_ids: list) -> tu
             purge_http_timeout_seconds,
         )
         json_data = audit_purge_internal_payload(job.audit_older_than_days, entity_ids)
-        request_timeout = purge_http_timeout_seconds()
+        request_timeout = max(request_timeout, purge_http_timeout_seconds())
 
     if job.task_type not in (
         TaskType.QUERY_STUDIO,
@@ -304,9 +337,7 @@ def _payload_for_job(job: ScheduledJob, entity_ids: list, group_ids: list) -> tu
     ) and entity_ids:
         json_data["entity_ids"] = entity_ids
 
-    if group_ids and job.task_type in (
-        TaskType.GROUP_REDO, TaskType.PIPELINE_AUDIT_GROUP_START, TaskType.PIPELINE_AUDIT_GROUP_STOP,
-    ):
+    if group_ids and job.task_type in _GROUP_IDS_TASKS:
         json_data["group_ids"] = group_ids
 
     if job.with_snapshot and job.task_type in _SNAPSHOT_TASKS:
@@ -341,7 +372,6 @@ def execute_job(job: ScheduledJob) -> bool:
         logger.info(f"Executing job {job.cron_job_identifier} - {job.name}")
         logger.info(f"Endpoint: POST {endpoint}")
 
-        from gluesync_scheduler.core.internal_auth import internal_headers
         from gluesync_scheduler.core.run_context import initiator_headers
         from gluesync_scheduler.services.run_events import context_for_job
         headers = {**internal_headers(), **initiator_headers(context_for_job(job))}
@@ -370,6 +400,7 @@ def execute_job(job: ScheduledJob) -> bool:
 
 def run_job(job_identifier: str) -> bool:
     """Run a job by its identifier"""
+    started_at = datetime.now(timezone.utc)
     # Set up logging for this job run
     log_file = setup_logging(job_identifier)
     
@@ -395,10 +426,10 @@ def run_job(job_identifier: str) -> bool:
         # Update the job status in the database
         if success:
             logger.info(f"Job {job_identifier} executed successfully")
-            update_job_status(job_identifier, True)
+            update_job_status(job_identifier, True, started_at=started_at)
         else:
             logger.error(f"Job {job_identifier} execution failed")
-            update_job_status(job_identifier, False, "Job execution failed")
+            update_job_status(job_identifier, False, "Job execution failed", started_at=started_at)
         
         return success
     except Exception as e:
@@ -406,7 +437,7 @@ def run_job(job_identifier: str) -> bool:
         
         # Update the job status in the database
         try:
-            update_job_status(job_identifier, False, str(e))
+            update_job_status(job_identifier, False, str(e), started_at=started_at)
         except Exception as update_error:
             logger.error(f"Error updating job status: {str(update_error)}")
         

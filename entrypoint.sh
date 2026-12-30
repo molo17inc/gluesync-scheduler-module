@@ -306,12 +306,7 @@ else
     say "run-as=$RUN_AS ($REASON)"
 fi
 
-# Make sure run_job.sh and run_scheduler.py are executable
-if [ -f "$APP_DIR/run_job.sh" ]; then
-    echo "Making run_job.sh executable"
-    chmod +x "$APP_DIR/run_job.sh" || true
-fi
-
+# Make sure run_scheduler.py is executable
 if [ -f "$APP_DIR/run_scheduler.py" ]; then
     echo "Making run_scheduler.py executable"
     chmod +x "$APP_DIR/run_scheduler.py" || true

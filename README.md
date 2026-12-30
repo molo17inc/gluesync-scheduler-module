@@ -95,7 +95,6 @@ gluesync-scheduler-module/
 ├── logs/                      # Log files directory
 ├── main.py                    # Main entry point
 ├── run_scheduler.py           # Script to run the scheduler
-├── run_job.sh                 # Script to run jobs
 ├── setup.py                   # Package setup file
 └── requirements.txt           # Dependencies
 ```
@@ -717,6 +716,7 @@ The scheduler supports the following task types for job creation:
 - For group operations: Requires `group_ids` array
 - For pipeline operations: No additional IDs needed (operates on entire pipeline)
 - Snapshot operations support `with_snapshot` (boolean) and `snapshot_write_method` ("UPSERT" or "INSERT")
+- `group_redo` runs a snapshot only when `with_snapshot` is `true` (the default is `false`), in jobs, chained events and trigger flows alike; `entity_redo` and `pipeline_redo` always run one. Chained events and trigger flows used to run it regardless of the flag: the first start after the upgrade sets `with_snapshot` on the `group_redo` events already stored, so they keep their snapshot. A client that creates `group_redo` events, or sends existing ones again in an update, must now send `with_snapshot: true` to get a snapshot: without one, changes made while the group is stopped are not copied
 
 #### Example Job Creation Requests
 
@@ -1038,12 +1038,6 @@ Or using the CLI module directly:
 
 ```bash
 python3 -m gluesync_scheduler.cli.job_runner <job_identifier>
-```
-
-Or using the provided shell script:
-
-```bash
-./run_job.sh <job_identifier>
 ```
 
 ### Running Tests Locally
