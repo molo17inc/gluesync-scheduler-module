@@ -55,18 +55,6 @@ def platform_webhook_secret(flow_id: int, secret_token: str) -> str:
     ).hexdigest()
 
 
-def _flow_webhook_secret(flow_id: int) -> Optional[str]:
-    from gluesync_scheduler.db.database import SessionLocal
-    from gluesync_scheduler.models.models import TriggerFlow
-    db = SessionLocal()
-    try:
-        flow = db.query(TriggerFlow).filter(TriggerFlow.id == flow_id).first()
-        if flow is None or not flow.secret_token:
-            return None
-        return platform_webhook_secret(flow.id, flow.secret_token)
-    finally:
-        db.close()
-
 import requests
 from sqlalchemy.orm import Session
 
@@ -244,8 +232,9 @@ def _get_corehub_ssl_verify() -> bool:
 # HTTP statuses CoreHub returns for a successful webhook-list PUT.
 _WEBHOOK_PUT_OK = (200, 201, 202, 204)
 
-# No attempt to register a webhook starts later than this after the first one: saving a job waits for the
-# registration on the event loop, and until it ends Chronos answers nothing else.
+# No attempt to register a webhook starts later than this after the first one, though it can then still wait for another
+# change of the list: saving a job waits for the registration on the event loop, and until it ends Chronos answers
+# nothing else.
 _WEBHOOK_RETRY_SECONDS = 10
 
 
@@ -259,8 +248,8 @@ class _UnreadableWebhookList(Exception):
 
     def __init__(self, status_code: int):
         # Without the body of the answer: it can hold the secret headers of the webhooks.
-        super().__init__(f"Core Hub's webhook list could not be read (HTTP {status_code})")
-        self.status_code = status_code
+        self.answer = f"HTTP {status_code}" + (", but no list" if status_code == 200 else "")
+        super().__init__(f"Core Hub's webhook list could not be read ({self.answer})")
 
 
 async def _change_webhook_list(
@@ -481,6 +470,43 @@ def _completion_webhook(event, preceding) -> Optional[Dict[str, Any]]:
         "customHeaders": {
             "X-Event-ID": correlation_key,
             "EXT_MODULE": "chronos",
+        },
+        "skipTlsVerification": True,
+        "retryConfig": {
+            "maxRetries": 0,
+            "initialDelayMs": 0,
+            "backoffMultiplier": 1.0,
+            "maxDelayMs": 0,
+        },
+    }
+
+
+def _platform_event_webhook(flow_id: int) -> Optional[Dict[str, Any]]:
+    """The Core Hub webhook that fires the trigger flow, as the database has it now; None when it needs none."""
+    from gluesync_scheduler.db.database import SessionLocal
+    from gluesync_scheduler.models.models import TriggerFlow
+    db = SessionLocal()
+    try:
+        flow = db.query(TriggerFlow).filter(TriggerFlow.id == flow_id).first()
+        if flow is None or not flow.platform_event or not flow.secret_token:
+            return None
+        platform_event, secret = flow.platform_event, platform_webhook_secret(flow.id, flow.secret_token)
+    finally:
+        db.close()
+    return {
+        "id": f"{_CHRONOS_PLATFORM_WEBHOOK_PREFIX}{flow_id}",
+        "name": f"chronos-platform-event-{flow_id}",
+        # CoreHub expands {{chronos_address}} to the connected Chronos module.
+        "webhookUrl": _corehub_chronos_webhook_url("/api/webhooks/platform-event"),
+        "enabled": True,
+        "enabledEvents": [platform_event],
+        "pipelineFilter": [],
+        "entityFilter": [],
+        "groupFilter": [],
+        "customHeaders": {
+            "X-Trigger-Flow-ID": str(flow_id),
+            "EXT_MODULE": "chronos",
+            PLATFORM_WEBHOOK_SECRET_HEADER: secret,
         },
         "skipTlsVerification": True,
         "retryConfig": {
@@ -886,19 +912,15 @@ class ChainExecutionService:
     # Platform event trigger flow webhook management
     # ------------------------------------------------------------------
 
-    def sync_register_platform_event_webhook(
-        self, flow_id: int, platform_event: str
-    ) -> None:
-        """Register a persistent webhook in CoreHub for a platform event trigger flow.
+    def sync_register_platform_event_webhook(self, flow_id: int) -> None:
+        """Register a persistent webhook in CoreHub for a platform event trigger flow, as the database has it.
 
-        When the specified platform event fires in CoreHub, the webhook callback
+        When its platform event fires in CoreHub, the webhook callback
         triggers Chronos to execute the flow's chained actions.
         """
-        if not platform_event:
-            return
         try:
             _run_coroutine_blocking(
-                lambda: self._register_platform_event_webhook(flow_id, platform_event),
+                lambda: self._register_platform_event_webhook(flow_id),
                 "Failed to register platform event webhook in thread",
             )
         except Exception as exc:
@@ -925,19 +947,17 @@ class ChainExecutionService:
         from gluesync_scheduler.models.models import TriggerFlow
         db = SessionLocal()
         try:
-            flows = [(f.id, f.platform_event) for f in db.query(TriggerFlow).filter(TriggerFlow.platform_event.isnot(None)).all()]
+            flow_ids = [flow_id for (flow_id,) in db.query(TriggerFlow.id).filter(TriggerFlow.platform_event.isnot(None))]
         finally:
             db.close()
         done = 0
-        for flow_id, platform_event in flows:
-            if platform_event and await self._register_platform_event_webhook(flow_id, platform_event):
+        for flow_id in flow_ids:
+            if await self._register_platform_event_webhook(flow_id):
                 done += 1
         return done
 
-    async def _register_platform_event_webhook(
-        self, flow_id: int, platform_event: str
-    ) -> Optional[str]:
-        """Register a persistent webhook in CoreHub that listens for a platform event.
+    async def _register_platform_event_webhook(self, flow_id: int) -> Optional[str]:
+        """Register a persistent webhook in CoreHub that listens for the platform event of a trigger flow.
 
         When the event fires, CoreHub calls back to Chronos which then executes
         the trigger flow's chained actions.
@@ -948,64 +968,45 @@ class ChainExecutionService:
                 logger.error("Cannot register platform event webhook — corehub URL unknown")
                 return None
 
-            # CoreHub expands {{chronos_address}} to the connected Chronos module.
-            callback_url = _corehub_chronos_webhook_url("/api/webhooks/platform-event")
-            webhook_id = f"{_CHRONOS_PLATFORM_WEBHOOK_PREFIX}{flow_id}"
-            webhook_secret = _flow_webhook_secret(flow_id)
-            if not webhook_secret:
-                logger.error("Cannot register platform event webhook — flow %d not found", flow_id)
-                return None
-
-            new_webhook = {
-                "id": webhook_id,
-                "name": f"chronos-platform-event-{flow_id}",
-                "webhookUrl": callback_url,
-                "enabled": True,
-                "enabledEvents": [platform_event],
-                "pipelineFilter": [],
-                "entityFilter": [],
-                "groupFilter": [],
-                "customHeaders": {
-                    "X-Trigger-Flow-ID": str(flow_id),
-                    "EXT_MODULE": "chronos",
-                    PLATFORM_WEBHOOK_SECRET_HEADER: webhook_secret,
-                },
-                "skipTlsVerification": True,
-                "retryConfig": {
-                    "maxRetries": 0,
-                    "initialDelayMs": 0,
-                    "backoffMultiplier": 1.0,
-                    "maxDelayMs": 0,
-                },
-            }
-
             def _on_failure(attempt: int, max_attempts: int, reason: str) -> None:
                 logger.error(
                     "Failed to register platform event webhook (attempt %d/%d): %s", attempt, max_attempts, reason,
                 )
 
-            if await self._upsert_webhook_with_retry(new_webhook, corehub_url, _on_failure):
-                logger.info("Registered platform event webhook %s for flow %d (event=%s)", webhook_id, flow_id, platform_event)
-                return webhook_id
-            return None
+            registered = await self._upsert_webhook_with_retry(
+                lambda: _platform_event_webhook(flow_id), corehub_url, _on_failure)
+            if registered is None:
+                logger.info("Trigger flow %d needs no platform event webhook any more", flow_id)
+            if not registered:
+                return None
+            webhook_id = f"{_CHRONOS_PLATFORM_WEBHOOK_PREFIX}{flow_id}"
+            logger.info("Registered platform event webhook %s for flow %d", webhook_id, flow_id)
+            return webhook_id
         except Exception as exc:
             logger.exception("Exception registering platform event webhook: %s", exc)
             return None
 
-    async def _upsert_webhook_with_retry(self, new_webhook: dict, corehub_url: str, on_failure) -> bool:
-        """Upsert ``new_webhook`` into CoreHub's webhook list (GET, replace by id, PUT).
+    async def _upsert_webhook_with_retry(
+        self, stored_webhook: Callable[[], Optional[dict]], corehub_url: str, on_failure
+    ) -> Optional[bool]:
+        """Upsert a webhook into CoreHub's webhook list (GET, replace by id, PUT).
 
-        Tries up to 3 times, calling ``on_failure(attempt, max_attempts, reason)`` after each failed one, and starts none
-        after ``_WEBHOOK_RETRY_SECONDS``. Returns True once a PUT succeeds.
+        ``stored_webhook`` builds it from the database, for each attempt and while no other change can begin, so that an
+        edit made meanwhile is not undone. Tries up to 3 times, calling ``on_failure(attempt, max_attempts, reason)`` after
+        each failed one, and starts none after ``_WEBHOOK_RETRY_SECONDS``. Returns True once a PUT succeeds, and None when
+        the database asks for no webhook any more.
         """
-        def _upsert(webhooks: list) -> list:
-            return [w for w in webhooks if w.get("id") != new_webhook["id"]] + [new_webhook]
+        def _upsert(webhooks: list) -> Optional[list]:
+            webhook = stored_webhook()
+            return webhook and [w for w in webhooks if w.get("id") != webhook["id"]] + [webhook]
 
         max_attempts = 3
         retry_until = time.monotonic() + _WEBHOOK_RETRY_SECONDS
         for attempt in range(1, max_attempts + 1):
             try:
                 put_resp = await _change_webhook_list(corehub_url, _upsert)
+                if put_resp is None:
+                    return None
                 if put_resp.status_code in _WEBHOOK_PUT_OK:
                     return True
                 reason = f"HTTP {put_resp.status_code}: {put_resp.text[:200]}"
@@ -1013,9 +1014,10 @@ class ChainExecutionService:
                 reason = str(exc)
             on_failure(attempt, max_attempts, reason)
 
-            if attempt == max_attempts or time.monotonic() >= retry_until:
+            pause = 0.5 * attempt
+            if attempt == max_attempts or time.monotonic() + pause > retry_until:
                 break
-            await asyncio.sleep(0.5 * attempt)
+            await asyncio.sleep(pause)
 
         return False
 
@@ -1024,12 +1026,13 @@ class ChainExecutionService:
     ) -> None:
         """Register the webhook of each SYNC event of ``job`` whose preceding step needs one."""
         for event, preceding in _sync_events_with_preceding(events, job):
-            webhook = None if event.id in skip else _completion_webhook(event, preceding)
-            if webhook and not await self._register_corehub_webhook(event, webhook):
-                detail = self._webhook_errors.get(event.id, 'unknown error')
+            if event.id in skip or not _completion_webhook(event, preceding):
+                continue
+            await self._register_corehub_webhook(event.id)
+            if event.id in self._webhook_errors:
                 logger.error(
                     "Could not register persistent webhook for event %d: %s",
-                    event.id, detail,
+                    event.id, self._webhook_errors[event.id],
                 )
 
     async def _delete_webhooks_batch(self, webhook_ids: List[str]) -> None:
@@ -1062,7 +1065,7 @@ class ChainExecutionService:
                     put_resp.status_code, put_resp.text[:300],
                 )
         except _UnreadableWebhookList as exc:
-            logger.warning("Cannot read the webhook list for batch delete: HTTP %d", exc.status_code)
+            logger.warning("Cannot read the webhook list for batch delete: %s", exc.answer)
         except Exception as exc:
             logger.warning("Exception during batch webhook delete: %s", exc)
 
@@ -1243,35 +1246,37 @@ class ChainExecutionService:
             self._pending.pop(correlation_key, None)
             self._pre_arrival.pop(correlation_key, None)
 
-    async def _register_corehub_webhook(
-        self, event: ChainedJobEvent, new_webhook: Dict[str, Any]
-    ) -> Optional[str]:
-        """Register a persistent webhook configuration in the corehub.
+    async def _register_corehub_webhook(self, event_id: int) -> Optional[str]:
+        """Register the persistent webhook of a chained event in the corehub.
 
         The webhook is keyed by the chained event's database ID and stays
         in CoreHub until the event is deleted or updated.
-        Returns the webhook id on success, or None on failure.
+        Returns the webhook id on success, or None on failure or when the event needs no webhook any more.
         """
+        webhook_id = f"{_CHRONOS_WEBHOOK_PREFIX}{event_id}"
         try:
             corehub_url = _get_corehub_base()
             if not corehub_url:
-                self._webhook_errors[event.id] = "CoreHub URL unknown"
+                self._webhook_errors[event_id] = "CoreHub URL unknown"
                 logger.error("Cannot register webhook — corehub URL unknown")
                 return None
 
-            webhook_id = new_webhook["id"]
-
             def _on_failure(attempt: int, max_attempts: int, reason: str) -> None:
-                self._webhook_errors[event.id] = reason
+                self._webhook_errors[event_id] = reason
                 logger.error("Failed to register corehub webhook (attempt %d/%d): %s", attempt, max_attempts, reason)
 
-            if await self._upsert_webhook_with_retry(new_webhook, corehub_url, _on_failure):
-                self._webhook_errors.pop(event.id, None)
-                logger.info("Registered corehub webhook %s for event %d", webhook_id, event.id)
-                return webhook_id
-            return None
+            registered = await self._upsert_webhook_with_retry(
+                lambda: self._stored_webhooks()[0].get(webhook_id), corehub_url, _on_failure)
+            if registered is False:
+                return None
+            self._webhook_errors.pop(event_id, None)
+            if registered is None:
+                logger.info("Chained event %d needs no webhook any more", event_id)
+                return None
+            logger.info("Registered corehub webhook %s for event %d", webhook_id, event_id)
+            return webhook_id
         except Exception as exc:
-            self._webhook_errors[event.id] = str(exc)
+            self._webhook_errors[event_id] = str(exc)
             logger.exception("Exception registering corehub webhook: %s", exc)
             return None
 
@@ -1359,7 +1364,7 @@ class ChainExecutionService:
                     put_resp.status_code, put_resp.text[:300],
                 )
         except _UnreadableWebhookList as exc:
-            logger.warning("Cannot read the webhook list for cleanup: HTTP %d", exc.status_code)
+            logger.warning("Cannot read the webhook list for cleanup: %s", exc.answer)
         except Exception as exc:
             logger.warning("Exception during stale webhook cleanup: %s", exc)
 

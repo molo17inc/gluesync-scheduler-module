@@ -38,6 +38,7 @@ class ChronosWebhookUrlTemplateTests(unittest.TestCase):
         )
         from gluesync_scheduler.services.chain_execution_service import (
             ChainExecutionService,
+            _completion_webhook,
         )
 
         service = ChainExecutionService()
@@ -54,6 +55,8 @@ class ChronosWebhookUrlTemplateTests(unittest.TestCase):
             execution_mode=ExecutionMode.SYNC,
             webhook_timeout_seconds=3600,
         )
+
+        job = SimpleNamespace(task_type=TaskType.PIPELINE_EXIT_MAINTENANCE, pipeline_id="pipe-1")
 
         captured = {}
 
@@ -87,8 +90,9 @@ class ChronosWebhookUrlTemplateTests(unittest.TestCase):
         ), mock.patch(
             "gluesync_scheduler.services.chain_execution_service.requests.put",
             side_effect=fake_put,
-        ):
-            job = SimpleNamespace(task_type=TaskType.PIPELINE_EXIT_MAINTENANCE, pipeline_id="pipe-1")
+        ), mock.patch.object(ChainExecutionService, "_stored_webhooks", return_value=(
+            {"chronos-sync-3": _completion_webhook(event, job)}, set(),
+        )):
             asyncio.run(service._register_webhooks_batch([event], job))
 
         registered = captured["json"][-1]
@@ -138,12 +142,15 @@ class ChronosWebhookUrlTemplateTests(unittest.TestCase):
             "gluesync_scheduler.services.chain_execution_service.requests.put",
             side_effect=fake_put,
         ), mock.patch(
-            "gluesync_scheduler.services.chain_execution_service._flow_webhook_secret",
+            "gluesync_scheduler.db.database.SessionLocal",
+        ) as session, mock.patch(
+            "gluesync_scheduler.services.chain_execution_service.platform_webhook_secret",
             return_value="s3cret",
         ):
-            webhook_id = asyncio.run(
-                service._register_platform_event_webhook(1, "ENTITY_SNAPSHOT_COMPLETED")
+            session.return_value.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
+                id=1, platform_event="ENTITY_SNAPSHOT_COMPLETED", secret_token="token",
             )
+            webhook_id = asyncio.run(service._register_platform_event_webhook(1))
 
         self.assertEqual(webhook_id, "chronos-platform-1")
         registered = captured["json"][-1]

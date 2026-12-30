@@ -8,13 +8,20 @@ from unittest.mock import patch
 
 import pytest
 import requests
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
+from gluesync_scheduler.models.models import Base, TriggerFlow
+from gluesync_scheduler.models.trigger_schemas import TriggerFlowCreate, TriggerFlowUpdate
 from gluesync_scheduler.services import chain_execution_service
-from gluesync_scheduler.services.chain_execution_service import ChainExecutionService
+from gluesync_scheduler.services.chain_execution_service import ChainExecutionService, platform_webhook_secret
+from gluesync_scheduler.services.trigger_flow_service import TriggerFlowService
 
 CUSTOMER = {"id": "customer-alerts", "webhookUrl": "https://example.com/hook"}
 NEW = {"id": "chronos-sync-7", "webhookUrl": "{{chronos_address}}/api/webhooks/notify"}
 SECRET = "s3cret-header"
+PLATFORM = {"id": "chronos-platform-1", "customHeaders": {"X-Chronos-Webhook-Secret": SECRET}}
 
 
 def _not_json():
@@ -29,6 +36,10 @@ UNREADABLE = {
 }
 
 
+def _named(answer):
+    return f"HTTP {answer[0]}" + (", but no list" if answer[0] == 200 else "")
+
+
 class CoreHub:
     """Answers the reads with ``unreadable`` in turn, each after ``seconds``, then with the list it holds.
 
@@ -37,6 +48,7 @@ class CoreHub:
 
     def __init__(self, webhooks, *unreadable, lost_saves=0, seconds=0):
         self.webhooks = webhooks
+        self.stored = {NEW["id"]: NEW}  # what the database of Chronos asks for
         self.lost_saves = lost_saves
         self.seconds = seconds
         self.now = 0
@@ -79,6 +91,7 @@ def connect():
             (chain_execution_service.requests, "put", hub.put),
             (chain_execution_service.asyncio, "sleep", _no_wait),
             (chain_execution_service, "time", SimpleNamespace(monotonic=lambda: hub.now)),
+            (ChainExecutionService, "_stored_webhooks", staticmethod(lambda: (hub.stored, set()))),
         ):
             patches.append(patch.object(target, name, value))
             patches[-1].start()
@@ -91,7 +104,7 @@ def connect():
 
 def _register(service, event_id=7):
     try:
-        registered = asyncio.run(service._register_corehub_webhook(SimpleNamespace(id=event_id), NEW))
+        registered = asyncio.run(service._register_corehub_webhook(event_id))
         return registered, service._webhook_errors.get(event_id)
     finally:
         service._webhook_errors.pop(event_id, None)
@@ -103,7 +116,7 @@ def test_a_list_that_cannot_be_read_is_never_saved(connect, caplog, answer):
     registered, error = _register(connect(hub))
     assert hub.webhooks == [CUSTOMER]
     assert (registered, hub.reads, hub.saves) == (None, 3, 0)
-    assert error == f"Core Hub's webhook list could not be read (HTTP {answer[0]})"
+    assert error == f"Core Hub's webhook list could not be read ({_named(answer)})"
     assert SECRET not in caplog.text
 
 
@@ -173,8 +186,8 @@ def test_the_first_webhook_is_added_to_an_empty_list(connect):
 def test_a_platform_event_webhook_keeps_the_list_too(connect, caplog, failed_reads, registered, webhook_ids):
     hub = CoreHub([CUSTOMER], *[UNREADABLE["an error"]] * failed_reads)
     service = connect(hub)
-    with patch.object(chain_execution_service, "_flow_webhook_secret", return_value=SECRET):
-        assert asyncio.run(service._register_platform_event_webhook(1, "TABLE_TRUNCATED")) == registered
+    with patch.object(chain_execution_service, "_platform_event_webhook", return_value=PLATFORM):
+        assert asyncio.run(service._register_platform_event_webhook(1)) == registered
     assert [webhook["id"] for webhook in hub.webhooks] == webhook_ids
     assert (f"Failed to register platform event webhook (attempt {failed_reads}/3): "
             "Core Hub's webhook list could not be read (HTTP 500)") in caplog.text
@@ -186,7 +199,7 @@ def test_removing_a_webhook_saves_nothing_when_the_list_cannot_be_read(connect, 
     hub = CoreHub([CUSTOMER, NEW], answer)
     asyncio.run(connect(hub)._delete_webhooks_batch([NEW["id"]]))
     assert (hub.webhooks, hub.saves) == ([CUSTOMER, NEW], 0)
-    assert f"webhook list for batch delete: HTTP {answer[0]}" in caplog.text
+    assert f"webhook list for batch delete: {_named(answer)}" in caplog.text
     assert SECRET not in caplog.text
 
 
@@ -194,10 +207,9 @@ def test_removing_a_webhook_saves_nothing_when_the_list_cannot_be_read(connect, 
 def test_the_cleanup_at_startup_saves_nothing_when_the_list_cannot_be_read(connect, caplog, answer):
     hub = CoreHub([CUSTOMER], answer)
     service = connect(hub)
-    with patch.object(ChainExecutionService, "_stored_webhooks", return_value=({NEW["id"]: NEW}, set())):
-        assert asyncio.run(service.cleanup_stale_webhooks()) == 0
+    assert asyncio.run(service.cleanup_stale_webhooks()) == 0
     assert (hub.webhooks, hub.saves) == ([CUSTOMER], 0)
-    assert f"webhook list for cleanup: HTTP {answer[0]}" in caplog.text
+    assert f"webhook list for cleanup: {_named(answer)}" in caplog.text
     assert SECRET not in caplog.text
 
 
@@ -244,7 +256,7 @@ def _save_a_job_during(service, hub, change):
         begun = asyncio.create_task(change())
         await asyncio.to_thread(hub.reading.wait, 5)
         chain_execution_service._run_coroutine_blocking(
-            lambda: service._register_corehub_webhook(SimpleNamespace(id=7), NEW), "not registered")
+            lambda: service._register_corehub_webhook(7), "not registered")
         await begun
 
     _finish(lambda: asyncio.run(_main()))
@@ -254,14 +266,14 @@ def test_webhooks_registered_at_the_same_moment_are_all_kept(connect):
     """Each request that saves a job changes the list on an event loop of its own."""
     hub = BusyCoreHub([CUSTOMER], changes=4)
     service = connect(hub)
-    new = [{"id": f"chronos-sync-{event_id}"} for event_id in range(4)]
+    hub.stored = {f"chronos-sync-{event_id}": {"id": f"chronos-sync-{event_id}"} for event_id in range(4)}
     registered = []
 
     def _save(event_id):
-        registered.append(asyncio.run(service._register_corehub_webhook(SimpleNamespace(id=event_id), new[event_id])))
+        registered.append(asyncio.run(service._register_corehub_webhook(event_id)))
 
     _finish(*[lambda event_id=event_id: _save(event_id) for event_id in range(4)])
-    assert sorted(registered) == [webhook["id"] for webhook in new]
+    assert sorted(registered) == list(hub.stored)
     assert sorted(webhook["id"] for webhook in hub.webhooks) == sorted([CUSTOMER["id"], *registered])
 
 
@@ -277,11 +289,107 @@ def test_the_cleanup_at_startup_keeps_the_error_of_a_later_registration(connect)
     hub = BusyCoreHub([CUSTOMER], changes=2)
     service = connect(hub)
     stored = {"id": NEW["id"], "customHeaders": {"X-Event-ID": "7"}}
+    hub.stored = {NEW["id"]: stored}
     save, refusal = hub.put, SimpleNamespace(status_code=500, text="boom")
-    with patch.object(ChainExecutionService, "_stored_webhooks", return_value=({NEW["id"]: stored}, set())), \
-            patch.object(chain_execution_service.requests, "put",
-                         side_effect=lambda *args, **options: refusal if hub.saves else save(*args, **options)), \
+    with patch.object(chain_execution_service.requests, "put",
+                      side_effect=lambda *args, **options: refusal if hub.saves else save(*args, **options)), \
             patch.dict(ChainExecutionService._webhook_errors, clear=True):
         _save_a_job_during(service, hub, service.cleanup_stale_webhooks)
         assert ChainExecutionService._webhook_errors == {7: "HTTP 500: boom"}
     assert hub.webhooks == [CUSTOMER, stored]
+
+
+@pytest.fixture
+def database():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine)
+    with patch("gluesync_scheduler.db.database.SessionLocal", session_factory):
+        yield session_factory
+    engine.dispose()
+
+
+def _regenerate_the_token(db):
+    db.query(TriggerFlow).update({"secret_token": "new"})
+
+
+def _listen_for_another_event(db):
+    db.query(TriggerFlow).update({"platform_event": "ENTITY_CDC_STOPPED"})
+
+
+def _delete_the_flow(db):
+    db.query(TriggerFlow).delete()
+
+
+def _clear_the_event(db):
+    db.query(TriggerFlow).update({"platform_event": None})
+
+
+@pytest.mark.parametrize("edit, token, event", [
+    (_regenerate_the_token, "new", "TABLE_TRUNCATED"),
+    (_listen_for_another_event, "old", "ENTITY_CDC_STOPPED"),
+    (_delete_the_flow, None, None),
+    (_clear_the_event, None, None),
+], ids=["token", "event", "deleted", "event cleared"])
+def test_a_flow_edited_between_two_attempts_is_registered_as_it_is_now(connect, database, edit, token, event):
+    """At startup the flows are registered while the user can already edit them."""
+    def _edit_then_fail():
+        with database() as db:
+            edit(db)
+            db.commit()
+        _dropped()
+
+    with database() as db:
+        db.add(TriggerFlow(id=1, name="flow", secret_token="old", platform_event="TABLE_TRUNCATED"))
+        db.commit()
+    hub = CoreHub([CUSTOMER], (None, _edit_then_fail))
+    assert asyncio.run(connect(hub).reregister_platform_event_webhooks()) == (1 if token else 0)
+    assert hub.webhooks[0] is CUSTOMER
+    assert [(webhook["enabledEvents"], webhook["customHeaders"]["X-Chronos-Webhook-Secret"]) for webhook in hub.webhooks[1:]] \
+        == ([([event], platform_webhook_secret(1, token))] if token else [])
+
+
+@pytest.mark.parametrize("now", [{NEW["id"]: {**NEW, "pipelineFilter": ["r"]}}, {}], ids=["edited", "deleted"])
+def test_an_event_edited_between_two_attempts_is_registered_as_it_is_now(connect, now):
+    def _edit_then_fail():
+        hub.stored = now
+        _dropped()
+
+    hub = CoreHub([CUSTOMER], (None, _edit_then_fail))
+    assert _register(connect(hub)) == (NEW["id"] if now else None, None)
+    assert hub.webhooks == [CUSTOMER, *now.values()]
+
+
+def _create(session_factory, number):
+    with session_factory() as db:
+        TriggerFlowService(db).create_flow(TriggerFlowCreate(name=f"flow {number}", platform_event="TABLE_TRUNCATED", events=[
+            {"task_type": "pipeline_stop", "pipeline_id": "p", "execution_mode": "async"}]))
+
+
+def _regenerate(session_factory, number):
+    with session_factory() as db:
+        TriggerFlowService(db).regenerate_token(number)
+
+
+def _change_the_event(session_factory, number):
+    with session_factory() as db:
+        TriggerFlowService(db).update_flow(number, TriggerFlowUpdate(platform_event="ENTITY_CDC_STOPPED"))
+
+
+@pytest.mark.parametrize("save", [_create, _regenerate, _change_the_event])
+def test_flows_that_wait_for_the_list_hold_no_database_connection(connect, tmp_path, save):
+    """The change whose turn it is reads the database: the waiting ones must not hold every connection of the pool."""
+    engine = create_engine(f"sqlite:///{tmp_path}/chronos.db", connect_args={"check_same_thread": False},
+                           pool_size=2, max_overflow=0, pool_timeout=1)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine)
+    if save is not _create:
+        with session_factory() as db:
+            db.add_all(TriggerFlow(id=n, name=f"flow {n}", secret_token="old", platform_event="TABLE_TRUNCATED") for n in (1, 2))
+            db.commit()
+    hub = BusyCoreHub([CUSTOMER], changes=2)
+    connect(hub)
+    with patch("gluesync_scheduler.db.database.SessionLocal", session_factory):
+        _finish(*[lambda number=number: save(session_factory, number) for number in (1, 2)])
+    engine.dispose()
+    assert sorted(webhook["id"] for webhook in hub.webhooks) == ["chronos-platform-1", "chronos-platform-2", CUSTOMER["id"]]

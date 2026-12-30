@@ -80,8 +80,8 @@ class Hub:
         return {"status": "success", "status_code": 200,
                 "entities": [{"entityId": e, "errorState": None, **s} for e, s in self.statuses.items()]}
 
-    async def register(self, webhook, *_args):
-        self.webhooks.append(webhook)
+    async def register(self, stored_webhook, *_args):
+        self.webhooks.append(stored_webhook())
         return True
 
     async def wait_for_webhook(self, key, timeout_seconds):
@@ -105,6 +105,13 @@ def _job(task_type, entity_ids=None):
                            entity_ids=entity_ids and json.dumps(entity_ids))
 
 
+def _in_the_database(service, job, *events):
+    """The database of Chronos holds this job and its chain, for the webhooks that are built from it."""
+    webhooks = [chain_execution_service._completion_webhook(*pair)
+                for pair in chain_execution_service._sync_events_with_preceding(events, job)]
+    return patch.object(service, "_stored_webhooks", return_value=({w["id"]: w for w in webhooks if w}, set()))
+
+
 def _run(hub, job, *events, execute=None):
     """Registers the webhooks of the job, then runs its chain: its errors, and (position, second) of each event sent."""
     sent = []
@@ -123,6 +130,7 @@ def _run(hub, job, *events, execute=None):
             patch.object(chain_execution_service, "time", SimpleNamespace(monotonic=lambda: hub.now)), \
             patch.object(chain_execution_service, "_get_corehub_base", return_value="http://hub"), \
             patch.object(asyncio, "sleep", hub.advance), \
+            _in_the_database(service, job, *events), \
             patch.object(service, "_upsert_webhook_with_retry", hub.register), \
             patch.object(service, "_wait_for_webhook", hub.wait_for_webhook), \
             patch.object(service, "_execute_chained_event", side_effect=record):
@@ -301,9 +309,11 @@ def test_an_exit_from_maintenance_that_is_not_reported_fails_the_event_at_the_ti
 @pytest.mark.parametrize("task_type", list(TaskType))
 def test_only_an_exit_from_maintenance_needs_a_webhook(task_type):
     hub = Hub()
+    job, event = _job(task_type), _after(pipeline_id="q", entity_ids=["x"])
     with patch.object(chain_execution_service, "_get_corehub_base", return_value="http://hub"), \
+            _in_the_database(hub.service, job, event), \
             patch.object(hub.service, "_upsert_webhook_with_retry", hub.register):
-        asyncio.run(hub.service._register_webhooks_batch([_after(pipeline_id="q", entity_ids=["x"])], _job(task_type)))
+        asyncio.run(hub.service._register_webhooks_batch([event], job))
     filters = [(w["pipelineFilter"], w["entityFilter"], w["groupFilter"]) for w in hub.webhooks]
     assert filters == ([(["p"], [], [])] if task_type == TaskType.PIPELINE_EXIT_MAINTENANCE else [])
 
@@ -393,7 +403,8 @@ def core_hub_webhooks():
     stored = {}
     service = chain_execution_service.chain_execution_service
 
-    async def upsert(webhook, *_args):
+    async def upsert(stored_webhook, *_args):
+        webhook = stored_webhook()
         stored[webhook["id"]] = webhook
         return True
 
@@ -421,7 +432,7 @@ def _edit(db, **change):
 ], ids=["pipeline", "task type", "neither"])
 def test_an_edit_of_the_job_that_keeps_its_chain_refreshes_the_webhooks(session_factory, core_hub_webhooks, change, pipelines):
     core_hub_webhooks["chronos-sync-4"] = _hook("chronos-sync-4", ["PIPELINE_EXIT_MAINTENANCE"], "old")
-    with session_factory() as db:
+    with session_factory() as db, patch("gluesync_scheduler.db.database.SessionLocal", session_factory):
         _store(db, 2, TaskType.PIPELINE_EXIT_MAINTENANCE, (4, TaskType.PIPELINE_START, SYNC))
         _edit(db, **change)
     assert [w["pipelineFilter"] for w in core_hub_webhooks.values()] == pipelines
