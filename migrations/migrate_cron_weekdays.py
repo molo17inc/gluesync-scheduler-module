@@ -32,8 +32,6 @@ logger = logging.getLogger(__name__)
 MARKER_KEY = "cron_weekdays_standard"
 _SQLITE_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
 _OLD_NAMES = {"0": "sun", "1": "mon", "2": "tue", "3": "wed", "4": "thu", "5": "fri", "6": "sat"}
-# The weekdays that always fired on the right days: *, and lists of single numbers and names
-_READ_RIGHT = re.compile(r"\*|([0-6]|[a-z]{3})(,([0-6]|[a-z]{3}))*", re.IGNORECASE)
 _NUMBER_RANGE = re.compile(r"\d+-\d+")
 # The window of the catch-up, and its bound on the fires it steps through
 _GRACE = timedelta(hours=1)
@@ -50,7 +48,7 @@ def _old_day_of_week(field):
 
 
 def _old_days(field):
-    """The days the job fired on, for the log."""
+    """The days the job fired on, written as _new_day_of_week does, or why there were none."""
     try:
         trigger = CronTrigger(day_of_week=_old_day_of_week(field), hour=0, minute=0, timezone=timezone.utc)
     except ValueError:
@@ -98,13 +96,11 @@ def _stored_utc(value):
 
 def _missed_with_old_days(job, tz, now):
     """The latest fire that was due with the old days and did not run, or None."""
-    start, last_run = _stored_utc(job.next_run), _stored_utc(job.last_run)
-    if not job.enabled or start is None:
+    if not job.enabled or job.next_run is None:
         return None
-    if start > now:
-        # The next_run stored by a create or an edit already had the new days: an old one may have passed
-        # before it. Every write of Chronos to the job, its runs included, moved updated_at
-        start = _stored_utc(job.updated_at)
+    # The next_run stored by a create or an edit already had the new days: an old one may have passed
+    # before it. Every write of Chronos to the job, its runs included, moved updated_at
+    start, last_run = min(_stored_utc(job.next_run), _stored_utc(job.updated_at)), _stored_utc(job.last_run)
     try:
         day_of_week = _old_day_of_week(job.cron_expression.split()[4])
         trigger = _trigger(job.cron_expression, day_of_week, job.day_or, tz)
@@ -118,8 +114,12 @@ def _missed_with_old_days(job, tz, now):
 
 
 def _move_job(conn, job, now):
+    field = job.cron_expression.split()[4]
+    old_days, new_days = _old_days(field), _new_day_of_week(field)
+    if old_days == new_days:
+        return
     tz = get_zone(firing_timezone_name(job.timezone_name))
-    new_trigger = _trigger(job.cron_expression, _new_day_of_week(job.cron_expression.split()[4]), job.day_or, tz)
+    new_trigger = _trigger(job.cron_expression, new_days, job.day_or, tz)
     next_run = new_trigger.get_next_fire_time(None, now)
     missed = _missed_with_old_days(job, tz, now) or _stored_utc(job.missed_run_at)
     conn.execute(
@@ -127,9 +127,8 @@ def _move_job(conn, job, now):
         {"next_run": _utc_text(next_run), "missed": _utc_text(missed), "id": job.id},
     )
     logger.warning("Job %s: '%s' now fires on the days of standard cron (%s), before this version on %s; "
-                   "next run %s, missed run %s", job.id, job.cron_expression,
-                   _new_day_of_week(job.cron_expression.split()[4]), _old_days(job.cron_expression.split()[4]),
-                   next_run, missed)
+                   "next run %s (it was %s UTC), missed run %s",
+                   job.id, job.cron_expression, new_days, old_days, next_run, job.next_run, missed)
 
 
 def _utc_text(value):
@@ -138,13 +137,11 @@ def _utc_text(value):
 
 def _move_jobs(conn, now):
     jobs = conn.execute(text(
-        "SELECT id, cron_expression, timezone_name, day_or, enabled, updated_at, next_run, last_run, "
-        "missed_run_at "
+        "SELECT id, cron_expression, timezone_name, day_or, enabled, updated_at, next_run, last_run, missed_run_at "
         "FROM scheduled_jobs"
     )).fetchall()
     for job in jobs:
-        fields = (job.cron_expression or "").split()
-        if len(fields) != 5 or _READ_RIGHT.fullmatch(fields[4]):
+        if len((job.cron_expression or "").split()) != 5:
             continue
         try:
             _move_job(conn, job, now)

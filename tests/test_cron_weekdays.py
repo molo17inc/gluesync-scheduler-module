@@ -227,6 +227,14 @@ def test_an_old_day_before_the_next_run_of_an_edit_is_replayed(upgrade):
     assert replays == [day(13)]
 
 
+@pytest.mark.parametrize("now", [day(14, 20), day(15, 8, 59), day(15, 9, 10), day(15, 20)])
+def test_an_exit_missed_before_the_next_run_of_an_edit_is_replayed(upgrade, now):
+    """The same edit, whether the Monday it stored has passed or not."""
+    replays, _ = upgrade("0 9 * * 1-5", day(15), now=now, updated_at=day(12, 11),
+                         task_type=TaskType.PIPELINE_EXIT_MAINTENANCE)
+    assert replays == [day(13)]
+
+
 def test_an_old_day_before_the_edit_is_not_replayed(upgrade):
     replays, _ = upgrade("0 9 * * 1-5", day(15), now=day(13, 9, 10), updated_at=day(13, 9, 5))
     assert replays == []
@@ -271,11 +279,12 @@ def test_the_day_of_month_counts_for_the_old_days_too(upgrade):
 
 
 @pytest.mark.parametrize("columns", [
-    {"cron": "0 9 * * 1,3,5"}, {"cron": "0 9 * * *"}, {"cron": "0 9 * * mon"}, {"cron": "0 9 * * 9-1"},
+    {"cron": "0 9 * * 1,3,5"}, {"cron": "0 9 * * 0-6"}, {"cron": "0 9 * * *,1"}, {"cron": "0 9 * * *"}, {"cron": "0 9 * * mon"}, {"cron": "0 9 * * 9-1"},
 ], ids=lambda columns: columns["cron"])
-def test_the_other_jobs_are_left_as_they_are(upgrade, columns):
+def test_the_other_jobs_are_left_as_they_are(upgrade, caplog, columns):
     _, job = upgrade(next_run=day(5), now=day(8, 9, 10), **columns)
     assert (job.next_run.replace(tzinfo=UTC), job.missed_run_at) == (day(5), None)
+    assert "now fires on" not in caplog.text
 
 
 def test_a_disabled_job_shows_its_new_next_run_and_replays_nothing(upgrade):

@@ -813,12 +813,13 @@ To schedule jobs for specific days of the week, you can use comma-separated valu
 - `0 6 * * */2` - Run at 6:00 AM on Sunday, Tuesday, Thursday and Saturday (every second day, counted from Sunday)
 - `0 8 * * mon-fri` - Run at 8:00 AM on weekdays, with names
 
-Versions before this one fired ranges and steps of numbers one day late: `1-5` ran Tuesday to Saturday. Jobs with such a schedule fire on the days above from the first start of this version on, which logs each of them with its old and new days. Two kinds of job need a look before the update:
+Versions before this one fired ranges and steps of numbers one day late: `1-5` ran Tuesday to Saturday. Jobs with such a schedule fire on the days above from the first start of this version on, which logs each of them with its old and new days. Three kinds of job need a look before the update:
 
 - a range shifted on purpose to make up for this, such as `0-4` to run Monday to Friday: write `1-5` instead, or it runs Sunday to Thursday
 - a job that never ran because its weekdays were refused (`7`, `5-7`, `mon-fri`, `1-5/2`, saved by editing a job): it runs from the update on, unless it is disabled
+- two jobs that work as a pair, such as an enter and an exit maintenance: do not update between the two. The second one moves to its new days too, so an exit due on the next morning can wait for days. Run it by hand in that case
 
-The run a job missed during the update itself is still replayed by the days it had before.
+A run missed while Chronos was down for the update is replayed by the days the job had before, within the usual limits: at most one hour late, an exit from maintenance whatever its age.
 
 #### Day-of-month and day-of-week (`day_or`)
 
