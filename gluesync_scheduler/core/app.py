@@ -48,7 +48,7 @@ from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
 from gluesync_scheduler.core.health import router as health_router
 from gluesync_scheduler.core.metrics import router as metrics_router
 from gluesync_scheduler.core.path_resolver import resolve_gluesync_file
-from gluesync_scheduler.core.runs_in_progress import wait_for_runs
+from gluesync_scheduler.core.runs_in_progress import runs_ended, runs_in_progress
 from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.services.job_service import JobService
 from gluesync_scheduler.services.scheduler_service import scheduler_service, plan_missed_runs
@@ -599,10 +599,12 @@ async def _disconnect_sdk():
     A group job calls Core Hub from its own thread: without the SDK token the rest of its groups
     would fail. The wait leaves the loop free, since a run may need it.
     """
-    runs = await wait_for_runs(RUNS_TIMEOUT_SECONDS)
-    if runs:
+    try:
+        async with asyncio.timeout(RUNS_TIMEOUT_SECONDS):
+            await runs_ended()
+    except asyncio.TimeoutError:
         logger.warning("%d job run(s) still in progress after %s seconds: leaving the Core Hub connection "
-                       "to them, it closes with the process", runs, RUNS_TIMEOUT_SECONDS)
+                       "to them, it closes with the process", runs_in_progress(), RUNS_TIMEOUT_SECONDS)
         return
     try:
         await asyncio.wait_for(gluesync_sdk_client.shutdown(), timeout=SDK_DISCONNECT_TIMEOUT_SECONDS)

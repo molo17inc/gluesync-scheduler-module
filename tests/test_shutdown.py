@@ -36,7 +36,7 @@ async def stack():
             patch.object(health_check_module, "health_check", health_check), \
             patch.object(app_module, "gluesync_sdk_client", sdk_client), \
             patch.object(app_module, "scheduler_service", SimpleNamespace(scheduler=scheduler)), \
-            patch.object(corehub_introspect, "get_introspector", lambda: introspector), \
+            patch.object(corehub_introspect, "get_introspector", return_value=introspector), \
             patch.object(app_module, "_corehub_link_task", None), \
             patch.object(app_module, "_catchup_task", None):
         health_check.start()
