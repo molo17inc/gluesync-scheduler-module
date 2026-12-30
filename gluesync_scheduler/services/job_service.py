@@ -731,15 +731,8 @@ class JobService:
             )
 
     def _normalize_update_json_fields(self, update_data: dict) -> None:
-        if "entity_ids" in update_data:
-            update_data["entity_ids"] = json.dumps(update_data["entity_ids"]) if update_data["entity_ids"] else None
-        if "group_ids" in update_data:
-            update_data["group_ids"] = json.dumps(update_data["group_ids"]) if update_data["group_ids"] else None
-        if "agent_input" in update_data:
-            update_data["agent_input"] = json.dumps(update_data["agent_input"]) if update_data["agent_input"] else None
-        if "payload_allow_list" in update_data:
-            update_data["payload_allow_list"] = json.dumps(update_data["payload_allow_list"]) if update_data["payload_allow_list"] else None
-        _store_optional_json(update_data, "visualize_parameters")
+        for key in ("entity_ids", "group_ids", "agent_input", "payload_allow_list", "visualize_parameters"):
+            _store_optional_json(update_data, key)
         if "snapshot_write_method" in update_data and update_data["snapshot_write_method"] is None:
             update_data["snapshot_write_method"] = 'UPSERT'
         if update_data.get("day_or", True) is None:
@@ -1174,7 +1167,7 @@ class JobService:
         
         # Check for group task types without group_ids
         if job.task_type in [TaskType.GROUP_START, TaskType.GROUP_STOP, TaskType.GROUP_SNAPSHOT]:
-            if not job.group_ids or job.group_ids == 'null' or job.group_ids == '[]':
+            if job.group_ids in (None, '', 'null', '[]'):
                 error_msg = f"Job {job_id} is configured as {job.task_type} but has no group_ids. Raw value: {repr(job.group_ids)}"
                 logger.error(error_msg)
                 chronos_metrics.record_job_run(job.task_type, manual, chronos_metrics.OUTCOME_FAILURE, 0.0)

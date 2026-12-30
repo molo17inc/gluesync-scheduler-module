@@ -81,11 +81,9 @@ def https_env(certificate, monkeypatch):
 
 
 def test_run_scheduler_starts_https_with_the_chronos_ciphers(https_env, monkeypatch):
-    sys.path.insert(0, ROOT)
-    try:
-        import run_scheduler
-    finally:
-        sys.path.remove(ROOT)
+    monkeypatch.syspath_prepend(ROOT)
+    import run_scheduler
+
     monkeypatch.setattr(run_scheduler.dr_guard, "activate", lambda: None)
     with pytest.raises(SystemExit):
         run_scheduler.main()
