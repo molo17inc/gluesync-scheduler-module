@@ -21,12 +21,12 @@
 
 The command line runner (cli/job_runner.py) has a route for every task type, and waits as long as the schedule.
 
-Maintenance, group start, group stop and group snapshot jobs are run here both ways, by the schedule
-(JobService) and by the command, against the real internal routes with only the calls to Core Hub
-replaced: they must send the same commands. group_redo is left out, since its route always asks for a
-snapshot while the schedule follows the job's with_snapshot.
+Maintenance and group jobs are run here both ways, by the schedule (JobService) and by the command,
+against the real internal routes with only the calls to Core Hub replaced: they must send the same
+commands.
 """
 
+import asyncio
 import json
 import os
 from types import SimpleNamespace
@@ -37,6 +37,7 @@ from gluesync_scheduler.models.models import ScheduledJob, TaskType
 
 BASE_URL = "http://127.0.0.1:8000/api"
 GROUPS = ["g1", "g2"]
+REDO_COMMANDS = ["sync/stop-group", "sync/redo-group"] * 2
 GROUP_TASK_TYPES = [TaskType.GROUP_START, TaskType.GROUP_STOP, TaskType.GROUP_SNAPSHOT]
 
 
@@ -136,6 +137,10 @@ def test_the_runner_and_the_chains_use_the_same_route(runner, task_type):
     (TaskType.GROUP_STOP, {"group_ids": json.dumps(GROUPS)}, ["sync/stop-group"] * 2),
     (TaskType.GROUP_SNAPSHOT, {"group_ids": json.dumps(GROUPS), "snapshot_write_method": "INSERT"},
      ["sync/stop-group", "sync/one-time-snapshot-group"] * 2),
+    (TaskType.GROUP_REDO, {"group_ids": json.dumps(GROUPS)}, REDO_COMMANDS),
+    (TaskType.GROUP_REDO,
+     {"group_ids": json.dumps(GROUPS), "with_snapshot": True, "snapshot_write_method": "INSERT"},
+     REDO_COMMANDS),
 ])
 def test_the_command_sends_core_hub_what_the_schedule_sends(runner, hub, internal_api, task_type, fields, commands):
     assert _run_scheduled(_job(task_type, **fields)) is True
@@ -145,7 +150,23 @@ def test_the_command_sends_core_hub_what_the_schedule_sends(runner, hub, interna
     assert runner.execute_job(_job(task_type, **fields)) is True
 
     assert hub.calls == scheduled
-    assert [path for _, path, _ in hub.calls] == [f"/pipelines/p1/commands/{command}" for command in commands]
+    sent = [path for _, path, _ in hub.calls if "/commands/" in path]
+    assert sent == [f"/pipelines/p1/commands/{command}" for command in commands]
+
+
+@pytest.mark.parametrize("with_snapshot", [False, True])
+def test_a_chained_group_redo_follows_its_with_snapshot(hub, internal_api, caplog, with_snapshot):
+    from gluesync_scheduler.models.models import ExecutionMode
+    from gluesync_scheduler.services.chain_execution_service import ExecutableEvent, chain_execution_service
+
+    event = ExecutableEvent(
+        id=1, position=0, task_type=TaskType.GROUP_REDO, pipeline_id="p1", entity_ids=None, group_ids='["g1"]',
+        with_snapshot=with_snapshot, snapshot_write_method="UPSERT", execution_mode=ExecutionMode.ASYNC,
+    )
+    assert asyncio.run(chain_execution_service._execute_chained_event(event)) is True
+    redo = [params for _, path, params in hub.calls if path.endswith("/redo-group")]
+    assert [params["withSnapshot"] for params in redo] == [str(with_snapshot).lower()]
+    assert ("runs without a snapshot" in caplog.text) is not with_snapshot
 
 
 @pytest.mark.parametrize("task_type", [

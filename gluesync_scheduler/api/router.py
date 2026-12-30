@@ -195,7 +195,7 @@ async def create_job(job_data: Annotated[JobCreate, Body(description="Job data t
     - **pipeline_id**: ID of the pipeline to operate on (required)
     - **entity_ids**: List of entity IDs to operate on (optional, required for entity operations)
     - **group_ids**: List of group IDs to operate on (optional, required for group operations)
-    - **with_snapshot**: Whether to include snapshot (optional, default: false)
+    - **with_snapshot**: Whether to include snapshot (optional, default: false); group_redo runs a snapshot only when this is true, entity_redo and pipeline_redo always run one
     - **snapshot_write_method**: Write method for snapshot operations - UPSERT or INSERT (optional, default: UPSERT)
     - **enabled**: Whether the job is enabled (optional, default: true)
     - **day_or**: When both day-of-month and day-of-week are restricted, true (default) fires when either matches like standard cron, false requires both to match (optional)
@@ -325,7 +325,7 @@ async def update_job(job_id: Annotated[int, Path(description="The ID of the job 
     - **pipeline_id**: Updated pipeline ID
     - **entity_ids**: Updated list of entity IDs to operate on
     - **group_ids**: Updated list of group IDs to operate on
-    - **with_snapshot**: Updated snapshot setting
+    - **with_snapshot**: Updated snapshot setting; group_redo runs a snapshot only when this is true, entity_redo and pipeline_redo always run one
     - **snapshot_write_method**: Updated snapshot write method (UPSERT or INSERT)
     - **enabled**: Updated enabled status
     - **day_or**: Updated day-of-month/day-of-week combination (true = either matches, false = both must match)

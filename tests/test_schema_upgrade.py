@@ -29,9 +29,12 @@ from gluesync_scheduler.models.models import (
     ExecutionMode,
     ScheduledJob,
     TaskType,
+    TriggerFlow,
+    TriggerFlowEvent,
 )
 from gluesync_scheduler.services.job_service import JobService
 from migrations.migrate_add_day_or import add_day_or_column
+from migrations.migrate_keep_group_redo_snapshot import MARKER_KEY as GROUP_REDO_MARKER
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCHEMAS_DIR = Path(__file__).resolve().parent / "data" / "schemas"
@@ -255,3 +258,54 @@ def test_day_or_migration_new_jobs_default_to_or_and_rerun_is_a_no_op(engine, ba
     prepare_database()
 
     assert _scheduled_job_rows(engine) == [("legacy", 0), ("created-after", 1)]
+
+
+def _add_redo_events(engine, name, task_type=TaskType.GROUP_REDO):
+    """A job, a chained event and a trigger flow event of this type, with with_snapshot off."""
+    session = sessionmaker(bind=engine)()
+    event = {"position": 0, "task_type": task_type, "pipeline_id": name, "group_ids": '["g1"]',
+             "with_snapshot": False, "execution_mode": ExecutionMode.ASYNC}
+    try:
+        job = ScheduledJob(
+            name=name, task_type=task_type, cron_expression="0 3 * * *", pipeline_id=name, enabled=True,
+            command="pending", cron_job_identifier=f"gluesync_job_{name}", with_snapshot=False,
+        )
+        flow = TriggerFlow(name=name, secret_token="t")
+        session.add_all([job, flow])
+        session.flush()
+        session.add_all([ChainedJobEvent(parent_job_id=job.id, **event), TriggerFlowEvent(trigger_flow_id=flow.id, **event)])
+        session.commit()
+    finally:
+        session.close()
+
+
+def _with_snapshot(engine, name):
+    """with_snapshot of the job, the chained event and the trigger flow event added under this name."""
+    with sqlite3.connect(engine.url.database) as conn:
+        return [
+            conn.execute(f"SELECT with_snapshot FROM {table} WHERE pipeline_id = ?", (name,)).fetchone()[0]
+            for table in ("scheduled_jobs", "chained_job_events", "trigger_flow_events")
+        ]
+
+
+@pytest.mark.parametrize("baseline", BASELINES, ids=BASELINE_IDS)
+def test_stored_group_redo_events_keep_their_snapshot_once(engine, baseline, caplog):
+    _load_baseline(engine, baseline)
+    prepare_database()
+    # Back to a database of the release before the conversion, with events in it
+    with sqlite3.connect(engine.url.database) as conn:
+        conn.execute("DELETE FROM settings WHERE key = ?", (GROUP_REDO_MARKER,))
+    _add_redo_events(engine, "stored")
+    _add_redo_events(engine, "stop", TaskType.GROUP_STOP)
+
+    prepare_database()
+
+    # The scheduled job followed the flag already: only the events are converted
+    assert _with_snapshot(engine, "stored") == [0, 1, 1]
+    assert _with_snapshot(engine, "stop") == [0, 0, 0]
+
+    # An event created after the upgrade with the flag off keeps it off
+    _add_redo_events(engine, "new")
+    prepare_database()
+    assert _with_snapshot(engine, "new") == [0, 0, 0]
+    assert _migration_errors(caplog) == []

@@ -29,7 +29,13 @@ import os
 from enum import Enum
 from pydantic import BaseModel, Field, validator, field_validator, field_serializer, model_validator, ConfigDict
 
-from gluesync_scheduler.models.models import TaskType, ExecutionMode, require_query_studio_fields, coerce_query_read_only
+from gluesync_scheduler.models.models import (
+    WITH_SNAPSHOT_DESCRIPTION,
+    ExecutionMode,
+    TaskType,
+    coerce_query_read_only,
+    require_query_studio_fields,
+)
 from gluesync_scheduler.models.ai_agent_run import parse_json_list, parse_json_object, require_ai_agent_run_fields
 from gluesync_scheduler.models.transactions_audit import check_older_than_days, require_audit_purge_fields
 from gluesync_scheduler.models.entity_validation import (
@@ -285,7 +291,7 @@ class ChainedEventBase(
     pipeline_id: str = Field("", description="Pipeline ID to operate on. Optional for ai_agent_run, brain_reindex, visualize_refresh, and corehub_backup.")
     entity_ids: Optional[List[str]] = Field(None, description="Entity IDs (required for entity operations)")
     group_ids: Optional[List[str]] = Field(None, description="Group IDs (required for group operations)")
-    with_snapshot: bool = Field(False, description="Whether to include a snapshot")
+    with_snapshot: bool = Field(False, description=WITH_SNAPSHOT_DESCRIPTION)
     snapshot_write_method: str = Field("UPSERT", description="Snapshot write method: UPSERT or INSERT", pattern=_SNAPSHOT_WRITE_METHOD_PATTERN)
     execution_mode: ChainedEventMode = Field(ChainedEventMode.ASYNC, description="async: fire-and-forget; sync: wait for corehub webhook callback before next event")
     webhook_timeout_seconds: int = Field(3600, description="Timeout in seconds for waiting on webhook callback in sync mode (default: 3600 = 1 hour)", ge=1)
@@ -371,13 +377,13 @@ class JobBase(
     """Base model for job data with common fields"""
     name: str = Field(..., description="Name of the scheduled job", example="Daily entity backup")
     description: Optional[str] = Field(None, description="Optional description of the job's purpose", example="Create a daily snapshot of critical entities")
-    task_type: TaskType = Field(..., description="Type of task to perform (use lowercase values in API requests):\n- entity_start: Start a specific entity within a pipeline\n- entity_stop: Stop a specific entity within a pipeline\n- pipeline_start: Start all entities in a pipeline\n- pipeline_stop: Stop all entities in a pipeline\n- entity_snapshot: Create a data snapshot of a specific entity\n- pipeline_snapshot: Create a data snapshot of all entities in a pipeline\n- group_start: Start all entities within specific groups\n- group_stop: Stop all entities within specific groups\n- group_snapshot: Create a data snapshot of all entities within specific groups\n- entity_redo: Trigger redo (snapshot + CDC restart) for a specific entity\n- pipeline_redo: Trigger redo (snapshot + CDC restart) for all entities in a pipeline\n- group_redo: Trigger redo (snapshot + CDC restart) for all entities within specific groups\n- pipeline_enter_maintenance: Enter maintenance mode for a pipeline\n- pipeline_exit_maintenance: Exit maintenance mode for a pipeline\n- query_studio: Execute a Query Studio SQL query against a pipeline agent\n- ai_agent_run: Execute a published AI agent with a templated prompt\n- entity_validate: Compare source and target rows of specific entities with the Validator, optionally reconciling the target (validation_reconcile); validation_mode picks a full comparison, a row count only, or the Validator settings saved for each entity\n- brain_reindex: Rebuild the Enterprise brain schema graph across every SQL-capable agent\n- visualize_refresh: POST a scheduled Visualize refresh to Core Hub as the chronos module\n- corehub_backup: Ask Core Hub to back up to Gluesync Connect (POST /backup/scheduled-run as the chronos module)\n- pipeline_audit_start: Start the transactions audit of a pipeline (optional entity_ids; empty = the configured scope)\n- pipeline_audit_stop: Stop the transactions audit of a pipeline (optional entity_ids; empty = every entity)\n- pipeline_audit_group_start: Start the transactions audit of the entities of groups (group_ids required)\n- pipeline_audit_group_stop: Stop the transactions audit of the entities of groups (group_ids required)\n- pipeline_audit_purge: Purge old transactions audit ledger rows (optional audit_older_than_days, default the configured retention; optional entity_ids; repeats Core Hub calls until complete, up to a cap)")
+    task_type: TaskType = Field(..., description="Type of task to perform (use lowercase values in API requests):\n- entity_start: Start a specific entity within a pipeline\n- entity_stop: Stop a specific entity within a pipeline\n- pipeline_start: Start all entities in a pipeline\n- pipeline_stop: Stop all entities in a pipeline\n- entity_snapshot: Create a data snapshot of a specific entity\n- pipeline_snapshot: Create a data snapshot of all entities in a pipeline\n- group_start: Start all entities within specific groups\n- group_stop: Stop all entities within specific groups\n- group_snapshot: Create a data snapshot of all entities within specific groups\n- entity_redo: Trigger redo (snapshot + CDC restart) for a specific entity\n- pipeline_redo: Trigger redo (snapshot + CDC restart) for all entities in a pipeline\n- group_redo: Trigger redo (CDC restart, after a snapshot when with_snapshot is true) for all entities within specific groups\n- pipeline_enter_maintenance: Enter maintenance mode for a pipeline\n- pipeline_exit_maintenance: Exit maintenance mode for a pipeline\n- query_studio: Execute a Query Studio SQL query against a pipeline agent\n- ai_agent_run: Execute a published AI agent with a templated prompt\n- entity_validate: Compare source and target rows of specific entities with the Validator, optionally reconciling the target (validation_reconcile); validation_mode picks a full comparison, a row count only, or the Validator settings saved for each entity\n- brain_reindex: Rebuild the Enterprise brain schema graph across every SQL-capable agent\n- visualize_refresh: POST a scheduled Visualize refresh to Core Hub as the chronos module\n- corehub_backup: Ask Core Hub to back up to Gluesync Connect (POST /backup/scheduled-run as the chronos module)\n- pipeline_audit_start: Start the transactions audit of a pipeline (optional entity_ids; empty = the configured scope)\n- pipeline_audit_stop: Stop the transactions audit of a pipeline (optional entity_ids; empty = every entity)\n- pipeline_audit_group_start: Start the transactions audit of the entities of groups (group_ids required)\n- pipeline_audit_group_stop: Stop the transactions audit of the entities of groups (group_ids required)\n- pipeline_audit_purge: Purge old transactions audit ledger rows (optional audit_older_than_days, default the configured retention; optional entity_ids; repeats Core Hub calls until complete, up to a cap)")
     schedule: Optional[ScheduleConfig] = Field(None, description="User-friendly schedule configuration")
     cron_expression: Optional[str] = Field(None, description="Cron expression for scheduling (e.g., '0 0 * * *' for daily at midnight). Not required if schedule is provided.", example="0 0 * * *")
     pipeline_id: str = Field("", description="ID of the pipeline to operate on. Optional for ai_agent_run, brain_reindex, visualize_refresh, and corehub_backup.", example="pipeline-123")
     entity_ids: Optional[List[str]] = Field(None, description="List of entity IDs to operate on (required for entity operations)", example=["entity-456", "entity-789"])
     group_ids: Optional[List[str]] = Field(None, description="List of group IDs to operate on (required for group operations)", example=["group-123", "group-456"])
-    with_snapshot: bool = Field(False, description="Whether to include snapshot when starting entities")
+    with_snapshot: bool = Field(False, description=WITH_SNAPSHOT_DESCRIPTION)
     snapshot_write_method: str = Field("UPSERT", description="Write method for snapshot operations (UPSERT or INSERT)", pattern=_SNAPSHOT_WRITE_METHOD_PATTERN)
     enabled: bool = Field(True, description="Whether the job is enabled and should be executed according to schedule")
     is_cron_expression: bool = Field(False, description="Whether the job was created with a cron expression (true) or schedule configuration (false)")
@@ -453,7 +459,7 @@ class JobUpdate(AiAgentRunValidatorMixin, BaseModel):
     pipeline_id: Optional[str] = Field(None, description="Updated pipeline ID", example="pipeline-123")
     entity_ids: Optional[List[str]] = Field(None, description="List of entity IDs to operate on", example=["entity-456", "entity-789"])
     group_ids: Optional[List[str]] = Field(None, description="List of group IDs to operate on", example=["group-123", "group-456"])
-    with_snapshot: Optional[bool] = Field(None, description="Updated snapshot setting")
+    with_snapshot: Optional[bool] = Field(None, description=WITH_SNAPSHOT_DESCRIPTION)
     snapshot_write_method: Optional[str] = Field(None, description="Updated write method for snapshot operations (UPSERT or INSERT)", pattern=_SNAPSHOT_WRITE_METHOD_PATTERN)
     agent_id: Optional[str] = Field(None, description="Updated Query Studio agent ID")
     query_sql: Optional[str] = Field(None, description="Updated Query Studio SQL snapshot")
