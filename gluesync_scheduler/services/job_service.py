@@ -21,6 +21,7 @@
  * Copyright (C) 2025 MOLO17. All rights reserved.
 """
 
+import hashlib
 import json
 import time
 import logging
@@ -938,6 +939,10 @@ class JobService:
         return [[_comparable(name, getattr(action, name, None)) for name in _ACTION_COLUMNS]
                 for action in (job, *chained_events)]
 
+    def action_hash(self, job: ScheduledJob) -> str:
+        """What the job does, to store and compare without the text of its queries and prompts."""
+        return hashlib.sha256(json.dumps(self._action_of(job), default=str).encode()).hexdigest()
+
     def _forget_run_of_another_action(self, db_job: ScheduledJob, action_before: list,
                                       job_data: Optional[JobUpdate] = None) -> None:
         """An edited job that does something else now, which is not due, is not sent again after an older replay.
@@ -1458,7 +1463,8 @@ class JobService:
             # Update last run time
             now = datetime.now(timezone.utc)
             # A run by hand is never replayed. The commit comes before last_run, which only the outcome stores
-            begun = None if manual or killed_runs.may_repeat(job) else killed_runs.note_begun(self.db, job_id, now, due)
+            if not manual and not killed_runs.may_repeat(job):
+                begun = killed_runs.note_begun(self.db, job_id, now, due, self.action_hash(job))
             job.last_run = now
             
             # Log job execution

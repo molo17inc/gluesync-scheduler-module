@@ -135,7 +135,9 @@ async def test_fire_missed_after_the_kill_is_replayed(chronos):  # noqa: F811
 def note(chronos, job_id, began, due=None):  # noqa: F811
     """A run of the job that an earlier process began and did not survive."""
     with chronos.session_factory() as db:
-        db.add(BegunRun(job_id=job_id, began_at=began, due_at=due))
+        job = db.get(ScheduledJob, job_id)
+        action = job and job_service.JobService(db).action_hash(job)
+        db.add(BegunRun(job_id=job_id, began_at=began, due_at=due, action=action))
         db.commit()
 
 
@@ -176,7 +178,7 @@ async def test_older_stop_does_not_undo_the_killed_run(chronos, reported, loaded
     note(chronos, job_id, minutes_ago(10) + timedelta(seconds=1))
     assert chronos.start() == []
     assert chronos.job(stop_id).missed_run_at is None
-    assert [event["event"] for event in reported()] == ["missed", "failed"]
+    assert [event["event"] for event in reported()] == ["failed", "missed"]
 
 
 def change(chronos, job_id, **columns):  # noqa: F811
@@ -293,12 +295,49 @@ async def test_note_of_a_deleted_job_is_dropped(chronos, reported):  # noqa: F81
     assert (notes(chronos), reported()) == (0, [])
 
 
-async def test_killed_run_that_cannot_be_recorded_does_not_stop_the_job_load(chronos, monkeypatch):  # noqa: F811
+async def test_killed_run_that_cannot_be_recorded_is_not_repeated(chronos, monkeypatch, reported):  # noqa: F811
+    job_id = chronos.add_job("job", minutes_ago(5), TaskType.PIPELINE_SNAPSHOT)
+    chronos.add_job("stop", minutes_ago(5), STOP)
+    note(chronos, job_id, minutes_ago(5))
+    with monkeypatch.context() as patch:
+        patch.setattr(run_events, "context_for_job", MagicMock(side_effect=RuntimeError("locked")))
+        assert [run.job_name for run in chronos.start()] == ["stop"], "the others are loaded"
+    assert notes(chronos) == 1
+    chronos.start()
+    assert (notes(chronos), chronos.job(job_id).last_error_message) == (0, killed_runs.OUTCOME_UNKNOWN)
+
+
+async def test_nothing_that_does_harm_is_repeated_when_the_notes_cannot_be_read(chronos):  # noqa: F811
+    chronos.add_job("job", minutes_ago(5), TaskType.PIPELINE_SNAPSHOT)
+    chronos.add_job("stop", minutes_ago(5), STOP)
+    with chronos.session_factory() as db:
+        BegunRun.__table__.drop(db.get_bind())
+    assert [run.job_name for run in chronos.start()] == ["stop"]
+
+
+async def test_killed_run_is_recorded_when_the_stops_cannot_be_dropped(chronos, monkeypatch):  # noqa: F811
     job_id = chronos.add_job("job", minutes_ago(5), TaskType.PIPELINE_SNAPSHOT)
     note(chronos, job_id, minutes_ago(5))
-    monkeypatch.setattr(run_events, "context_for_job", MagicMock(side_effect=RuntimeError("boom")))
+    monkeypatch.setattr(job_service.JobService, "drop_stops_before", MagicMock(side_effect=RuntimeError("locked")))
+    assert chronos.start() == []
+    assert (notes(chronos), chronos.job(job_id).last_error_message) == (0, killed_runs.OUTCOME_UNKNOWN)
+
+
+async def test_job_edited_during_the_killed_run_drops_no_stop(chronos):  # noqa: F811
+    chronos.add_job("stop", minutes_ago(20), STOP)
+    job_id = chronos.add_job("job", minutes_ago(10), TaskType.CORE_HUB_BACKUP)
+    note(chronos, job_id, minutes_ago(10) + timedelta(seconds=1))
+    change(chronos, job_id, task_type=TaskType.PIPELINE_REDO)
+    assert [run.job_name for run in chronos.start()] == ["stop"]
+
+
+async def test_killed_run_fails_under_the_id_it_started_with(chronos, killed, reported):  # noqa: F811
+    job_id = chronos.add_job("job", minutes_ago(5), TaskType.PIPELINE_SNAPSHOT)
+    killed(lambda: fire(chronos, job_id))
+    [started] = [event for event in reported() if event["event"] == "started"]
     chronos.start()
-    assert notes(chronos) == 1, "it is left to the next start"
+    assert reported()[-1]["event"] == "failed"
+    assert reported()[-1]["run"]["runId"] == started["run"]["runId"]
 
 
 async def test_run_by_hand_before_the_job_load_keeps_its_outcome(chronos, killed):  # noqa: F811
@@ -353,5 +392,5 @@ async def test_run_left_to_the_next_start_is_replayed(chronos, monkeypatch):  # 
 def test_note_that_cannot_be_stored_does_not_stop_the_run():
     db = MagicMock()
     db.commit.side_effect = RuntimeError("database is locked")
-    assert killed_runs.note_begun(db, 1, datetime.now(UTC), None) is None
+    assert killed_runs.note_begun(db, 1, datetime.now(UTC), None, "") is None
     db.rollback.assert_called_once()

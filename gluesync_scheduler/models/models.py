@@ -237,6 +237,8 @@ class BegunRun(Base):
     job_id = Column(Integer, ForeignKey("scheduled_jobs.id", ondelete="CASCADE"), nullable=False, index=True)
     began_at = Column(UTCDateTime, nullable=False)
     due_at = Column(UTCDateTime, nullable=True)  # the fire time that it replays, None when it runs on time
+    run_id = Column(String(36), nullable=True)  # of its run events
+    action = Column(String(64), nullable=True)  # a hash of what the job did in this run: an edit may change it since
 
 
 class ExecutionMode(enum.Enum):

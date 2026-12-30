@@ -444,7 +444,7 @@ def _schedule_job(db, job, missed_run, now):
     db.commit()
 
 
-def _load_job(db, job_id):
+def _load_job(db, job_id, may_be_killed):
     """Schedule one job as it is stored now; returns its run to replay, if any. Never raises: the others follow."""
     from gluesync_scheduler.services.run_events import report_skipped_runs
     missed_runs = []
@@ -461,6 +461,10 @@ def _load_job(db, job_id):
             skipped = []
             missed_runs = plan_missed_runs([job], now, skipped=skipped)
             report_skipped_runs([job], [run for run in skipped if not run.sent_again])
+            if missed_runs and may_be_killed(job):
+                logger.error("Job %s '%s' is not replayed for its run due at %s: Chronos may have been killed during it",
+                             job.id, job.name, missed_runs[0].fire_time)
+                missed_runs = []
             # The miss is stored also while a run of the job is in progress, which may still be killed
             _schedule_job(db, job, missed_runs[0] if missed_runs else None, now)
     except Exception:
@@ -477,7 +481,7 @@ def _load_enabled_jobs(db, engine):
         return []
 
     from gluesync_scheduler.services.killed_runs import settle_killed_runs
-    settle_killed_runs(db)  # before the missed runs, which a killed run looks like
+    may_be_killed = settle_killed_runs(db)  # before the missed runs, which a killed run looks like
 
     job_ids = db.scalars(select(ScheduledJob.id).where(ScheduledJob.enabled.is_(True))).all()
     if not job_ids:
@@ -485,7 +489,7 @@ def _load_enabled_jobs(db, engine):
         return []
 
     logger.info("Found %s enabled job(s) to load into scheduler", len(job_ids))
-    missed_runs = [run for job_id in job_ids for run in _load_job(db, job_id)]
+    missed_runs = [run for job_id in job_ids for run in _load_job(db, job_id, may_be_killed)]
     missed_runs.sort(key=lambda run: run.fire_time)  # across jobs: an enter precedes its exit
     if not missed_runs:
         scheduler_service.forget_settled_runs()  # else the catch-up does, at its end
