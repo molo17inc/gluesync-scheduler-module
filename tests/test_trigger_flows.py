@@ -573,3 +573,27 @@ class TestExecutableEvent:
         assert exe.task_type == TaskType.PIPELINE_START
         assert exe.pipeline_id == "p1"
         assert exe.execution_mode == ExecutionMode.ASYNC
+
+
+
+class TestChronosEventLoopGuard:
+    """GS-1495: a Chronos run event cannot become the platform event of a trigger flow."""
+
+    def test_create_with_chronos_event_is_422(self, api_client):
+        resp = api_client.post("/api/triggers/", json={
+            "name": "loop",
+            "platform_event": "gluesync.chronos.run.completed",
+            "events": [{"task_type": "pipeline_stop", "pipeline_id": "p1", "execution_mode": "sync"}],
+        })
+        assert resp.status_code == 422
+        assert "Chronos event" in resp.text
+
+    def test_update_to_chronos_event_is_422(self, api_client):
+        created = api_client.post("/api/triggers/", json={
+            "name": "ok",
+            "events": [{"task_type": "pipeline_stop", "pipeline_id": "p1", "execution_mode": "sync"}],
+        })
+        assert created.status_code in (200, 201)
+        flow_id = created.json()["id"]
+        resp = api_client.put(f"/api/triggers/{flow_id}", json={"platform_event": "CHRONOS_RUN_FAILED"})
+        assert resp.status_code == 422
