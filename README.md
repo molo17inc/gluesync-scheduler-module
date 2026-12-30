@@ -95,7 +95,6 @@ gluesync-scheduler-module/
 ├── logs/                      # Log files directory
 ├── main.py                    # Main entry point
 ├── run_scheduler.py           # Script to run the scheduler
-├── run_job.sh                 # Script to run jobs
 ├── setup.py                   # Package setup file
 └── requirements.txt           # Dependencies
 ```
@@ -1007,12 +1006,6 @@ Or using the CLI module directly:
 
 ```bash
 python3 -m gluesync_scheduler.cli.job_runner <job_identifier>
-```
-
-Or using the provided shell script:
-
-```bash
-./run_job.sh <job_identifier>
 ```
 
 ### Running Tests Locally

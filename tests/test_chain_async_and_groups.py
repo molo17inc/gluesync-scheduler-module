@@ -117,3 +117,13 @@ def test_start_groups_calls_core_hub_once_per_group():
     assert asyncio.run(manager.start_groups("p", ["a", "b"], True, "INSERT")) is True
     assert asyncio.run(manager.stop_groups("p", ["a"])) is True
     assert calls == [("start", "p", "a", True, "INSERT"), ("start", "p", "b", True, "INSERT"), ("stop", "p", "a")]
+
+
+def test_resync_groups_calls_core_hub_once_per_group_and_reports_a_failed_one():
+    from gluesync_scheduler.core.play_pause import PipelineManager
+    calls = []
+    manager = PipelineManager.__new__(PipelineManager)
+    manager.client = SimpleNamespace(resync_group=lambda p, g, method: calls.append((p, g, method)) or g != "a")
+    assert asyncio.run(manager.resync_groups("p", ["a", "b"], "INSERT")) is False
+    assert asyncio.run(manager.resync_groups("p", ["b"], "INSERT")) is True
+    assert calls == [("p", "a", "INSERT"), ("p", "b", "INSERT"), ("p", "b", "INSERT")]
