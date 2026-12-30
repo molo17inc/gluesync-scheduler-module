@@ -365,3 +365,24 @@ def test_fire_missed_while_running_is_reported(module, monkeypatch):
     module.SchedulerService._on_job_missed(SimpleNamespace(job_id="job_9", scheduled_run_time=due))
     module.SchedulerService._on_job_missed(SimpleNamespace(job_id="other", scheduled_run_time=due))
     assert calls == [(9, due)]
+
+
+def test_a_job_run_counts_as_in_progress(module, monkeypatch):
+    """The shutdown keeps the Core Hub connection for as long as a run needs it."""
+    from gluesync_scheduler.core import runs_in_progress
+    from gluesync_scheduler.services import job_service
+
+    during = []
+
+    class FakeJobService:
+        def __init__(self, db):
+            pass
+
+        def run_job(self, job_id):
+            during.append(runs_in_progress.runs_in_progress())
+            return {"success": True, "message": "done"}
+
+    monkeypatch.setattr(job_service, "JobService", FakeJobService)
+    module.SchedulerService.get_instance()._execute_job(1, "job")
+    assert during == [1]
+    assert runs_in_progress.runs_in_progress() == 0

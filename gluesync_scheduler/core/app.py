@@ -48,6 +48,8 @@ from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
 from gluesync_scheduler.core.health import router as health_router
 from gluesync_scheduler.core.metrics import router as metrics_router
 from gluesync_scheduler.core.path_resolver import resolve_gluesync_file
+from gluesync_scheduler.core.run_reporter import reporter as run_event_reporter
+from gluesync_scheduler.core.runs_in_progress import runs_ended, runs_in_progress
 from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.services.job_service import JobService
 from gluesync_scheduler.services.scheduler_service import scheduler_service, plan_missed_runs
@@ -572,6 +574,58 @@ async def startup_event():
     _corehub_link_task = asyncio.create_task(_corehub_link())
     logger.info("Gluesync Scheduler Module started successfully (connecting to Core Hub in the background)")
 
+
+# Together they stay below the default grace period of a container (10 seconds)
+RUNS_TIMEOUT_SECONDS = 5  # for the runs in progress to end
+RUN_EVENTS_TIMEOUT_SECONDS = 1  # for Core Hub to receive the events of those runs
+SDK_DISCONNECT_TIMEOUT_SECONDS = 3  # for Core Hub to answer the closing handshake
+
+
+async def _stop_scheduler():
+    """Stop firing jobs, without waiting for the runs in progress.
+
+    AsyncIOScheduler.shutdown() only queues the shutdown on this loop and returns; its executor
+    ignores wait=True. A run in progress goes on in its thread (see _disconnect_sdk). A scheduled
+    run still queued for a thread is dropped: its persisted next_run is still due, so the next
+    start replays it as a missed run.
+    """
+    scheduler = getattr(scheduler_service, 'scheduler', None)
+    if not scheduler:
+        return
+    logger.info("Shutting down scheduler...")
+    scheduler.shutdown(wait=False)
+    await asyncio.sleep(0)  # let the queued shutdown run
+    logger.info("Scheduler shut down (APScheduler logs a run still in progress as cancelled)")
+
+
+async def _disconnect_sdk():
+    """Disconnect from Core Hub, unless a run still needs the connection.
+
+    A group job calls Core Hub from its own thread: without the SDK token the rest of its groups
+    would fail. The wait leaves the loop free, since a run may need it.
+    """
+    try:
+        async with asyncio.timeout(RUNS_TIMEOUT_SECONDS):
+            await runs_ended()
+    except asyncio.TimeoutError:
+        logger.warning("%d job run(s) still in progress after %s seconds: leaving the Core Hub connection "
+                       "to them, it closes with the process", runs_in_progress(), RUNS_TIMEOUT_SECONDS)
+        return
+    # The end of those runs is reported to Core Hub with the SDK token too
+    try:
+        # flush() has the same limit, but it does not start while every worker thread is busy
+        await asyncio.wait_for(asyncio.to_thread(run_event_reporter.flush, RUN_EVENTS_TIMEOUT_SECONDS),
+                               timeout=RUN_EVENTS_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("Run events not confirmed by Core Hub within %s second(s), leaving them",
+                       RUN_EVENTS_TIMEOUT_SECONDS)
+    try:
+        await asyncio.wait_for(gluesync_sdk_client.shutdown(), timeout=SDK_DISCONNECT_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("Core Hub did not close the connection within %s seconds, leaving it",
+                       SDK_DISCONNECT_TIMEOUT_SECONDS)
+
+
 @app.on_event("shutdown")
 async def shutdown_event():
     """Clean up resources on shutdown"""
@@ -581,20 +635,21 @@ async def shutdown_event():
     if _corehub_link_task is not None and not _corehub_link_task.done():
         _corehub_link_task.cancel()
 
-    # Drop the run events still queued for Core Hub (best effort, GS-1495)
+    # Then what starts runs: the HTTP server is closed by now, so a run started from here on
+    # would fail
+    if _catchup_task is not None and not _catchup_task.done():
+        _catchup_task.cancel()
     try:
-        from gluesync_scheduler.core.run_reporter import reporter as run_event_reporter
-        run_event_reporter.shutdown()
+        await _stop_scheduler()
     except Exception:
-        logger.exception("Error stopping the run event reporter")
+        logger.exception("Error shutting down scheduler")
 
     # Stop the CoreHub health check
     try:
         from gluesync_scheduler.core.health_check import health_check
         await health_check.stop()
-        logger.info("CoreHub health check stopped")
-    except Exception as e:
-        logger.warning(f"Error stopping CoreHub health check: {e}")
+    except Exception:
+        logger.exception("Error stopping CoreHub health check")
 
     # Shutdown the CoreHub introspector httpx client (if it was ever
     # materialised). Uses lazy import so the security module is not
@@ -610,18 +665,16 @@ async def shutdown_event():
 
     # Shutdown the Gluesync SDK client
     try:
-        await gluesync_sdk_client.shutdown()
-    except Exception as e:
-        logger.error(f"Error shutting down Gluesync SDK client: {e}")
-        
-    # Shutdown the scheduler
+        await _disconnect_sdk()
+    except Exception:
+        logger.exception("Error shutting down Gluesync SDK client")
+
+    # Drop the run events still queued for Core Hub (best effort, GS-1495). Last, since the runs that
+    # were in progress report their end
     try:
-        if hasattr(scheduler_service, 'scheduler') and scheduler_service.scheduler:
-            logger.info("Shutting down scheduler...")
-            scheduler_service.scheduler.shutdown()
-            logger.info("Scheduler shut down successfully")
-    except Exception as e:
-        logger.error(f"Error shutting down scheduler: {e}")
+        run_event_reporter.shutdown()
+    except Exception:
+        logger.exception("Error stopping the run event reporter")
 
 # Middleware class for HTTPS redirection is defined above
 
