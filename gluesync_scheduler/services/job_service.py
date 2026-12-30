@@ -31,6 +31,7 @@ from datetime import datetime, timezone, tzinfo
 from typing import Dict, List, Optional, Tuple, Any, Union
 
 from fastapi import HTTPException, status
+from croniter import croniter
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
@@ -830,7 +831,8 @@ class JobService:
         """
         fields = (job.cron_expression or "").lower().split()
         cron_fields = [sorted(field.split(",")) for field in fields]
-        if len(fields) == 5:
+        # A cron that croniter cannot read (fri1) is compared as written: its day of the month is never OR-ed
+        if len(fields) == 5 and croniter.is_valid(" ".join(fields)):
             try:
                 cron_fields[4] = cron_weekdays(fields[4])
             except ValueError:

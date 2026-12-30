@@ -1034,6 +1034,24 @@ async def test_saving_a_disabled_job_moves_an_old_next_run(chronos, change):
     assert chronos.job(job_id).next_run.replace(tzinfo=UTC) > datetime.now(UTC)
 
 
+@pytest.mark.parametrize("written, corrected", [("fri1", "fri"), ("fri#l", "fri"), ("mon/0", "mon"), ("mon#22", "mon")])
+async def test_correcting_a_weekday_croniter_cannot_read_makes_a_new_schedule(
+        module, chronos, monkeypatch, written, corrected):
+    """Beside a day of the month: the two are OR-ed only when croniter can read them."""
+    service = module.SchedulerService.get_instance()
+    monkeypatch.setattr(job_service, "scheduler_service", service)
+    now = datetime.now(UTC)
+    job_id = chronos.add_job("job", now)
+    with chronos.session_factory() as db:
+        job = db.get(ScheduledJob, job_id)
+        job.cron_expression = f"0 9 15 * {written}"
+        job.next_run = module._trigger_for_job(job)[0].get_next_fire_time(None, now)
+        db.commit()
+        job_service.JobService(db).update_job(
+            job_id, JobUpdate(cron_expression=f"0 9 15 * {corrected}", timezone_name="UTC"))
+    assert chronos.job(job_id).next_run.replace(tzinfo=UTC) == service.next_fire_time(job_id)
+
+
 @pytest.mark.parametrize("change", ["create", "toggle", "update", "reschedule"])
 async def test_the_first_fire_after_an_edit_is_seen_when_missed(module, chronos, monkeypatch, change):
     """The next_run stored is that of the scheduler, also when croniter gives a later one."""
