@@ -48,7 +48,6 @@ from gluesync_scheduler.core import app as app_module
 from gluesync_scheduler.db import database
 from gluesync_scheduler.models.models import Base, ScheduledJob, TaskType
 from gluesync_scheduler.models.schemas import JobUpdate
-from gluesync_scheduler.models.schemas import JobUpdate
 from gluesync_scheduler.services import job_service
 from gluesync_scheduler.services.chain_execution_service import chain_execution_service
 
@@ -529,6 +528,30 @@ async def test_disabling_a_job_drops_its_waiting_replay(chronos, change):
         else:
             service.update_job(job_id, JobUpdate(enabled=False))
     assert chronos.job(job_id).missed_run_at is None
+
+
+@pytest.mark.parametrize("change, kept", [
+    ({"cron_expression": "0 0 1 1 *"}, False),
+    ({"timezone_name": "Asia/Tokyo"}, False),
+    ({"day_or": False}, False),
+    ({"name": "renamed"}, True),
+    ("same schedule", True),  # a form that sends every field
+    ("same schedule, global timezone", True),
+])
+async def test_a_new_schedule_drops_the_waiting_replay(chronos, monkeypatch, change, kept):
+    monkeypatch.setattr(job_service.JobService, "_get_configured_timezone", lambda self: "UTC")
+    job_id = chronos.add_job("exit", minutes_ago(5), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    chronos.start()
+    with chronos.session_factory() as db:
+        if isinstance(change, str):
+            job = db.get(ScheduledJob, job_id)
+            if "global timezone" in change:
+                job.timezone_name = None
+                db.commit()
+            change = {"cron_expression": job.cron_expression, "timezone_name": job.timezone_name}
+        job_service.JobService(db).update_job(job_id, JobUpdate(**change))
+    assert (chronos.job(job_id).missed_run_at is not None) == kept
+    assert [run.job_id for run in chronos.start()] == ([job_id] if kept else [])
 
 
 def test_waiting_replay_follows_the_catchup_window(module):

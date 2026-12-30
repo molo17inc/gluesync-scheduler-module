@@ -833,6 +833,10 @@ class JobService:
         # was already set above and is not rewritten after missing-day repairs.
         self._validate_and_fix_cron_dow(days_of_week, dow_values, dow_string)
 
+    def _schedule_of(self, job: ScheduledJob) -> tuple:
+        """What decides when the job fires; a job without a timezone fires in the global one."""
+        return job.cron_expression, job.timezone_name or self._get_configured_timezone(), job.day_or
+
     def _apply_schedule_to_update_data(self, update_data: dict) -> bool:
         """Convert schedule/cron fields in update_data. Returns whether cron was updated."""
         if "schedule" in update_data and update_data["schedule"]:
@@ -1039,15 +1043,18 @@ class JobService:
 
             timezone_given, new_timezone = self._pop_update_timezone(update_data)
 
+            schedule_before = self._schedule_of(db_job)
             cron_updated = self._apply_schedule_to_update_data(update_data)
             self._apply_update_fields_to_job(db_job, update_data)
-            if not db_job.enabled:
-                db_job.missed_run_at = None  # else enabling it much later would replay the old miss
 
             if cron_updated or timezone_given:
                 # Without an explicit timezone_name a schedule change adopts the
                 # global timezone setting (behaviour before per-job timezones).
                 self._recalculate_job_next_run(db_job, job_id, new_timezone)
+
+            # Neither a disabled job, whenever it is enabled again, nor a new schedule replays the old miss
+            if not db_job.enabled or self._schedule_of(db_job) != schedule_before:
+                db_job.missed_run_at = None
 
             self.db.commit()
             self.db.refresh(db_job)

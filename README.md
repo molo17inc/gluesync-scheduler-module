@@ -996,7 +996,8 @@ and runs), and the chained events of a run that already ended.
 A stop can also come while Chronos replays the runs it missed while it
 was down. The replay in progress ends like any other run. The ones not
 started wait for the next start, which replays them within the same
-limits. A job disabled before that start is not replayed.
+limits. A job disabled or given a new schedule before that start is not
+replayed.
 
 ## Disaster recovery
 

@@ -15,7 +15,7 @@ def _patch_startup_steps(init_sdk, calls):
     """Replace every startup step so the test touches no database, file or network."""
     return [
         patch.object(app_module, "_print_version_banner", MagicMock()),
-        patch.object(app_module, "watch_stop_signals", MagicMock()),
+        patch.object(app_module, "watch_stop_signals", MagicMock(side_effect=lambda: calls.append("watch_stop"))),
         patch.object(app_module, "_ensure_runtime_dirs", MagicMock()),
         patch.object(app_module, "_resolve_db_url", MagicMock(return_value="sqlite://")),
         patch.object(app_module, "_init_database", MagicMock()),
@@ -55,7 +55,7 @@ async def test_startup_returns_while_corehub_never_answers():
         await asyncio.sleep(0)
         assert not task.done()
         # Nothing that needs Core Hub ran yet
-        assert calls == ["init_sdk"]
+        assert calls == ["watch_stop", "init_sdk"]
     finally:
         task.cancel()
         try:
@@ -77,10 +77,10 @@ async def test_corehub_steps_run_in_order_once_connected():
     task, patches = await _run_startup(init_sdk, calls)
     try:
         await asyncio.sleep(0)  # let the background task start
-        assert calls == ["init_sdk"]
+        assert calls == ["watch_stop", "init_sdk"]
         connected.set()
         await asyncio.wait_for(task, timeout=2)
-        assert calls == ["init_sdk", "health_check", "load_jobs", ("catchup", ["missed"]), "cleanup"]
+        assert calls == ["watch_stop", "init_sdk", "health_check", "load_jobs", ("catchup", ["missed"]), "cleanup"]
     finally:
         for p in patches:
             p.stop()
@@ -95,7 +95,7 @@ async def test_link_failure_does_not_escape():
     task, patches = await _run_startup(init_sdk, calls)
     try:
         await asyncio.wait_for(task, timeout=2)  # logged, not raised
-        assert calls == []
+        assert calls == ["watch_stop"]
     finally:
         for p in patches:
             p.stop()
