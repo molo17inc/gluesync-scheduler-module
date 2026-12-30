@@ -379,10 +379,10 @@ def test_a_job_run_counts_as_in_progress(module, monkeypatch):
             pass
 
         def run_job(self, job_id):
-            during.append(runs_in_progress._count)
+            during.append(runs_in_progress.runs_in_progress())
             return {"success": True, "message": "done"}
 
     monkeypatch.setattr(job_service, "JobService", FakeJobService)
     module.SchedulerService.get_instance()._execute_job(1, "job")
     assert during == [1]
-    assert runs_in_progress._count == 0
+    assert runs_in_progress.runs_in_progress() == 0
