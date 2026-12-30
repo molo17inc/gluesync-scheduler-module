@@ -118,8 +118,8 @@ These rules apply to every review, human or AI, of the merge request and of the 
   than the routes next to it, is a finding. `CHRONOS_AUTH_FAIL_OPEN` stays a debug switch that is off unless set.
 - **A secret never leaves where it is kept.** No JWT, cookie, trigger token, webhook secret, internal token, licence or
   keystore password in a log line, an exception message, a job's `last_error_message`, an API answer other than the
-  one that creates it, or a file that is not mode 0600 (`core/internal_auth.py`). Not even a prefix. A
-  user's SQL or AI agent input is logged only through `preview_query_sql`-style truncation.
+  one that creates it, or a file that is not mode 0600 (`core/internal_auth.py`). Not even a prefix.
+  A user's SQL or AI agent input is logged only through `preview_query_sql`-style truncation.
 - **Threads and the event loop.** APScheduler runs `_execute_job` in a worker thread; chains and flows run on the loop
   or in threads; FastAPI serves requests in parallel with both. Look for a SQLAlchemy session shared across threads
   (each run opens its own through `get_db`), an `asyncio.run` inside code that may already be on a loop, a blocking

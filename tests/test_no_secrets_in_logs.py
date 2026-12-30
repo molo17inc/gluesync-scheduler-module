@@ -6,6 +6,7 @@ up. A fragment counts as a leak too: the start and the end of a token are checke
 whole value.
 """
 
+import importlib.util
 import logging
 from unittest.mock import MagicMock
 
@@ -112,11 +113,20 @@ def test_sdk_keystore_loading_logs_only_its_warnings(caplog):
     assert caplog.messages == ["keystore not readable"]
 
 
-def test_database_error_does_not_carry_the_bound_values():
-    """A failed INSERT of a trigger flow is logged with its error, and the flow holds a token."""
-    from gluesync_scheduler.db.database import engine
+def test_database_error_does_not_carry_the_bound_values(tmp_path, monkeypatch):
+    """A failed INSERT of a trigger flow is logged with its error, and the flow holds a token.
 
-    with engine.connect() as connection, pytest.raises(OperationalError) as error:
+    database.py builds its engine when it is imported: a private copy of the module gets one on a
+    temporary file, and the module the other tests share stays as it is.
+    """
+    monkeypatch.setenv("DB_URL", f"sqlite:///{tmp_path / 'scheduler.db'}")
+    spec = importlib.util.find_spec("gluesync_scheduler.db.database")
+    database = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(database)
+
+    with database.engine.connect() as connection, pytest.raises(OperationalError) as error:
         connection.execute(text("INSERT INTO no_such_table VALUES (:token)"), {"token": TOKEN})
+    database.engine.dispose()
 
+    assert (tmp_path / "scheduler.db").exists()
     _assert_not_leaked(TOKEN, str(error.value))
