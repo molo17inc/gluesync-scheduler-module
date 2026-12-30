@@ -46,6 +46,7 @@ from gluesync_scheduler import dr_guard
 dr_guard.activate(wait=False)
 
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
+from gluesync_scheduler.models.redo import REDO_TASK_TYPES, redo_http_timeout_seconds
 from gluesync_scheduler.db.database import get_db, engine, Base
 from gluesync_scheduler.db.url import db_url_for_logs
 from gluesync_scheduler.models.models import ScheduledJob, TaskType, payload_for_logs
@@ -289,12 +290,19 @@ _GROUP_IDS_TASKS = [
 ]
 
 
+def _route_timeout_seconds(job: ScheduledJob, entity_ids: list, group_ids: list) -> float:
+    """How long the internal route may take, before what a task type adds to it."""
+    if job.task_type in REDO_TASK_TYPES:
+        return redo_http_timeout_seconds(entity_ids, group_ids)
+    return internal_http_timeout_seconds()
+
+
 def _payload_for_job(job: ScheduledJob, entity_ids: list, group_ids: list) -> tuple:
     """Build JSON payload and request timeout for the job."""
     json_data = {}
     # As long as a scheduled run waits: giving up earlier reports a failure for a command that
     # Core Hub may still apply
-    request_timeout = internal_http_timeout_seconds()
+    request_timeout = _route_timeout_seconds(job, entity_ids, group_ids)
     if job.task_type == TaskType.QUERY_STUDIO:
         from gluesync_scheduler.models.models import query_studio_http_payload
         json_data = query_studio_http_payload(job)

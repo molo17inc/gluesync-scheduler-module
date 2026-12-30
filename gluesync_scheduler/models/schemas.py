@@ -47,6 +47,7 @@ from gluesync_scheduler.models.entity_validation import (
     require_validation_mode_reconcile,
 )
 from gluesync_scheduler.models.visualize_refresh import coerce_parameter_map, require_visualize_refresh_fields
+from gluesync_scheduler.core.cron_weekdays import cron_weekday_names
 from gluesync_scheduler.core.timezone_utils import as_utc, get_env_timezone, get_zone, next_cron_fire
 
 _SNAPSHOT_WRITE_METHOD_PATTERN = "^(UPSERT|INSERT)$"
@@ -594,40 +595,7 @@ class Job(JobBase):
             if len(parts) != 5:
                 return []  # Invalid cron format
                 
-            dow_part = parts[4]  # 5th part is day of week
-            
-            # Map from cron day nums (0-6) to day names
-            day_map = {
-                "0": "sunday", "1": "monday", "2": "tuesday", "3": "wednesday",
-                "4": "thursday", "5": "friday", "6": "saturday"
-            }
-            
-            # Handle different dow formats
-            if dow_part == "*":
-                # All days
-                return list(day_map.values())
-            
-            # Extract specific days
-            result = []
-            for day in dow_part.split(','):
-                # Handle ranges (e.g., 1-5)
-                if '-' in day:
-                    start, end = day.split('-')
-                    for d in range(int(start), int(end) + 1):
-                        if str(d) in day_map:
-                            result.append(day_map[str(d)])
-                # Single day
-                elif day in day_map:
-                    result.append(day_map[day])
-                    
-            # Ensure we have at least one day in the result if dow_part is not '*'
-            # but we couldn't extract any days (e.g., due to parsing issues)
-            if not result and dow_part != "*" and dow_part.isdigit():
-                day_num = int(dow_part)
-                if 0 <= day_num <= 6 and str(day_num) in day_map:
-                    result.append(day_map[str(day_num)])
-                    
-            return result
+            return cron_weekday_names(parts[4])
         except Exception as e:
             import logging
             logging.getLogger(__name__).error(f"Error extracting days from cron: {e}")

@@ -175,10 +175,10 @@ Configure the application using environment variables:
 | `CHRONOS_SDK_TOKEN_REFRESH_ON_401`      | Whether to automatically refresh the SDK token on 401 Unauthorized and retry outbound CoreHub calls exactly once                                                                                     | `True`                     |
 | `CHRONOS_COREHUB_TIMEOUT`               | Seconds Chronos waits for Core Hub to answer a request that sets no timeout of its own (pipeline commands)                                                                                           | `300`                      |
 | `CHRONOS_COREHUB_RETRIES`               | How many times a command Core Hub answered with 502 or 503 is sent again (after 1 s, 2 s, ...)                                                                                                       | `2`                        |
-| `SCHEDULER_INTERNAL_HTTP_TIMEOUT`       | Seconds a job waits for Chronos's own internal route; keep it above `CHRONOS_COREHUB_TIMEOUT`                                                                                                        | `900`                      |
+| `SCHEDULER_INTERNAL_HTTP_TIMEOUT`       | Seconds a job waits for Chronos's own internal route; keep it above `CHRONOS_COREHUB_TIMEOUT`. A redo waits `CHRONOS_REDO_PAUSE_TIMEOUT` longer for each entity or group                                                                                                        | `900`                      |
 | `CHRONOS_INTERNAL_TOKEN`                | Token on Chronos's calls to its internal `/api/pipelines/*` API; unset: generated in `<DATA_DIR>/.internal-token`                                                                                    | `_(generated)_`            |
-| `CHRONOS_REDO_PAUSE_TIMEOUT`            | Maximum seconds to wait for entities to leave the Active state (Hold, Error, or Warning accepted) before issuing a redo command. See [Pause before redo](#pause-before-redo).                        | `60`                       |
-| `CHRONOS_REDO_POLL_INTERVAL`            | Seconds between CoreHub `entities-status` checks while polling for entities to leave the Active state (Hold, Error, or Warning accepted) before a redo. See [Pause before redo](#pause-before-redo). | `5`                        |
+| `CHRONOS_REDO_PAUSE_TIMEOUT`            | Maximum seconds, from the stop, to read the entities and wait for them to leave the Active state (Hold, Error, or Warning accepted) before issuing a redo command. See [Pause before redo](#pause-before-redo).                        | `60`                       |
+| `CHRONOS_REDO_POLL_INTERVAL`            | Seconds between CoreHub reads (the entity list until it answers, then `entities-status`) while polling for entities to leave the Active state (Hold, Error, or Warning accepted) before a redo. See [Pause before redo](#pause-before-redo). | `5`                        |
 | `CHRONOS_HEALTH_CHECK_ENABLED`          | Whether the periodic CoreHub connection health check is enabled. See [Connection health check](#connection-health-check).                                                                            | `true`                     |
 | `CHRONOS_HEALTH_CHECK_INTERVAL_SECONDS` | Seconds between CoreHub health check calls (`GET /authentication/me`). See [Connection health check](#connection-health-check).                                                                      | `300`                      |
 | `CHRONOS_HEALTH_CHECK_TIMEOUT_SECONDS`  | HTTP timeout in seconds for each health check call.                                                                                                                                                  | `10`                       |
@@ -717,7 +717,7 @@ The scheduler supports the following task types for job creation:
 - For pipeline operations: No additional IDs needed (operates on entire pipeline)
 - Snapshot operations support `with_snapshot` (boolean) and `snapshot_write_method` ("UPSERT" or "INSERT")
 - `group_redo` runs a snapshot only when `with_snapshot` is `true` (the default is `false`), in jobs, chained events and trigger flows alike; `entity_redo` and `pipeline_redo` always run one. Chained events and trigger flows used to run it regardless of the flag: the first start after the upgrade sets `with_snapshot` on the `group_redo` events already stored, so they keep their snapshot. A client that creates `group_redo` events, or sends existing ones again in an update, must now send `with_snapshot: true` to get a snapshot: without one, changes made while the group is stopped are not copied
-- A chained event with `execution_mode: "sync"` runs when the step before it is over: after a one-time snapshot, when the last of its entities is done; after a start or redo, when their CDC also runs (an entity that does not run CDC, unless registered for snapshot only, is waited for up to 60 s); after an exit from maintenance, when Core Hub reports its end. After a pipeline or entity step it used to run on the first entity's event. `webhook_timeout_seconds` (default 3600) therefore covers the whole step: raise it on existing chains whose snapshot takes longer, or the event does not run and the chain stops with an error
+- A chained event with `execution_mode: "sync"` runs when the step before it is over: after a one-time snapshot, when the last of its entities is done; after a start or redo, when their CDC also runs (an entity that does not run CDC, unless registered for snapshot only, is waited for up to 60 s); after an exit from maintenance, when Core Hub reports its end. After a pipeline or entity step it used to run on the first entity's event. `webhook_timeout_seconds` (default 3600) therefore covers the whole step: raise it on existing chains whose snapshot takes longer, or the event does not run and the chain stops with an error. After a start, snapshot or redo this needs Core Hub 2.2.9 or later: an older one has no `entities-status`, so the sync event fails instead of running too early.
 
 #### Example Job Creation Requests
 
@@ -776,7 +776,7 @@ The scheduler also supports standard cron expressions for more advanced scheduli
 │ ┌───────────── hour (0 - 23)
 │ │ ┌───────────── day of the month (1 - 31)
 │ │ │ ┌───────────── month (1 - 12)
-│ │ │ │ ┌───────────── day of the week (0 - 6) (Sunday to Saturday)
+│ │ │ │ ┌───────────── day of the week (0 - 7, 0 and 7 are Sunday, or sun - sat)
 │ │ │ │ │
 │ │ │ │ │
 * * * * *
@@ -810,6 +810,20 @@ To schedule jobs for specific days of the week, you can use comma-separated valu
 - `0 8 * * 1,3,5` - Run at 8:00 AM on Monday, Wednesday, and Friday
 - `30 18 * * 1-5` - Run at 6:30 PM on weekdays (Monday through Friday)
 - `0 12 * * 0,6` - Run at 12:00 PM on weekends (Saturday and Sunday)
+- `0 22 * * 5-7` - Run at 10:00 PM from Friday to Sunday (`7` is Sunday too)
+- `0 6 * * */2` - Run at 6:00 AM on Sunday, Tuesday, Thursday and Saturday (every second day, counted from Sunday)
+- `0 8 * * mon-fri` - Run at 8:00 AM on weekdays, with names
+
+The nth weekday of the month is not supported: `5#2` is refused, and `fri#2` runs every Friday, as before. For the second Friday, use `0 9 8-14 * 5` with `"day_or": false` (see below).
+
+Versions before this one fired ranges and steps of numbers one day late: `1-5` ran Tuesday to Saturday. Jobs with such a schedule fire on the days above from the first start of this version on, which logs each of them with its old and new days. Four kinds of job need a look before the update:
+
+- a range shifted on purpose to make up for this, such as `0-4` to run Monday to Friday: write `1-5` instead, or it runs Sunday to Thursday
+- a job that never ran because its weekdays were refused (`7`, `5-7`, `mon-fri`, `1-5/2`, saved by editing a job): it runs from the update on, unless it is disabled
+- a name with a step, such as `mon/2`: it ran on Mondays only, and now runs on Monday, Wednesday, Friday and Sunday, as `1/2` does
+- two jobs that work as a pair, such as an enter and an exit maintenance: update before the first one is due or after the second one has run, not in between. The second one moves to its new days too, so an exit due on the next morning can wait for days, while an enter missed during the update is still replayed. Run the exit by hand in that case
+
+A run missed while Chronos was down for the update is replayed by the days the job had before, within the usual limits: at most one hour late, an exit from maintenance whatever its age. This holds for the first update to this version, from a version that already has `day_or`. After going back to an older version, or when updating from one without `day_or`, check by hand whether such a job missed a run.
 
 #### Day-of-month and day-of-week (`day_or`)
 
@@ -957,7 +971,7 @@ resolution.
 
 All redo operations (`entity_redo`, `pipeline_redo`, `group_redo`) now pause their target objects **before** sending the redo command to CoreHub, so the target is fully stopped before the redo is applied. Instead of waiting a fixed number of seconds, Chronos polls CoreHub for the runtime status of the affected entities and only proceeds once every target entity is no longer **Active** — i.e. it reports either **Hold** (paused), **Error**, or **Warning**. Those states are acceptable to move forward with the redo; only an entity that is still **Active** (syncing or snapshotting, with no error/warning) keeps the poller waiting.
 
-The polling uses CoreHub's `GET /pipelines/{pipeline_id}/entities-status` endpoint, which returns the same runtime status the MPP UI uses to render Active / Hold / Error / Warning. An entity is considered settled (ready to proceed) when it reports Hold, Error, or Warning. Hub !2219 puts Warning on `errorState.severity` (`WARNING` vs `ERROR`). Warning and Error remain settled even if `isSyncActive` / `isMigrationActive` are still true — an entity can keep running while Warning, same as Error.
+For a pipeline or a group, the entities come from `GET /pipelines/{pipeline_id}/entities-summary` (from `/entities` before CoreHub 2.3.3.1). The polling uses CoreHub's `GET /pipelines/{pipeline_id}/entities-status` endpoint, which returns the same runtime status the MPP UI uses to render Active / Hold / Error / Warning. An entity is considered settled (ready to proceed) when it reports Hold, Error, or Warning. Hub !2219 puts Warning on `errorState.severity` (`WARNING` vs `ERROR`). Warning and Error remain settled even if `isSyncActive` / `isMigrationActive` are still true — an entity can keep running while Warning, same as Error.
 
 | Redo operation  | Pause target                                   | What is polled                                                               |
 | --------------- | ---------------------------------------------- | ---------------------------------------------------------------------------- |
@@ -965,14 +979,14 @@ The polling uses CoreHub's `GET /pipelines/{pipeline_id}/entities-status` endpoi
 | `pipeline_redo` | The whole pipeline (`stop`)                    | All entities in the pipeline leaving Active (Hold, Error, or Warning)        |
 | `group_redo`    | The group (`stop-group`)                       | All entities belonging to the group leaving Active (Hold, Error, or Warning) |
 
-If the pause call itself fails, the redo is aborted. If polling times out before every target entity leaves the Active state, the redo is also aborted and an error is logged. When the affected entity IDs cannot be resolved (for example the config endpoint returns nothing), Chronos proceeds with the redo and logs a warning rather than blocking indefinitely.
+If the pause call itself fails, the redo is aborted. If polling times out before every target entity leaves the Active state, the redo is also aborted and an error is logged. An aborted redo starts nothing again: the entities the pause has stopped stay stopped until they are started or a later redo succeeds. The job error then names the entities still active. A read of the entities or of their status that fails is tried again until the timeout, and the redo is aborted if it never succeeds. An entity that was never started has no status in CoreHub and is not waited for. When CoreHub refuses the entity list (a 4xx), the group or pipeline has no entities, or CoreHub is older than 2.2.9 and has no `entities-status`, Chronos proceeds with the redo and logs a warning rather than blocking indefinitely.
 
-The polling behavior is configurable through two environment variables:
+The polling behavior is configurable through two environment variables. A value that is not a positive number counts as unset:
 
 | Variable                     | Default | Description                                                                                 |
 | ---------------------------- | ------- | ------------------------------------------------------------------------------------------- |
-| `CHRONOS_REDO_PAUSE_TIMEOUT` | `60`    | Maximum seconds to wait for all target entities to leave the Active state before giving up. |
-| `CHRONOS_REDO_POLL_INTERVAL` | `5`     | Seconds between status checks while polling.                                                |
+| `CHRONOS_REDO_PAUSE_TIMEOUT` | `60`    | Maximum seconds, from the stop, to read the target entities and wait for all of them to leave the Active state before giving up. |
+| `CHRONOS_REDO_POLL_INTERVAL` | `5`     | Seconds between reads of the entity list or of the status while polling. |
 
 ### Connection health check
 

@@ -39,6 +39,7 @@ MIGRATIONS = [
     ("migrate_keep_group_redo_snapshot", "keep_group_redo_snapshot"),
     ("migrate_add_missed_run_at", "add_missed_run_at_column"),
     ("migrate_next_run_to_utc", "convert_next_run_to_utc"),
+    ("migrate_cron_weekdays", "use_standard_cron_weekdays"),  # reads next_run as UTC
 ]
 
 

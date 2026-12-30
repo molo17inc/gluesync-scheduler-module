@@ -31,6 +31,7 @@ from datetime import datetime, timezone, tzinfo
 from typing import Dict, List, Optional, Tuple, Any, Union
 
 from fastapi import HTTPException, status
+from croniter import croniter
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
@@ -67,9 +68,11 @@ from gluesync_scheduler.models.transactions_audit import (
 from gluesync_scheduler.models.schemas import JobCreate, JobUpdate, Job, ScheduleConfig, ChainedEventResponse
 from gluesync_scheduler.services.scheduler_service import scheduler_service
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
+from gluesync_scheduler.models.redo import REDO_TASK_TYPES, redo_http_timeout_seconds
 from gluesync_scheduler.core import run_context
 from gluesync_scheduler.core.job_changes import job_changes
 from gluesync_scheduler.core.stop_signal import RunLeftToNextStart, is_stopping
+from gluesync_scheduler.core.cron_weekdays import cron_weekday_names, cron_weekdays
 from gluesync_scheduler.services import run_events
 from gluesync_scheduler.core.timezone_utils import firing_timezone_name, get_env_timezone, get_zone, next_cron_fire
 
@@ -322,32 +325,7 @@ class JobService:
                 logger.warning(f"Invalid cron expression format: {cron_expression}")
                 return []
                 
-            day_of_week_part = parts[4]  # 5th part is day of week
-            
-            # Convert cron dow format (0-6) to day names
-            day_names = {
-                "0": "sunday", "1": "monday", "2": "tuesday", "3": "wednesday",
-                "4": "thursday", "5": "friday", "6": "saturday"
-            }
-            
-            # Handle different formats of day_of_week_part
-            if day_of_week_part == "*":
-                # All days
-                return list(day_names.values())
-            else:
-                # Specific days
-                days = []
-                for day in day_of_week_part.split(','):
-                    # Handle ranges like 1-5
-                    if '-' in day:
-                        start, end = day.split('-')
-                        for d in range(int(start), int(end) + 1):
-                            if str(d) in day_names:
-                                days.append(day_names[str(d)])
-                    # Single day
-                    elif day in day_names:
-                        days.append(day_names[day])
-                return days
+            return cron_weekday_names(parts[4])
         except Exception as e:
             logger.error(f"Error parsing cron expression: {e}")
             return []  # Return empty array on error
@@ -715,13 +693,15 @@ class JobService:
             )
 
             db_job.cron_job_identifier = f"gluesync_job_{uuid.uuid4().hex[:8]}"
-            self.db.add(db_job)
-            self.db.commit()
-            self.db.refresh(db_job)
+            with job_changes:
+                self.db.add(db_job)
+                self.db.commit()
+                self.db.refresh(db_job)
 
-            if db_job.enabled:
-                self._schedule_new_job(db_job)
+                if db_job.enabled:
+                    self._schedule_new_job(db_job)
 
+            # Not under job_changes: it registers webhooks in Core Hub
             self._persist_new_chained_events(db_job, job_data.chained_events)
 
             result = Job.from_orm(db_job)
@@ -849,14 +829,18 @@ class JobService:
         self._validate_and_fix_cron_dow(days_of_week, dow_values, dow_string)
 
     def _schedule_of(self, job: ScheduledJob) -> tuple:
-        """What decides when the job fires, whatever the case and the order of the lists in it.
+        """What decides when the job fires, whatever the case, the order of the lists and the form of the weekdays.
 
-        Any other change, day_or included, makes a new schedule: croniter and APScheduler do not read every cron
-        alike (the weekdays 1-5), so neither tells whether two of them fire at the same times.
+        Any other change, day_or included, makes a new schedule, even when the job fires at the same times.
         """
-        cron_fields = [sorted(field.split(",")) for field in (job.cron_expression or "").lower().split()]
-        if cron_fields[2:3] == [["*"]] and cron_fields[4:] == [list("0123456")]:
-            cron_fields[4] = ["*"]  # every day, as the UI saves it; a restricted day of the month is OR-ed with it
+        fields = (job.cron_expression or "").lower().split()
+        cron_fields = [sorted(field.split(",")) for field in fields]
+        # A cron that croniter cannot read (fri1) is compared as written: its day of the month is never OR-ed
+        if len(fields) == 5 and croniter.is_valid(" ".join(fields)):
+            try:
+                cron_fields[4] = cron_weekdays(fields[4])
+            except ValueError:
+                logger.debug("Weekdays '%s' compared as written: they cannot be read", fields[4])
         return cron_fields, firing_timezone_name(job.timezone_name).lower(), job.day_or
 
     def _apply_schedule_to_update_data(self, update_data: dict) -> bool:
@@ -894,7 +878,7 @@ class JobService:
         db_job.updated_at = datetime.now(timezone.utc)
 
     def _store_next_run_of_scheduler(self, db_job: ScheduledJob) -> None:
-        """Store when the scheduler fires the job, which croniter does not always tell (the weekdays 1-5).
+        """Store when the scheduler fires the job, which croniter does not always tell (the day of month last).
 
         A next_run later than the real fire would hide a miss of that fire from the next start.
         """
@@ -944,9 +928,11 @@ class JobService:
 
     def _sync_scheduler_after_job_update(self, db_job: ScheduledJob, from_now: bool) -> None:
         if db_job.enabled:
-            scheduled_id = self.scheduler_service.update_job(db_job)
             if from_now:
+                scheduled_id = self.scheduler_service.update_job(db_job)
                 self._store_next_run_of_scheduler(db_job)
+            else:
+                scheduled_id = self.scheduler_service.keep_job(db_job)
             db_job.command = f"Scheduled job ID: {scheduled_id}"
             self.db.commit()
             self.db.refresh(db_job)
@@ -984,6 +970,90 @@ class JobService:
             return False, None
         return True, update_data.pop("timezone_name") or self._get_configured_timezone()
 
+    def _update_and_schedule(self, job_id: int, job_data: JobUpdate) -> Tuple[ScheduledJob, bool]:
+        """
+        Store the update and bring the scheduler in line with it; the caller holds job_changes.
+
+        Returns the job and whether its task type or pipeline changed: the webhooks of its chain follow them.
+        """
+        db_job = self.db.query(ScheduledJob).populate_existing().filter(ScheduledJob.id == job_id).first()
+        if not db_job:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Job with ID {job_id} not found"
+            )
+
+        update_data = job_data.dict(exclude_unset=True)
+        self._normalize_update_json_fields(update_data)
+
+        final_task_type = update_data.get("task_type", db_job.task_type)
+        final_group_ids = update_data.get("group_ids", db_job.group_ids)
+        self._validate_group_ids_for_update(final_task_type, final_group_ids)
+
+        final_agent_id = update_data.get(QUERY_STUDIO_AGENT_ID, db_job.agent_id)
+        final_query_sql = update_data.get(QUERY_STUDIO_SQL, db_job.query_sql)
+        final_saved_query_id = update_data.get(QUERY_STUDIO_SAVED_ID, db_job.saved_query_id)
+        _validate_query_studio_chain(
+            final_task_type, final_agent_id, final_query_sql,
+            final_saved_query_id, job_data.chained_events,
+        )
+        require_ai_agent_run_fields(
+            final_task_type,
+            update_data.get("agent_alias", db_job.agent_alias),
+            update_data.get("prompt_template", db_job.prompt_template),
+            update_data.get("payload_allow_list", db_job.payload_allow_list),
+            update_data.get("agent_input", db_job.agent_input),
+            update_data.get("idempotency_key", db_job.idempotency_key),
+        )
+        if job_data.chained_events:
+            for ce in job_data.chained_events:
+                require_ai_agent_run_fields(
+                    ce.task_type,
+                    getattr(ce, "agent_alias", None),
+                    getattr(ce, "prompt_template", None),
+                    getattr(ce, "payload_allow_list", None),
+                    getattr(ce, "agent_input", None),
+                    getattr(ce, "idempotency_key", None),
+                )
+        _validate_entity_validation_chain(
+            final_task_type,
+            update_data.get("entity_ids", db_job.entity_ids),
+            job_data.chained_events,
+        )
+        require_validation_mode_reconcile(
+            final_task_type,
+            update_data.get(VALIDATION_MODE, validation_mode_of(db_job)),
+            update_data.get(VALIDATION_RECONCILE, db_job.validation_reconcile),
+        )
+        require_visualize_refresh_fields(
+            final_task_type, update_data.get("viz_id", db_job.viz_id),
+        )
+        if job_data.chained_events:
+            for ce in job_data.chained_events:
+                require_visualize_refresh_fields(ce.task_type, ce.viz_id)
+
+        timezone_given, new_timezone = self._pop_update_timezone(update_data)
+
+        schedule_before = self._schedule_of(db_job)
+        was_enabled = db_job.enabled
+        step_before = (db_job.task_type, db_job.pipeline_id)
+        cron_updated = self._apply_schedule_to_update_data(update_data)
+        self._apply_update_fields_to_job(db_job, update_data)
+
+        if cron_updated or timezone_given:
+            # Without an explicit timezone_name a schedule change adopts the
+            # global timezone setting (behaviour before per-job timezones).
+            db_job.timezone_name = new_timezone or self._get_configured_timezone()
+
+        from_now = self._starts_from_now(db_job, was_enabled, schedule_before)
+        if from_now:
+            self._start_schedule_from_now(db_job)
+
+        self.db.commit()
+        self.db.refresh(db_job)
+        self._sync_scheduler_after_job_update(db_job, from_now)
+        return db_job, (db_job.task_type, db_job.pipeline_id) != step_before
+
     def update_job(self, job_id: int, job_data: JobUpdate) -> Job:
         """
         Update an existing job
@@ -998,87 +1068,14 @@ class JobService:
         Raises:
             HTTPException: If job not found or error updating
         """
-        db_job = self.db.query(ScheduledJob).filter(ScheduledJob.id == job_id).first()
-        if not db_job:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Job with ID {job_id} not found"
-            )
-
         try:
-            update_data = job_data.dict(exclude_unset=True)
-            self._normalize_update_json_fields(update_data)
+            with job_changes:
+                db_job, step_changed = self._update_and_schedule(job_id, job_data)
 
-            final_task_type = update_data.get("task_type", db_job.task_type)
-            final_group_ids = update_data.get("group_ids", db_job.group_ids)
-            self._validate_group_ids_for_update(final_task_type, final_group_ids)
-
-            final_agent_id = update_data.get(QUERY_STUDIO_AGENT_ID, db_job.agent_id)
-            final_query_sql = update_data.get(QUERY_STUDIO_SQL, db_job.query_sql)
-            final_saved_query_id = update_data.get(QUERY_STUDIO_SAVED_ID, db_job.saved_query_id)
-            _validate_query_studio_chain(
-                final_task_type, final_agent_id, final_query_sql,
-                final_saved_query_id, job_data.chained_events,
-            )
-            require_ai_agent_run_fields(
-                final_task_type,
-                update_data.get("agent_alias", db_job.agent_alias),
-                update_data.get("prompt_template", db_job.prompt_template),
-                update_data.get("payload_allow_list", db_job.payload_allow_list),
-                update_data.get("agent_input", db_job.agent_input),
-                update_data.get("idempotency_key", db_job.idempotency_key),
-            )
-            if job_data.chained_events:
-                for ce in job_data.chained_events:
-                    require_ai_agent_run_fields(
-                        ce.task_type,
-                        getattr(ce, "agent_alias", None),
-                        getattr(ce, "prompt_template", None),
-                        getattr(ce, "payload_allow_list", None),
-                        getattr(ce, "agent_input", None),
-                        getattr(ce, "idempotency_key", None),
-                    )
-            _validate_entity_validation_chain(
-                final_task_type,
-                update_data.get("entity_ids", db_job.entity_ids),
-                job_data.chained_events,
-            )
-            require_validation_mode_reconcile(
-                final_task_type,
-                update_data.get(VALIDATION_MODE, validation_mode_of(db_job)),
-                update_data.get(VALIDATION_RECONCILE, db_job.validation_reconcile),
-            )
-            require_visualize_refresh_fields(
-                final_task_type, update_data.get("viz_id", db_job.viz_id),
-            )
-            if job_data.chained_events:
-                for ce in job_data.chained_events:
-                    require_visualize_refresh_fields(ce.task_type, ce.viz_id)
-
-            timezone_given, new_timezone = self._pop_update_timezone(update_data)
-
-            schedule_before = self._schedule_of(db_job)
-            was_enabled = db_job.enabled
-            cron_updated = self._apply_schedule_to_update_data(update_data)
-            step_before = (db_job.task_type, db_job.pipeline_id)
-            self._apply_update_fields_to_job(db_job, update_data)
-
-            if cron_updated or timezone_given:
-                # Without an explicit timezone_name a schedule change adopts the
-                # global timezone setting (behaviour before per-job timezones).
-                db_job.timezone_name = new_timezone or self._get_configured_timezone()
-
-            from_now = self._starts_from_now(db_job, was_enabled, schedule_before)
-            if from_now:
-                self._start_schedule_from_now(db_job)
-
-            self.db.commit()
-            self.db.refresh(db_job)
-            self._sync_scheduler_after_job_update(db_job, from_now)
-
+            # Not under job_changes: it changes webhooks in Core Hub
             if "chained_events" in job_data.dict(exclude_unset=True):
                 self._replace_chained_events(db_job, job_data.chained_events)
-            elif (db_job.task_type, db_job.pipeline_id) != step_before:
+            elif step_changed:
                 self._refresh_chain_webhooks(db_job)
 
             result = Job.from_orm(db_job)
@@ -1139,10 +1136,11 @@ class JobService:
                 if hasattr(job, 'timezone_name') and job.timezone_name:
                     logger.info(f"Job timezone: {job.timezone_name}")
                 
-                if not was_enabled:
+                if was_enabled:
+                    scheduler_job_id = self.scheduler_service.keep_job(job)
+                else:
                     self._start_schedule_from_now(job)  # else a start could replay a fire of the disabled period
-                scheduler_job_id = self.scheduler_service.create_job(job)
-                if not was_enabled:
+                    scheduler_job_id = self.scheduler_service.create_job(job)
                     self._store_next_run_of_scheduler(job)
                 job.command = f"Scheduled job ID: {scheduler_job_id}"
                 logger.info(f"Job enabled with scheduler ID: {scheduler_job_id}")
@@ -1605,6 +1603,8 @@ class JobService:
                         internal_http_timeout,
                         validation_http_timeout_seconds(len(entity_ids)),
                     )
+                if job.task_type in REDO_TASK_TYPES:
+                    internal_http_timeout = redo_http_timeout_seconds(entity_ids, group_ids)
                 if job.task_type == TaskType.PIPELINE_AUDIT_PURGE:
                     internal_http_timeout = max(internal_http_timeout, purge_http_timeout_seconds())
                 if job.task_type == TaskType.BRAIN_REINDEX:
