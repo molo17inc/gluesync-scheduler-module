@@ -260,6 +260,11 @@ class CoreHubRejected(Exception):
         self.status_code = status_code
 
 
+_ENTITY_READ_TIMEOUT_SECONDS = 30
+# Entities asked for in one request: their IDs go in the URL.
+_SNAPSHOT_STATUS_BATCH_SIZE = 100
+
+
 def _raise_when_rejected(response: Dict[str, Any]) -> None:
     code = response.get('status_code')
     if isinstance(code, int) and 400 <= code < 500 and code not in _TRANSIENT_4XX:
@@ -1030,7 +1035,7 @@ class CoreHubClient:
 
     def _get_list(self, path: str) -> Optional[List[Any]]:
         """The JSON array Core Hub answers to a GET; None when asking again may work, else raises CoreHubRejected."""
-        response = self.fetch_core_hub(path, timeout=30)
+        response = self.fetch_core_hub(path, timeout=_ENTITY_READ_TIMEOUT_SECONDS)
         if not isinstance(response, dict):
             return None
         _raise_when_rejected(response)
@@ -1079,9 +1084,10 @@ class CoreHubClient:
         An entity without progress is one of them: Core Hub stores it with the first page, and with the end of an empty table.
         """
         unfinished = []
-        for start in range(0, len(entity_ids), 100):  # the IDs go in the URL
-            batch = entity_ids[start:start + 100]
-            progress = self.fetch_core_hub(f'/pipelines/{pipeline_id}/snapshot-status', timeout=30, raw=True,
+        for start in range(0, len(entity_ids), _SNAPSHOT_STATUS_BATCH_SIZE):
+            batch = entity_ids[start:start + _SNAPSHOT_STATUS_BATCH_SIZE]
+            progress = self.fetch_core_hub(f'/pipelines/{pipeline_id}/snapshot-status',
+                                           timeout=_ENTITY_READ_TIMEOUT_SECONDS, raw=True,
                                            params={'entity': batch})
             if not isinstance(progress, dict):
                 return None

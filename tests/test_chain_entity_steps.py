@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import sys
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -231,6 +233,31 @@ def test_an_answer_of_core_hub_in_another_shape_fails_the_event():
     assert errors == ["Chained event pos=0 (TaskType.PIPELINE_STOP) did not run: Core Hub's answer about the step before "
                       "it was not understood (KeyError('entityId'))"]
     assert sent == []
+
+
+def _wait_until(deadline, is_over):
+    async def wait():
+        try:
+            await ChainExecutionService._wait_for_entities(_job(TaskType.PIPELINE_START), deadline)
+        finally:
+            released.set()  # asyncio.run waits for the thread of the read
+
+    released = threading.Event()
+    watch = SimpleNamespace(is_over=lambda: is_over(released), describe=lambda: "seen before")
+    with patch.object(chain_execution_service, "_StepWatch", return_value=watch), \
+            patch.object(chain_execution_service, "_STATUS_POLL_SECONDS", 0.05):
+        asyncio.run(wait())
+
+
+def test_a_read_of_core_hub_that_hangs_does_not_outlast_the_timeout():
+    deadline = time.monotonic() + 0.1
+    with pytest.raises(TimeoutError, match="Core Hub did not answer in time"):
+        _wait_until(deadline, lambda released: released.wait(3))
+    assert time.monotonic() - deadline < 2
+
+
+def test_a_step_that_ends_right_before_the_timeout_is_still_seen():
+    _wait_until(time.monotonic() - 1, lambda _: True)
 
 
 def test_the_registration_error_of_a_deleted_event_is_forgotten():

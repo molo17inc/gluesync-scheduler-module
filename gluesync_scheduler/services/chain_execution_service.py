@@ -1144,11 +1144,20 @@ class ChainExecutionService:
 
     @staticmethod
     async def _wait_for_entities(step, deadline: float) -> None:
-        """Wait until the snapshots of ``step`` are over and CDC runs; TimeoutError at ``deadline``."""
+        """Wait until the snapshots of ``step`` are over and CDC runs; TimeoutError at most one poll interval after ``deadline``."""
         from gluesync_scheduler.core.play_pause import CoreHubRejected
         watch = _StepWatch(step)
         try:
-            while not await asyncio.to_thread(watch.is_over):
+            while True:
+                # One poll can be several reads with retries. The last one starts at the deadline, so it gets an interval.
+                poll_seconds = max(_STATUS_POLL_SECONDS, deadline - time.monotonic())
+                try:
+                    over = await asyncio.wait_for(asyncio.to_thread(watch.is_over), poll_seconds)
+                except TimeoutError as exc:
+                    # Its thread goes on and changes the watch, so what the watch saw is not told.
+                    raise TimeoutError("Core Hub did not answer in time about its entities") from exc
+                if over:
+                    return
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(watch.describe())
