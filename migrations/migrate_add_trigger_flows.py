@@ -36,11 +36,13 @@ logger = logging.getLogger(__name__)
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from gluesync_scheduler.db.url import db_url_for_logs  # noqa: E402 - needs the path above
+
 DB_URL = os.environ.get("DB_URL")
 if not DB_URL:
     abs_data_dir = os.path.abspath(os.getenv("DATA_DIR", "./data"))
     DB_URL = f"sqlite:///{abs_data_dir}/scheduler.db"
-logger.info(f"Using DB_URL: {DB_URL}")
+logger.info("Using DB_URL: %s", db_url_for_logs(DB_URL))
 
 
 def migrate_add_trigger_flows(engine) -> None:
@@ -115,7 +117,7 @@ def main():
     args = parser.parse_args()
 
     db_url = args.db_url if args.db_url else DB_URL
-    logger.info("Running migration with database: %s", db_url)
+    logger.info("Running migration with database: %s", db_url_for_logs(db_url))
 
     try:
         engine = create_engine(db_url)

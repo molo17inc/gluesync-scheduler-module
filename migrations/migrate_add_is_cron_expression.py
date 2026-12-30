@@ -37,13 +37,15 @@ logger = logging.getLogger(__name__)
 # Add the project root to the Python path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from gluesync_scheduler.db.url import db_url_for_logs  # noqa: E402 - needs the path above
+
 # Get database URL from environment (settings system may not be fully available during migration)
 DB_URL = os.environ.get("DB_URL")
 if not DB_URL:
     # Convert relative path to absolute path for consistency
     abs_data_dir = os.path.abspath(os.getenv('DATA_DIR', './data'))
     DB_URL = f'sqlite:///{abs_data_dir}/scheduler.db'
-logger.info(f"Using DB_URL: {DB_URL}")
+logger.info("Using DB_URL: %s", db_url_for_logs(DB_URL))
 
 
 def add_is_cron_expression_column(engine):
@@ -52,7 +54,7 @@ def add_is_cron_expression_column(engine):
     from sqlalchemy import MetaData, Table, Column, Boolean
     from sqlalchemy.sql.ddl import DDL
     
-    logger.info(f"MIGRATION: Running SQLAlchemy-based migration against database: {engine.url}")
+    logger.info("MIGRATION: Running SQLAlchemy-based migration against a %s database", engine.dialect.name)
     
     # Create metadata and reflect existing schema
     metadata = MetaData()
@@ -119,7 +121,7 @@ def main():
     # Use command-line DB URL if provided
     db_url = args.db_url if args.db_url else DB_URL
     
-    logger.info(f"Running migration with database: {db_url}")
+    logger.info("Running migration with database: %s", db_url_for_logs(db_url))
     
     try:
         # Create engine

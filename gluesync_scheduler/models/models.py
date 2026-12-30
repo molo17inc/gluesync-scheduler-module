@@ -80,6 +80,20 @@ def preview_query_sql(query_sql, limit=QUERY_STUDIO_SQL_PREVIEW_LEN):
     return text[:limit] + "..."
 
 
+# The fields of a request body, to the internal API or to Core Hub, that hold a user's SQL or AI agent input.
+_USER_INPUT_FIELDS = frozenset({QUERY_STUDIO_SQL, "sql", "input", "agent_input", "prompt_template"})
+
+
+def payload_for_logs(payload):
+    """Return the request body as it may be logged: a user's SQL and AI agent input are truncated."""
+    if not isinstance(payload, dict):
+        return payload
+    return {
+        key: preview_query_sql(value) if value and key in _USER_INPUT_FIELDS else value
+        for key, value in payload.items()
+    }
+
+
 def stripped_or_none(value):
     """Return a stripped string, or None if the value is empty/missing."""
     if value is None:
@@ -105,12 +119,11 @@ def query_read_only_of(obj, default=True) -> bool:
     return coerce_query_read_only(getattr(obj, QUERY_STUDIO_READ_ONLY, default), default)
 
 
-def query_studio_http_payload(obj, preview=False):
+def query_studio_http_payload(obj):
     """Build the internal Chronos Query Studio JSON body from a job/event object."""
-    sql = getattr(obj, QUERY_STUDIO_SQL, None)
     payload = {
         QUERY_STUDIO_AGENT_ID: getattr(obj, QUERY_STUDIO_AGENT_ID, None),
-        QUERY_STUDIO_SQL: preview_query_sql(sql) if preview else sql,
+        QUERY_STUDIO_SQL: getattr(obj, QUERY_STUDIO_SQL, None),
         QUERY_STUDIO_READ_ONLY: query_read_only_of(obj),
     }
     saved = getattr(obj, QUERY_STUDIO_SAVED_ID, None)

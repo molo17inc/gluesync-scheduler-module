@@ -65,7 +65,7 @@ def extract_from_pkcs12():
     if not key_password:
         key_password = cert_password
         
-    print(f"Using PKCS12 file: {p12_path} with password: {'*' * len(cert_password)} and key password: {'*' * len(key_password)}")
+    print(f"Using PKCS12 file: {p12_path}")
     
     # Extract PEM certificate and key from PKCS12 file
     try:

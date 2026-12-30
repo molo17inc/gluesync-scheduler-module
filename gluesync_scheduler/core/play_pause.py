@@ -570,7 +570,8 @@ class CoreHubClient:
         if logged_headers.get('Authorization'):
             logged_headers['Authorization'] = '<redacted>'
         logger.debug("Headers: %s", logged_headers)
-        logger.debug(f"Body: {body}")
+        from gluesync_scheduler.models.models import payload_for_logs
+        logger.debug("Body: %s", payload_for_logs(body))
         logger.debug(f"Params: {params}")
 
     @staticmethod

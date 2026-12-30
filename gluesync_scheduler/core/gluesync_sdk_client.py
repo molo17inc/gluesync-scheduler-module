@@ -421,7 +421,6 @@ class GluesyncSDKClient:
             self._token = token
             self._is_initialized = True  # Mark as initialized when connected
             logger.info(f"Connected to CoreHub successfully! Token received and stored.")
-            logger.debug(f"Token length: {len(token) if token else 0} characters")
         else:
             logger.error("Connected to CoreHub but no token provided in callback")
             self._token = None

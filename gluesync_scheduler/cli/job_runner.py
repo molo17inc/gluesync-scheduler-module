@@ -43,7 +43,8 @@ from gluesync_scheduler import dr_guard
 dr_guard.activate(wait=False)
 
 from gluesync_scheduler.db.database import get_db, engine, Base
-from gluesync_scheduler.models.models import ScheduledJob, TaskType
+from gluesync_scheduler.db.url import db_url_for_logs
+from gluesync_scheduler.models.models import ScheduledJob, TaskType, payload_for_logs
 # Removed settings import as it's deprecated
 
 # Ensure the database directory exists
@@ -55,7 +56,7 @@ if db_url.startswith('sqlite:///'):
 # Initialize database schema if it doesn't exist
 try:
     Base.metadata.create_all(bind=engine)
-    print(f"Database schema initialized at {db_url}")
+    print(f"Database schema initialized at {db_url_for_logs(db_url)}")
 except Exception as e:
     print(f"Error initializing database schema: {e}")
 
@@ -344,11 +345,7 @@ def execute_job(job: ScheduledJob) -> bool:
         headers = internal_headers()
         verify = _ssl_verify_flag(ssl_enabled)
 
-        log_payload = json_data
-        if job.task_type == TaskType.QUERY_STUDIO:
-            from gluesync_scheduler.models.models import query_studio_http_payload
-            log_payload = query_studio_http_payload(job, preview=True)
-        logger.info(f"JSON Payload: {log_payload}")
+        logger.info("JSON Payload: %s", payload_for_logs(json_data))
 
         response = requests.post(
             endpoint,
