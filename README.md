@@ -1045,7 +1045,8 @@ that was due last wins: when it succeeds, it drops the older waiting
 replays of the other one, with their chained events. The same goes for a
 stop and a start of the same pipeline, entities or groups. The log names
 each replay that is dropped. A task that runs as a chained event or in a
-trigger flow drops nothing.
+trigger flow drops nothing. All this also holds for the replays that wait
+for their turn while Chronos catches up.
 
 ## Disaster recovery
 

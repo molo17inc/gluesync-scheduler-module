@@ -432,6 +432,10 @@ class SchedulerService:
         """Replay one missed run; returns False, leaving it to the next start, when Chronos is stopping."""
         if is_stopping():
             return False
+        if not self._still_waiting(run):
+            logger.warning("Job %s '%s' is not replayed for its run due at %s: since the start it was changed, or "
+                           "a later run took its place", run.job_id, run.job_name, run.fire_time.isoformat())
+            return True
         from gluesync_scheduler.core.run_context import run_with
         from gluesync_scheduler.services.run_events import catch_up_placeholder
 
@@ -447,6 +451,14 @@ class SchedulerService:
                 # In this thread, which goes on when a stop cancels run_missed
                 self._forget_missed_run(run)
         return ran
+
+    def _still_waiting(self, run: MissedRun) -> bool:
+        """Whether the run is still to be replayed: what makes it pointless clears its missed_run_at."""
+        from gluesync_scheduler.db.database import SessionLocal  # opens the database, see dr_guard
+
+        with SessionLocal() as db:
+            job = db.query(ScheduledJob).filter(ScheduledJob.id == run.job_id).first()
+            return job is not None and job.enabled and job.missed_run_at is not None
 
     def _forget_missed_run(self, run: MissedRun) -> None:
         """Clear the missed_run_at of a run that was replayed, also when it raised before it was recorded."""
