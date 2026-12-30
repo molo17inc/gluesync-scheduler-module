@@ -27,6 +27,7 @@ def clean_sdk_and_health_check():
     sdk._initializing = False
     sdk._token = None
     sdk._client = None
+    sdk._relogin_failed = False
 
     # Ensure default env values
     os.environ.pop("CHRONOS_HEALTH_CHECK_ENABLED", None)
@@ -89,6 +90,23 @@ async def test_health_check_reconnect_on_401(clean_sdk_and_health_check):
 
         mock_http_client.get.assert_called_once()
         mock_init.assert_called_once_with(force_reconnect=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initializing, expected_calls", [(False, 1), (True, 0)])
+async def test_health_check_retries_a_failed_relogin(
+    clean_sdk_and_health_check, initializing, expected_calls
+):
+    """Nothing else logs in again, unless a login is already running."""
+    hc = clean_sdk_and_health_check
+    sdk = _setup_mock_sdk(token=None, initialized=False)
+    sdk._relogin_failed = True
+    sdk._initializing = initializing
+
+    with patch.object(GluesyncSDKClient, "initialize", new_callable=AsyncMock) as mock_init:
+        await hc._check_once()
+
+    assert mock_init.call_count == expected_calls
 
 
 @pytest.mark.asyncio

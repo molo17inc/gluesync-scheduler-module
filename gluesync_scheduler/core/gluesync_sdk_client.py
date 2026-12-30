@@ -91,6 +91,8 @@ class GluesyncSDKClient:
     _client = None
     _is_initialized = False
     _initializing = False
+    # A forced re-login gave up: the old client is gone, so only a new login brings the link back.
+    _relogin_failed = False
     # The event loop the SDK lives on (the app's main loop): its WebSocket and ping task run there.
     _home_loop = None
     
@@ -120,6 +122,11 @@ class GluesyncSDKClient:
     def is_initialized(self) -> bool:
         """Check if the client is initialized"""
         return self._is_initialized
+
+    @property
+    def relogin_failed(self) -> bool:
+        """True when a forced re-login failed and nothing is logging in again."""
+        return self._relogin_failed and not self._is_initialized and not self._initializing
         
     @property
     def corehub_url(self) -> str:
@@ -168,12 +175,17 @@ class GluesyncSDKClient:
         if not force_reconnect and (self._home_loop is None or self._home_loop.is_closed()):
             self._home_loop = asyncio.get_running_loop()
         if force_reconnect:
-            await self._force_reconnect_disconnect()
+            await self._discard_client()
+            # Another login may have started during that disconnect: two clients would stay connected.
+            while self._client is not None:
+                await self._discard_client()
         elif self._initializing:
             logger.info("Gluesync SDK client is already initializing, skipping duplicate initialization call")
             return
 
         self._initializing = True
+        self._relogin_failed = False
+        client = None
         try:
             if self._is_initialized and self._token:
                 logger.info("Gluesync SDK client already initialized with valid token")
@@ -204,29 +216,44 @@ class GluesyncSDKClient:
                 license_file_path, security_config,
             )
 
-            self._client = _with_module_endpoint_headers(GluesyncClient(**client_args))
+            client = _with_module_endpoint_headers(GluesyncClient(**client_args))
+            self._client = client
             self._setup_event_handlers()
 
             protocol = 'https' if ssl_enabled else 'http'
             await self._connect_with_retry(host, port, protocol)
 
             await self._wait_for_token()
+        except Exception:
+            if client is None or self._client is client:
+                self._relogin_failed = force_reconnect
+            raise
         finally:
-            self._initializing = False
+            # A login that a newer one replaced leaves the newer one's state alone.
+            if client is None or self._client is client:
+                self._initializing = False
 
-    async def _force_reconnect_disconnect(self):
-        """Disconnect and clear the existing client to force a fresh login."""
-        if self._client:
-            try:
-                if self._client.is_connected:
-                    logger.info("Force-reconnect: disconnecting existing SDK client...")
-                    await self._client.disconnect()
-            except Exception as e:
-                logger.warning(f"Force-reconnect: error during disconnect: {e}")
-            self._client = None
+    async def _discard_client(self):
+        """Clear the login state and disconnect the existing client for good.
+
+        The client is disconnected even when its connection is lost: the SDK is then retrying in
+        the background, and would open a second Core Hub connection next to the new client's.
+        """
+        client, self._client = self._client, None
         self._token = None
         self._is_initialized = False
         self._initializing = False
+        if client is None:
+            return
+        # What the old client still reports must not touch the state of the next one.
+        client.on_connected = None
+        client.on_disconnected = None
+        client.on_error = None
+        logger.info("Disconnecting the SDK client from CoreHub...")
+        try:
+            await client.disconnect()
+        except Exception:
+            logger.exception("Error disconnecting the SDK client")
 
     def _resolve_host_and_port(self, ssl_enabled):
         """Parse host and port from GLUESYNC_HOST, falling back to UDP discovery."""
@@ -326,23 +353,28 @@ class GluesyncSDKClient:
         self._client.on_error = self._on_error
 
     async def _connect_with_retry(self, host, port, protocol):
-        """Connect to CoreHub with indefinite retry and exponential backoff."""
+        """Connect to CoreHub with indefinite retry and exponential backoff.
+
+        Stops when the client is discarded meanwhile (a forced re-login, a shutdown): whoever
+        discarded it takes care of the next login.
+        """
+        client = self._client
         retry_count = 0
         backoff_delay = 1
         max_backoff = 30
         cycle_count = 0
 
-        while True:
+        while self._client is client:
             try:
                 if host and port:
-                    await self._connect_direct(host, port, protocol, retry_count, cycle_count)
+                    await self._connect_direct(client, host, port, protocol, retry_count, cycle_count)
                     break
                 else:
-                    await self._connect_discovery(retry_count, cycle_count)
-                    host = self._client.host
-                    port = self._client.port
+                    await self._connect_discovery(client, retry_count, cycle_count)
                     break
             except GluesyncConnectionError as e:
+                if self._client is not client:
+                    break
                 retry_count += 1
                 logger.warning(f"Connection attempt {retry_count} failed: {e}")
                 logger.info(f"Waiting {backoff_delay} seconds before next retry...")
@@ -356,24 +388,24 @@ class GluesyncSDKClient:
                 logger.exception(f"{type(e).__name__}: {e}")
                 raise
 
-    async def _connect_direct(self, host, port, protocol, retry_count, cycle_count):
+    async def _connect_direct(self, client, host, port, protocol, retry_count, cycle_count):
         """Connect using a known host and port."""
         if retry_count == 0:
             logger.info(f"Connecting to CoreHub at {protocol}://{host}:{port}...")
         else:
             logger.info(f"Retry {retry_count} (cycle {cycle_count}) connecting to CoreHub at {protocol}://{host}:{port}...")
-        await self._client.connect()
+        await client.connect()
 
-    async def _connect_discovery(self, retry_count, cycle_count):
+    async def _connect_discovery(self, client, retry_count, cycle_count):
         """Connect using UDP discovery."""
         if retry_count > 0:
             logger.info(f"Retry {retry_count} (cycle {cycle_count}) for UDP discovery...")
         else:
             logger.info("Starting UDP discovery to find CoreHub...")
-        await self._client.connect()
-        if self._client.host:
-            logger.info(f"UDP discovery successful! Found CoreHub at {self._client.host}:{self._client.port}")
-            corehub_url = self._build_corehub_url(self._client.host, self._client.port)
+        await client.connect()
+        if client.host:
+            logger.info(f"UDP discovery successful! Found CoreHub at {client.host}:{client.port}")
+            corehub_url = self._build_corehub_url(client.host, client.port)
             logger.info(f"Updated CoreHub URL to {corehub_url}")
         else:
             raise GluesyncConnectionError("UDP discovery did not find a CoreHub")
@@ -399,11 +431,7 @@ class GluesyncSDKClient:
     
     async def shutdown(self):
         """Shutdown the Gluesync client"""
-        if self._client and self._client.is_connected:
-            logger.info("Disconnecting from CoreHub...")
-            await self._client.disconnect()
-            self._is_initialized = False
-            self._token = None
+        await self._discard_client()
     
     async def _on_connected(self, token):
         """
@@ -424,7 +452,7 @@ class GluesyncSDKClient:
     
     async def _on_disconnected(self, reason):
         """
-        Handle the disconnected event.
+        Handle a lost connection (an intentional disconnect does not get here).
         
         Args:
             reason: The reason for disconnection
