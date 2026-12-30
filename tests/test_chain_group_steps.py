@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from types import MappingProxyType, SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -66,6 +66,8 @@ class Hub:
                 return self.snapshot_status()
             return {e: self.snapshot_status.get(e, [{"isCompleted": True}]) for e in kwargs["params"]["entity"]}
         kind = path.rsplit("/", 1)[1]
+        if kind == "entities-list":
+            return _answer([])
         assert path == f"/pipelines/p/{kind}"
         self.calls.append(kind)
         answers = self.answers[kind]
@@ -199,7 +201,7 @@ def test_a_one_time_snapshot_leaves_its_entities_idle():
 def test_a_group_still_snapshotting_at_the_timeout_fails_the_event():
     hub = Hub(_status("a2", "b1", error="source table is locked"))
     errors, sent = _run(hub, _job(TaskType.GROUP_REDO), [_after(timeout=60)])
-    assert errors == ["Chained event pos=0 (TaskType.PIPELINE_STOP) did not run: the group step before it did not end "
+    assert errors == ["Chained event pos=0 (TaskType.PIPELINE_STOP) did not run: the step before it did not end "
                       "within 60 s: still snapshotting a2 (source table is locked)"]
     assert sent == []
     assert hub.calls.count("entities-status") == 13
@@ -248,35 +250,8 @@ def test_a_failed_async_group_step_stops_the_chain(raises):
 def test_the_timeout_covers_an_async_group_step_that_is_not_answered():
     async def wait():
         never = asyncio.get_running_loop().create_future()
-        await ChainExecutionService()._wait_for_preceding_group_step(_step(0, ExecutionMode.ASYNC, TaskType.GROUP_STOP), never, 0)
+        with patch.object(asyncio, "wait", AsyncMock(return_value=(set(), {never}))):
+            await ChainExecutionService()._wait_for_preceding_step(_after(), _step(0, ExecutionMode.ASYNC, TaskType.GROUP_STOP), never)
 
     with pytest.raises(chain_execution_service.PrecedingStepError, match="Core Hub has not answered it"):
         asyncio.run(wait())
-
-
-def test_the_startup_cleanup_removes_the_webhooks_of_older_releases_after_group_steps():
-    hooks = [
-        {"id": "chronos-sync-1", "enabledEvents": ["GROUP_SNAPSHOT_COMPLETED", "ENTITY_SNAPSHOT_FAILED"]},
-        {"id": "chronos-sync-2", "enabledEvents": ["ENTITY_CDC_STOPPED"]},
-        {"id": "chronos-platform-1", "enabledEvents": ["GROUP_CDC_STARTED"]},
-        {"id": "customer", "enabledEvents": ["GROUP_CDC_STARTED"]},
-    ]
-    db = MagicMock()
-    db.query.return_value.filter.return_value.all.side_effect = [[SimpleNamespace(id=1), SimpleNamespace(id=2)], [SimpleNamespace(id=1)]]
-    put = AsyncMock(return_value=SimpleNamespace(status_code=200))
-    with patch("gluesync_scheduler.db.database.SessionLocal", return_value=db), \
-            patch.object(chain_execution_service, "_get_corehub_base", return_value="http://hub"), \
-            patch.object(chain_execution_service, "_get_corehub_auth_headers", return_value={}), \
-            patch.object(chain_execution_service, "_get_webhook_list", AsyncMock(return_value=SimpleNamespace(status_code=200, json=lambda: hooks))), \
-            patch.object(chain_execution_service, "_put_webhook_list", put), \
-            patch.object(chain_execution_service.chain_execution_service, "_webhook_list_lock", None):
-        assert asyncio.run(ChainExecutionService.cleanup_stale_webhooks()) == 1
-    assert put.call_args[0][1] == hooks[1:]
-
-
-@pytest.mark.parametrize("task_type", GROUP_STEPS)
-def test_no_webhook_is_registered_for_a_group_step(task_type):
-    svc = ChainExecutionService()
-    with patch.object(svc, "_register_corehub_webhook", AsyncMock(return_value="id")) as register:
-        asyncio.run(svc._register_webhooks_batch([_after()], task_type))
-    register.assert_not_called()

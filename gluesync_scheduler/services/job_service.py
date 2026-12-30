@@ -617,7 +617,7 @@ class JobService:
             .all()
         )
         from gluesync_scheduler.services.chain_execution_service import chain_execution_service
-        chain_execution_service.sync_register_webhooks_for_events(created_events, db_job.task_type)
+        chain_execution_service.sync_register_webhooks_for_events(created_events, db_job)
 
     def _schedule_new_job(self, db_job: ScheduledJob) -> None:
         """Schedule a freshly stored job; delete the row again if scheduling fails."""
@@ -931,31 +931,22 @@ class JobService:
             self.db.refresh(db_job)
 
     def _replace_chained_events(self, db_job: ScheduledJob, chained_events) -> None:
-        old_events = self.db.query(ChainedJobEvent).filter(
-            ChainedJobEvent.parent_job_id == db_job.id
-        ).all()
-        old_event_ids = [e.id for e in old_events]
-        if old_event_ids:
-            from gluesync_scheduler.services.chain_execution_service import chain_execution_service
-            chain_execution_service.sync_delete_webhooks_for_events(old_event_ids)
-
-        self.db.query(ChainedJobEvent).filter(
-            ChainedJobEvent.parent_job_id == db_job.id
-        ).delete()
+        chain = self.db.query(ChainedJobEvent).filter(ChainedJobEvent.parent_job_id == db_job.id)
+        old_event_ids = {event.id for event in chain.all()}
+        chain.delete()
         self.db.commit()
-        if not chained_events:
-            return
-        for pos, ce in enumerate(chained_events):
+        for pos, ce in enumerate(chained_events or []):
             self.db.add(_chained_event_orm(db_job.id, pos, ce))
         self.db.commit()
-        new_events = (
-            self.db.query(ChainedJobEvent)
-            .filter(ChainedJobEvent.parent_job_id == db_job.id)
-            .order_by(ChainedJobEvent.position)
-            .all()
-        )
+        self._refresh_chain_webhooks(db_job, old_event_ids)
+
+    def _refresh_chain_webhooks(self, db_job: ScheduledJob, old_event_ids: Optional[set] = None) -> None:
+        """After an edit; ``old_event_ids`` when it replaced the chain."""
+        events = self.db.query(ChainedJobEvent).filter(ChainedJobEvent.parent_job_id == db_job.id).all()
+        if old_event_ids is None:
+            old_event_ids = {event.id for event in events}
         from gluesync_scheduler.services.chain_execution_service import chain_execution_service
-        chain_execution_service.sync_register_webhooks_for_events(new_events, db_job.task_type)
+        chain_execution_service.sync_refresh_webhooks_for_events(events, db_job, old_event_ids)
 
     def _pop_update_timezone(self, update_data: dict):
         """Take timezone_name out of the update: (given, timezone to use, or None).
@@ -1040,6 +1031,7 @@ class JobService:
             timezone_given, new_timezone = self._pop_update_timezone(update_data)
 
             cron_updated = self._apply_schedule_to_update_data(update_data)
+            step_before = (db_job.task_type, db_job.pipeline_id)
             self._apply_update_fields_to_job(db_job, update_data)
 
             if cron_updated or timezone_given:
@@ -1053,6 +1045,8 @@ class JobService:
 
             if "chained_events" in job_data.dict(exclude_unset=True):
                 self._replace_chained_events(db_job, job_data.chained_events)
+            elif (db_job.task_type, db_job.pipeline_id) != step_before:
+                self._refresh_chain_webhooks(db_job)
 
             result = Job.from_orm(db_job)
             result.chained_events = _load_chained_events(self.db, db_job.id)

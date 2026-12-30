@@ -1054,6 +1054,21 @@ class CoreHubClient:
             return None
         return {entity['entityId'] for entity in entities if entity.get('groupId') in group_ids}
 
+    def get_snapshot_only_entity_ids(self, pipeline_id: str) -> Optional[Set[str]]:
+        """IDs of the entities that never run CDC; none before Core Hub 2.3.3.1, which has no list of them.
+
+        None and CoreHubRejected as in _get_list.
+        """
+        try:
+            entities = self._get_list(f'/pipelines/{pipeline_id}/entities-list')
+        except CoreHubRejected as exc:
+            if exc.status_code != 404:
+                raise
+            return set()
+        if entities is None:
+            return None
+        return {e['entityId'] for e in entities if any(side.get('snapshotOnly') for side in e['agentEntities'])}
+
     def read_entity_statuses(self, pipeline_id: str) -> Optional[List[Dict[str, Any]]]:
         """The status of every entity started at least once; None and CoreHubRejected as in _get_list."""
         return self._get_list(f'/pipelines/{pipeline_id}/entities-status')

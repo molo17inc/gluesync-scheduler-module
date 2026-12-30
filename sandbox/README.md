@@ -60,7 +60,7 @@ Scenarios that need their own Chronos (clock, time zone, restarts) start contain
 |---|---|---|
 | `jobs-crud` | create (cron and `schedule` forms), validation, filters, pagination, update, enable/disable, delete, role permissions | <1 min |
 | `task-types` | every `TaskType` (19): create, run now, assert the exact ordered Core Hub calls and the model effect | <1 min |
-| `chains` | async and sync chained events (Core Hub webhook wait), webhook lifecycle, failure and timeout, sync events after each group command (entity status polled) | 2 min |
+| `chains` | async and sync chained events, sync events after each pipeline, entity and group command (entity status polled) and after an exit from maintenance (Core Hub webhook), webhook lifecycle, failure and timeout | 2 min |
 | `triggers` | trigger flows: CRUD, fire by token, fire from the UI, token rotation, platform-event flows, origin and broadcast routing, logs | <1 min |
 | `webhooks` | `/api/webhooks/*` header validation and who can reach them | <1 min |
 | `internal-api` | the localhost-only `/api/pipelines/*` control API and who can reach it | <1 min |

@@ -339,14 +339,14 @@ async def test_chain_records_run_steps_and_sync_timeout():
 
     svc = ChainExecutionService()
     events = [
-        SimpleNamespace(id=1, position=0, task_type=TaskType.PIPELINE_STOP, execution_mode=ExecutionMode.ASYNC, pipeline_id="p"),
+        SimpleNamespace(id=1, position=0, task_type=TaskType.PIPELINE_EXIT_MAINTENANCE, execution_mode=ExecutionMode.ASYNC, pipeline_id="p"),
         SimpleNamespace(id=2, position=1, task_type=TaskType.ENTITY_SNAPSHOT, execution_mode=ExecutionMode.SYNC, pipeline_id="p", webhook_timeout_seconds=1),
     ]
     db = MagicMock()
     db.query.return_value.filter.return_value.order_by.return_value.all.return_value = events
     parent = SimpleNamespace(id=5, name="parent", task_type=TaskType.PIPELINE_START)
 
-    async_step = {"task_type": "pipeline_stop", "mode": "async", "outcome": "success"}
+    async_step = {"task_type": "pipeline_exit_maintenance", "mode": "async", "outcome": "success"}
     sync_step = {"task_type": "entity_snapshot", "mode": "sync", "outcome": "failure"}
     before = (
         _value("chronos_chain_steps_total", async_step),
