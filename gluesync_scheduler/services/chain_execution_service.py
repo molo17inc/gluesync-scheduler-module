@@ -1105,15 +1105,16 @@ class ChainExecutionService:
             raise PrecedingStepError(f"the end of the group step before it cannot be read ({exc})") from exc
 
     async def _wait_for_preceding_group_step(
-        self, preceding, sent: Optional["asyncio.Task"], timeout: int
+        self, preceding, sent: Optional["asyncio.Task"], timeout_seconds: int
     ) -> None:
-        """Wait at most ``timeout`` for ``preceding`` to be sent and over; raises PrecedingStepError otherwise."""
-        deadline = time.monotonic() + timeout
-        logger.info("Waiting up to %d s for the end of %s on groups %s", timeout, preceding.task_type, preceding.group_ids)
+        """Wait at most ``timeout_seconds`` for ``preceding`` to be sent and over; raises PrecedingStepError otherwise."""
+        deadline = time.monotonic() + timeout_seconds
+        logger.info("Waiting up to %d s for the end of %s on groups %s",
+                    timeout_seconds, preceding.task_type, preceding.group_ids)
         try:
             if sent is not None:
                 # Not sent yet, the step would be judged by the status of the entities before it.
-                done, _ = await asyncio.wait({sent}, timeout=timeout)
+                done, _ = await asyncio.wait({sent}, timeout=timeout_seconds)
                 if not done:
                     raise TimeoutError("Core Hub has not answered it")
                 if sent.exception() is not None or not sent.result():
@@ -1123,7 +1124,7 @@ class ChainExecutionService:
             logger.info("%s on groups %s is over", preceding.task_type, preceding.group_ids)
         except TimeoutError as exc:
             chronos_metrics.record_chain_sync_wait_timeout()
-            raise PrecedingStepError(f"the group step before it did not end within {timeout} s: {exc}") from exc
+            raise PrecedingStepError(f"the group step before it did not end within {timeout_seconds} s: {exc}") from exc
 
     async def _wait_for_preceding_step(
         self, event: ChainedJobEvent, preceding, sent: Optional["asyncio.Task"]
