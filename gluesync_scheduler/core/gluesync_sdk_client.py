@@ -377,12 +377,8 @@ class GluesyncSDKClient:
 
         while self._client is client:
             try:
-                if host and port:
-                    await self._connect_direct(client, host, port, protocol, retry_count, cycle_count)
-                    break
-                else:
-                    await self._connect_discovery(client, retry_count, cycle_count)
-                    break
+                await self._connect_once(client, host, port, protocol, retry_count, cycle_count)
+                break
             except GluesyncConnectionError as e:
                 if self._client is not client:
                     break
@@ -403,6 +399,13 @@ class GluesyncSDKClient:
             # Discarded during UDP discovery, the SDK had no connection to stop yet: it connected
             # anyway. For a client that is not connected this does nothing.
             await self._disconnect_quietly(client)
+
+    async def _connect_once(self, client, host, port, protocol, retry_count, cycle_count):
+        """Connect to the configured host, or to the one UDP discovery finds."""
+        if host and port:
+            await self._connect_direct(client, host, port, protocol, retry_count, cycle_count)
+        else:
+            await self._connect_discovery(client, retry_count, cycle_count)
 
     async def _connect_direct(self, client, host, port, protocol, retry_count, cycle_count):
         """Connect using a known host and port."""
