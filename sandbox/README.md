@@ -77,6 +77,7 @@ Scenarios that need their own Chronos (clock, time zone, restarts) start contain
 | `dst-fallback-patterns` | matrix: 7 cron patterns x scheduler TZ (Europe/Rome, UTC) x job timezone (Europe/Rome, unset), one container per cell | ~35 min with 6 cells at a time, ~14 min with 16 (estimate) |
 | `dst-springforward` | 2026-03-29 with `30 2 * * *` and an every-minute job | 7 min |
 | `dst-next-run` | the `next_run` answered by create and update on both DST nights (skipped and repeated wall times; Europe/Rome, Europe/London, America/New_York; enabled and disabled jobs), against hand-written expected instants | 1 min |
+| `dst-missed-order` | Chronos is down while the clocks go back and misses an enter and then an exit maintenance in the repeated hour: they are replayed in that order | 1 min |
 | `restart-catchup` | a daily job, and one with a weekday range, miss their fire time while Chronos is down; the scheduler fires a range on the days of standard cron | 2 min |
 | `stop-during-catchup` | two jobs miss their fire times and Chronos is stopped again during the first replay: the second one runs at the next start | 2 min |
 | `killed-run` | Chronos is killed while a snapshot and a stop are in progress: the next start repeats the stop only | 2 min |
@@ -174,7 +175,7 @@ Two jobs in `.gitlab-ci.yml`, on merge request pipelines only (never manual), on
 
 | Shard | Scenarios | Real time |
 |---|---|---|
-| 1 | `jobs-crud task-types chains triggers webhooks internal-api settings query-studio ai-agent core-hub-tasks maintenance corehub-faults corehub-outage corehub-slow dst-next-run restart-catchup stop-during-catchup killed-run upgrade-from-ga upgrade-from-pre-utc` | ~15 min |
+| 1 | `jobs-crud task-types chains triggers webhooks internal-api settings query-studio ai-agent core-hub-tasks maintenance corehub-faults corehub-outage corehub-slow dst-next-run dst-missed-order restart-catchup stop-during-catchup killed-run upgrade-from-ga upgrade-from-pre-utc` | ~15 min |
 | 2 | `dst-fallback-customer` | ~14 min |
 | 3 | `dst-fallback-freeze dst-springforward` | ~14 min |
 | 4 | `dst-fallback-patterns --concurrency 16` | ~14 min (estimate) |

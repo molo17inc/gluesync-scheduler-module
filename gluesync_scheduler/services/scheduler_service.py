@@ -156,6 +156,9 @@ def latest_missed_fire(trigger, next_run: Optional[datetime], last_run: Optional
 
     The persisted next_run is the evidence that a fire was due; several missed fires coalesce
     into the latest one. Returns None when nothing was missed.
+
+    In UTC, since the fire times of several jobs are compared: Python compares two times of the same time
+    zone by their wall clock, so 02:10 after the clocks went back would come before 02:50 before that.
     """
     next_run, last_run, now = _as_utc(next_run), _as_utc(last_run), _as_utc(now)
     if next_run is None or next_run > now:
@@ -173,7 +176,7 @@ def latest_missed_fire(trigger, next_run: Optional[datetime], last_run: Optional
 
     if missed is None or (last_run is not None and missed <= last_run):
         return None
-    return missed
+    return missed.astimezone(timezone.utc)
 
 
 class MissedRun(NamedTuple):

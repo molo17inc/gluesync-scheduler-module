@@ -479,9 +479,9 @@ class Chronos:
 
     def add_job(self, name, fire, task_type=TaskType.PIPELINE_ENTER_MAINTENANCE, **columns):
         with self.session_factory() as db:
+            columns = {"cron_expression": f"{fire.minute} {fire.hour} * * *", "timezone_name": "UTC", **columns}
             job = ScheduledJob(
-                name=name, task_type=task_type, cron_expression=f"{fire.minute} {fire.hour} * * *",
-                timezone_name="UTC", pipeline_id="p1", command="pending", cron_job_identifier=name,
+                name=name, task_type=task_type, pipeline_id="p1", command="pending", cron_job_identifier=name,
                 next_run=fire, **columns)
             db.add(job)
             db.commit()
@@ -2893,6 +2893,28 @@ async def test_replay_of_a_fire_in_the_repeated_hour(module, chronos, fold):
         db.commit()
     await chronos.replay([module.MissedRun(fire, job_id, "exit")])
     assert chronos.runs == ["exit"]
+
+
+async def test_misses_of_the_repeated_hour_are_replayed_in_order(module, chronos, monkeypatch):
+    """An enter at 02:50 before the clocks go back, and its exit at 02:10 after that: 20 minutes later."""
+    enter_fire = datetime(2026, 10, 25, 0, 50, tzinfo=UTC)
+    exit_fire = datetime(2026, 10, 25, 1, 10, tzinfo=UTC)
+    now = datetime(2026, 10, 25, 1, 30, tzinfo=UTC)
+    rome = {"timezone_name": "Europe/Rome"}
+    chronos.add_job("exit", exit_fire, TaskType.PIPELINE_EXIT_MAINTENANCE, cron_expression="10 2 * * *", **rome)
+    chronos.add_job("enter", enter_fire, cron_expression="50 2 * * *", **rome)
+
+    class Now(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(app_module, "datetime", Now)
+    with chronos.session_factory() as db:
+        planned = module.plan_missed_runs(db.query(ScheduledJob).all(), now)
+    assert [(run.job_name, run.fire_time) for run in planned] == [("enter", enter_fire), ("exit", exit_fire)]
+    await chronos.replay(chronos.start())
+    assert chronos.runs == ["enter", "exit"], "an exit replayed first drops the enter"
 
 
 def test_waiting_replay_follows_the_catchup_window(module):
