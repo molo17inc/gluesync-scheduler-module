@@ -53,6 +53,8 @@ WEEKDAYS = [
     ("1/2", {MON, WED, FRI, SUN}),
     ("0,2-4", {SUN, TUE, WED, THU}),
     ("1,3-5,7", {MON, WED, THU, FRI, SUN}),
+    ("*,1", EVERY_DAY),
+    ("mon,*", EVERY_DAY),
     ("mon", {MON}),
     ("mon-fri", {MON, TUE, WED, THU, FRI}),
     ("MON-FRI", {MON, TUE, WED, THU, FRI}),
@@ -106,9 +108,9 @@ def cron_weekday(instant, tz="Europe/Rome"):
     return instant.astimezone(get_zone(tz)).isoweekday() % 7
 
 
-# Five weeks over the spring-forward night of Europe/Rome (29 March 2026)
-START = datetime(2026, 3, 1, tzinfo=UTC)
-END = datetime(2026, 4, 5, tzinfo=UTC)
+# Five weeks over each DST night of Europe/Rome (29 March and 25 October 2026)
+START, END = datetime(2026, 3, 1, tzinfo=UTC), datetime(2026, 4, 5, tzinfo=UTC)
+AUTUMN = datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 11, 5, tzinfo=UTC)
 
 
 @pytest.mark.parametrize("field, days", WEEKDAYS, ids=IDS)
@@ -117,6 +119,12 @@ def test_a_job_fires_on_the_days_of_standard_cron(module, field, days):
     fires = trigger_fires(module, job, START, END)
     assert {cron_weekday(fire) for fire in fires} == days
     assert fires == shown_fires(job, START, END)
+
+
+@pytest.mark.parametrize("start, end", [(START, END), AUTUMN], ids=["spring", "autumn"])
+def test_a_range_fires_when_shown_over_the_dst_night(module, start, end):
+    job = make_job("30 2 * * 5-7")
+    assert trigger_fires(module, job, start, end) == shown_fires(job, start, end)
 
 
 @pytest.mark.parametrize("day_or", [True, False])
@@ -135,7 +143,7 @@ def test_the_scheduler_accepts_the_job(module, field, days):
     assert cron_weekday(service.scheduler.get_job(job_id).next_run_time) in days
 
 
-@pytest.mark.parametrize("field", ["5#2", "l5", "8", "6-1", "1-5/0", "?", "someday"])
+@pytest.mark.parametrize("field", ["5#2", "l5", "8", "6-1", "1-5/0", "?", "r", "R(1-3)", "someday"])
 def test_a_weekday_that_cannot_be_scheduled_is_refused(module, field):
     """5#2 (the second Friday) is one: croniter reads it, and as every Friday when asked for its weekdays."""
     with pytest.raises(ValueError):
@@ -180,7 +188,8 @@ def upgrade(module, tmp_path):
         with session_factory() as db:
             db.add(ScheduledJob(**{
                 "name": "job", "task_type": TaskType.PIPELINE_STOP, "cron_expression": cron, "timezone_name": "UTC",
-                "pipeline_id": "p1", "command": "pending", "cron_job_identifier": "job", "next_run": next_run, **columns}))
+                "pipeline_id": "p1", "command": "pending", "cron_job_identifier": "job", "next_run": next_run,
+                "updated_at": day(5, 9, 1), **columns}))
             db.commit()
         use_standard_cron_weekdays(engine, now)
         with session_factory() as db:
@@ -212,6 +221,17 @@ def test_a_fire_the_job_never_had_is_not_replayed(upgrade, next_run):
     assert job.next_run.replace(tzinfo=UTC) == day(9)
 
 
+def test_an_old_day_before_the_next_run_of_an_edit_is_replayed(upgrade):
+    """Edited on Friday: the stored next_run is Monday, and the scheduler fired on Saturday before it."""
+    replays, _ = upgrade("0 9 * * 1-5", day(15), now=day(13, 9, 10), updated_at=day(12, 11))
+    assert replays == [day(13)]
+
+
+def test_an_old_day_before_the_edit_is_not_replayed(upgrade):
+    replays, _ = upgrade("0 9 * * 1-5", day(15), now=day(13, 9, 10), updated_at=day(13, 9, 5))
+    assert replays == []
+
+
 def test_a_fire_both_readings_have_is_replayed_once(upgrade):
     replays, _ = upgrade("0 9 * * 1-5", day(10), now=day(10, 9, 10))
     assert replays == [day(10)]
@@ -234,6 +254,15 @@ def test_a_job_the_scheduler_refused_has_no_run_to_replay(upgrade, field):
                            task_type=TaskType.PIPELINE_EXIT_MAINTENANCE)
     assert replays == []
     assert job.next_run.replace(tzinfo=UTC) > day(7, 9, 10)
+
+
+@pytest.mark.parametrize("field, line", [
+    ("1-5", "(mon,tue,wed,thu,fri), before this version on tue,wed,thu,fri,sat;"),
+    ("5-7", "(sun,fri,sat), before this version on none: the scheduler refused it;"),
+])
+def test_the_log_tells_the_old_and_the_new_days(upgrade, caplog, field, line):
+    upgrade(f"0 9 * * {field}", day(13), now=day(12))
+    assert line in caplog.text
 
 
 def test_the_day_of_month_counts_for_the_old_days_too(upgrade):

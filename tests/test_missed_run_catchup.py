@@ -1036,13 +1036,12 @@ async def test_saving_a_disabled_job_moves_an_old_next_run(chronos, change):
 
 @pytest.mark.parametrize("change", ["create", "toggle", "update", "reschedule"])
 async def test_the_first_fire_after_an_edit_is_seen_when_missed(module, chronos, monkeypatch, change):
-    """croniter reads a weekday range a day earlier than the scheduler: its next_run can be too late."""
+    """The next_run stored is that of the scheduler, also when croniter gives a later one."""
     service = module.SchedulerService.get_instance()
     monkeypatch.setattr(job_service, "scheduler_service", service)
+    monkeypatch.setattr(job_service, "next_cron_fire", lambda *_, **__: minutes_ago(-90 * 24 * 60))
     fire = minutes_ago(5)
-    today = int(fire.strftime("%w"))
-    first = today - 1 if today else 5  # the range has a fire of the scheduler croniter does not see
-    cron = f"{fire.minute} {fire.hour} * * {first}-{first + 1}"
+    cron = f"{fire.minute} {fire.hour} 1-28 * *"
     job_id = chronos.add_job("job", fire, enabled=change == "reschedule")
     with chronos.session_factory() as db:
         edited = job_service.JobService(db)

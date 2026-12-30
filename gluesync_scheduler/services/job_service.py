@@ -872,7 +872,7 @@ class JobService:
         db_job.updated_at = datetime.now(timezone.utc)
 
     def _store_next_run_of_scheduler(self, db_job: ScheduledJob) -> None:
-        """Store when the scheduler fires the job, which croniter does not always tell (the weekdays 1-5).
+        """Store when the scheduler fires the job, which croniter does not always tell (the day of month last).
 
         A next_run later than the real fire would hide a miss of that fire from the next start.
         """

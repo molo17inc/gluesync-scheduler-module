@@ -49,6 +49,16 @@ def _old_day_of_week(field):
     return ",".join(_OLD_NAMES.get(part, part) for part in parts)
 
 
+def _old_days(field):
+    """The days the job fired on, for the log."""
+    try:
+        trigger = CronTrigger(day_of_week=_old_day_of_week(field), hour=0, minute=0, timezone=timezone.utc)
+    except ValueError:
+        return "none: the scheduler refused it"
+    week = [datetime(2026, 2, 1 + day, tzinfo=timezone.utc) for day in range(7)]  # from a Sunday on
+    return ",".join(day.strftime("%a").lower() for day in week if trigger.get_next_fire_time(None, day) == day)
+
+
 def _new_day_of_week(field):
     return ",".join(name[:3] for name in cron_weekday_names(field))
 
@@ -88,16 +98,20 @@ def _stored_utc(value):
 
 def _missed_with_old_days(job, tz, now):
     """The latest fire that was due with the old days and did not run, or None."""
-    next_run, last_run = _stored_utc(job.next_run), _stored_utc(job.last_run)
-    if not job.enabled or next_run is None or next_run > now:
+    start, last_run = _stored_utc(job.next_run), _stored_utc(job.last_run)
+    if not job.enabled or start is None:
         return None
+    if start > now:
+        # The next_run stored by a create or an edit already had the new days: an old one may have passed
+        # before it. Every write of Chronos to the job, its runs included, moved updated_at
+        start = _stored_utc(job.updated_at)
     try:
         day_of_week = _old_day_of_week(job.cron_expression.split()[4])
         trigger = _trigger(job.cron_expression, day_of_week, job.day_or, tz)
     except ValueError:
         return None  # the scheduler refused the job: it never fired
     # A job that fires every minute is looked at from the last hour on, before the whole outage
-    missed = _latest_fire(trigger, max(next_run, now - _GRACE), now) or _latest_fire(trigger, next_run, now)
+    missed = _latest_fire(trigger, max(start, now - _GRACE), now) or _latest_fire(trigger, start, now)
     if missed is None or (last_run is not None and missed <= last_run):
         return None
     return missed
@@ -112,8 +126,10 @@ def _move_job(conn, job, now):
         text("UPDATE scheduled_jobs SET next_run = :next_run, missed_run_at = :missed WHERE id = :id"),
         {"next_run": _utc_text(next_run), "missed": _utc_text(missed), "id": job.id},
     )
-    logger.info("Job %s: weekdays of '%s' now read as standard cron, next run %s, missed run %s",
-                job.id, job.cron_expression, next_run, missed)
+    logger.warning("Job %s: '%s' now fires on the days of standard cron (%s), before this version on %s; "
+                   "next run %s, missed run %s", job.id, job.cron_expression,
+                   _new_day_of_week(job.cron_expression.split()[4]), _old_days(job.cron_expression.split()[4]),
+                   next_run, missed)
 
 
 def _utc_text(value):
@@ -122,7 +138,8 @@ def _utc_text(value):
 
 def _move_jobs(conn, now):
     jobs = conn.execute(text(
-        "SELECT id, cron_expression, timezone_name, day_or, enabled, next_run, last_run, missed_run_at "
+        "SELECT id, cron_expression, timezone_name, day_or, enabled, updated_at, next_run, last_run, "
+        "missed_run_at "
         "FROM scheduled_jobs"
     )).fetchall()
     for job in jobs:
