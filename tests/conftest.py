@@ -6,8 +6,12 @@ its module is imported, which breaks plain pytest collection.  We stub it
 out via sys.modules BEFORE any scheduler-related import can happen.
 """
 
+import os
 import sys
 from unittest.mock import MagicMock
+
+# No test reaches a real Core Hub: run events stay off unless a test turns them on (GS-1495)
+os.environ.setdefault("CHRONOS_RUN_EVENTS_ENABLED", "false")
 
 # ---------------------------------------------------------------------------
 # Build a minimal fake module so that
