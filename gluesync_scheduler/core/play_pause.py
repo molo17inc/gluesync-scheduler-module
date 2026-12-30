@@ -2006,7 +2006,6 @@ class PipelineManager:
         try:
             from gluesync_scheduler.cli.job_runner import update_job_status
             update_job_status(self.job_identifier, success, error_message, started_at=started_at)
-            logger.info(f"Updated job status for {self.job_identifier}: success={success}")
         except Exception as e:
             logger.error(f"Error updating job status: {str(e)}")
     
