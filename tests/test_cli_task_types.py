@@ -19,10 +19,12 @@
  *
  * Copyright (C) 2026 MOLO17. All rights reserved.
 
-The command line runner (cli/job_runner.py) runs every task type as the schedule does.
+The command line runner (cli/job_runner.py) has a route for every task type, and waits as long as the schedule.
 
-The scheduled run (JobService) and the command go through different code: both are run here against
-the real internal routes, with only the calls to Core Hub replaced, and must send the same commands.
+Maintenance, group start, group stop and group snapshot jobs are run here both ways, by the schedule
+(JobService) and by the command, against the real internal routes with only the calls to Core Hub
+replaced: they must send the same commands. group_redo is left out, since its route always asks for a
+snapshot while the schedule follows the job's with_snapshot.
 """
 
 import json

@@ -552,8 +552,8 @@ async def start_groups(
     pipeline_id: str = Path(..., description=_GROUP_PIPELINE_ID_DESCRIPTION),
     body: dict = Body(default=None),
 ):
-    """Start groups with Core Hub's start-group command, one call per group (chained events and
-    trigger flows; scheduled group jobs call Core Hub directly). Body: group_ids, with_snapshot,
+    """Start groups with Core Hub's start-group command, one call per group (chained events,
+    trigger flows and the command line runner; scheduled group jobs call Core Hub directly). Body: group_ids, with_snapshot,
     snapshot_write_method. **INTERNAL USE ONLY**."""
     return await _group_start_stop(request, pipeline_id, body, start=True)
 
@@ -848,7 +848,8 @@ async def resync_groups(
     snapshot_write_method: str = Query("UPSERT", description="Snapshot write method"),
     body: dict = Body(default=None),
 ):
-    """Internal endpoint used by scheduled and trigger-flow group snapshot events."""
+    """Snapshot groups with Core Hub's one-time-snapshot-group command, one call per group (chained
+    events, trigger flows and the command line runner; scheduled group jobs call Core Hub directly)."""
     cron_job_identifier = getattr(request.state, 'cron_job_identifier', None)
     if body and body.get('group_ids'):
         group_ids = body['group_ids']
