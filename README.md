@@ -815,10 +815,11 @@ To schedule jobs for specific days of the week, you can use comma-separated valu
 
 The nth weekday of the month is not supported: `5#2` is refused, and `fri#2` runs every Friday, as before. For the second Friday, use `0 9 8-14 * 5` with `"day_or": false` (see below).
 
-Versions before this one fired ranges and steps of numbers one day late: `1-5` ran Tuesday to Saturday. Jobs with such a schedule fire on the days above from the first start of this version on, which logs each of them with its old and new days. Three kinds of job need a look before the update:
+Versions before this one fired ranges and steps of numbers one day late: `1-5` ran Tuesday to Saturday. Jobs with such a schedule fire on the days above from the first start of this version on, which logs each of them with its old and new days. Four kinds of job need a look before the update:
 
 - a range shifted on purpose to make up for this, such as `0-4` to run Monday to Friday: write `1-5` instead, or it runs Sunday to Thursday
 - a job that never ran because its weekdays were refused (`7`, `5-7`, `mon-fri`, `1-5/2`, saved by editing a job): it runs from the update on, unless it is disabled
+- a name with a step, such as `mon/2`: it ran on Mondays only, and now runs on Monday, Wednesday, Friday and Sunday, as `1/2` does
 - two jobs that work as a pair, such as an enter and an exit maintenance: update before the first one is due or after the second one has run, not in between. The second one moves to its new days too, so an exit due on the next morning can wait for days, while an enter missed during the update is still replayed. Run the exit by hand in that case
 
 A run missed while Chronos was down for the update is replayed by the days the job had before, within the usual limits: at most one hour late, an exit from maintenance whatever its age. This holds for the first update to this version, from a version that already has `day_or`. After going back to an older version, or when updating from one without `day_or`, check by hand whether such a job missed a run.

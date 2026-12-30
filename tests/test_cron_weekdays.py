@@ -61,6 +61,7 @@ WEEKDAYS = [
     ("fri-sun", {FRI, SAT, SUN}),
     ("sun-tue", {SUN, MON, TUE}),
     ("mon,3-5", {MON, WED, THU, FRI}),
+    ("mon/2", {MON, WED, FRI, SUN}),
 ]
 IDS = [field for field, _ in WEEKDAYS]
 
@@ -150,7 +151,7 @@ def test_the_scheduler_accepts_the_job(module, field, days):
     assert cron_weekday(service.scheduler.get_job(job_id).next_run_time) in days
 
 
-@pytest.mark.parametrize("field", ["5#2", "mon-fri#2", "l5", "8", "6-1", "1-5/0", "?", "r", "R(1-3)", "someday"])
+@pytest.mark.parametrize("field", ["5#2", "mon-fri#2", "fri-", "frix", "l5", "8", "6-1", "1-5/0", "?", "r", "R(1-3)", "someday"])
 def test_a_weekday_that_cannot_be_scheduled_is_refused(module, field):
     """5#2 (the second Friday) is one: croniter reads it, and as every Friday when asked for its weekdays."""
     job = make_job(f"0 9 * * {field}")
@@ -165,8 +166,9 @@ def test_the_second_friday_as_the_readme_writes_it(module):
 
 @pytest.mark.parametrize("field, days", [
     ("fri#2", {FRI}), ("FRI#2", {FRI}), ("sun#1", {SUN}), ("mon#1,mon#3", {MON}), ("mon#1,fri#2", {MON, FRI}),
+    ("fri#l", {FRI}), ("mon#22", {MON}), ("fri1", {FRI}), ("mon/0", {MON}), ("1,fri#2", {MON, FRI}),
 ])
-def test_the_nth_weekday_by_name_fires_every_week_as_before(module, field, days):
+def test_a_name_with_a_suffix_nobody_reads_fires_every_week_as_before(module, field, days):
     """Not what fri#2 means, but such jobs run: refusing them would stop them at the upgrade."""
     fires = trigger_fires(module, make_job(f"0 9 * * {field}"), START, END)
     assert {cron_weekday(fire) for fire in fires} == days
@@ -301,8 +303,9 @@ def test_the_day_of_month_counts_for_the_old_days_too(upgrade):
     assert upgrade("0 9 8 * 1-5", day(8), now=day(8, 9, 10))[0] == [day(8)]
 
 
-def test_a_missed_exit_on_the_nth_weekday_by_name_is_still_replayed(upgrade):
-    replays, job = upgrade("0 9 * * fri#2", day(5), now=day(5, 9, 10), updated_at=day(1),
+@pytest.mark.parametrize("field", ["fri#2", "fri#l", "fri1"])
+def test_a_missed_exit_on_a_name_with_a_suffix_is_still_replayed(upgrade, field):
+    replays, job = upgrade(f"0 9 * * {field}", day(5), now=day(5, 9, 10), updated_at=day(1),
                            task_type=TaskType.PIPELINE_EXIT_MAINTENANCE)
     assert replays == [day(5)]
     assert job.next_run.replace(tzinfo=UTC) == day(5)
