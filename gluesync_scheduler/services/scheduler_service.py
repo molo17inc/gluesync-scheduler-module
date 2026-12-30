@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 
 from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.models.models import ScheduledJob, TaskType
+from gluesync_scheduler.core.runs_in_progress import track_run
 from gluesync_scheduler.core.timezone_utils import get_env_timezone, get_zone
 
 logger = logging.getLogger(__name__)
@@ -406,6 +407,7 @@ class SchedulerService:
             except Exception as e:
                 logger.exception(f"Replay of missed run of job {run.job_id} '{run.job_name}' failed: {e}")
 
+    @track_run()
     def _execute_job(self, job_id: int, job_name: str) -> None:
         """
         Execute a job

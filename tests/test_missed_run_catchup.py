@@ -331,3 +331,24 @@ async def test_run_missed_executes_in_order_and_survives_failures(module, monkey
     await service.run_missed(plan)
     assert [(c[0], c[1]) for c in calls] == [(1, "a"), (2, "b"), (3, "c")]
     assert not any(c[2] for c in calls), "replays must not block the event loop thread"
+
+
+def test_a_job_run_counts_as_in_progress(module, monkeypatch):
+    """The shutdown keeps the Core Hub connection for as long as a run needs it."""
+    from gluesync_scheduler.core import runs_in_progress
+    from gluesync_scheduler.services import job_service
+
+    during = []
+
+    class FakeJobService:
+        def __init__(self, db):
+            pass
+
+        def run_job(self, job_id):
+            during.append(runs_in_progress._count)
+            return {"success": True, "message": "done"}
+
+    monkeypatch.setattr(job_service, "JobService", FakeJobService)
+    module.SchedulerService.get_instance()._execute_job(1, "job")
+    assert during == [1]
+    assert runs_in_progress._count == 0

@@ -974,6 +974,26 @@ at the next tick.
 | `CHRONOS_HEALTH_CHECK_INTERVAL_SECONDS` | `300`   | Seconds between health check calls (5 minutes by default). |
 | `CHRONOS_HEALTH_CHECK_TIMEOUT_SECONDS`  | `10`    | HTTP timeout for each `GET /authentication/me` call.       |
 
+### Stopping Chronos
+
+On a stop of the Linux images (`docker stop`, SIGTERM) Chronos first
+waits for the HTTP requests in progress, with no time limit of its own.
+Most job runs are such a request, from Chronos to its own API. Then it stops firing jobs
+and the health check, waits up to 5 seconds for the runs still in
+progress, and disconnects from CoreHub, waiting up to 3 seconds for the
+answer. When a run is still in progress after those 5 seconds, the
+connection stays open for it until the process ends.
+
+Docker kills the container when all this takes longer than its grace
+period (10 seconds by default). A scheduled run killed before its result
+is recorded counts as missed: the next start replays it when it is at
+most one hour late (an exit from maintenance whatever its age), so its
+action may be sent to CoreHub twice. These are not replayed: a job that
+needs Chronos's own API and fires while Chronos waits for the HTTP
+requests (it is recorded as failed; a group job calls CoreHub directly
+and runs), a missed run whose replay the stop interrupts, and the
+chained events of a run that already ended.
+
 ## Disaster recovery
 
 When Core Hub runs as a disaster-recovery pair (active and standby site), Core Hub on the active site replicates Chronos's SQLite database (`<DATA_DIR>/scheduler.db`) and, on promotion, installs the replicated copy into Chronos's data directory. Chronos therefore keeps its database open only while its own Core Hub is the serving active node. The guard is opt-in: without `GS_DR_CONTROL_URL` Chronos behaves as usual.
