@@ -293,7 +293,7 @@ def _runnable_job(task_type=TaskType.PIPELINE_START, group_ids=None):
         id=11, name="n", task_type=task_type, pipeline_id="p", entity_ids=None,
         group_ids=group_ids, with_snapshot=False, snapshot_write_method="UPSERT",
         last_run=None, last_successful_run=None, last_error_message=None, last_run_error_time=None,
-        missed_run_at=None, enabled=True, next_run=None,
+        missed_run_at=None, missed_run_succeeded=None, enabled=True, next_run=None,
     )
 
 
@@ -305,7 +305,7 @@ def test_run_job_records_success_and_failure():
     ok_before, ko_before = _value("chronos_job_runs_total", ok), _value("chronos_job_runs_total", ko)
 
     with patch.object(service, "_execute_job_logic", return_value=(True, "done", None)), \
-            patch("threading.Thread"):
+            patch.object(service, "_start_chain_thread"):
         assert service.run_job(11)["success"] is True
     with patch.object(service, "_execute_job_logic", return_value=(False, "nope", None)):
         assert service.run_job(11, manual=True)["success"] is False
