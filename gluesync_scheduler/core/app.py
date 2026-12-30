@@ -389,6 +389,7 @@ def _log_configured_corehub_url():
 async def _init_sdk_client():
     try:
         logger.info("Initializing Gluesync SDK client...")
+        gluesync_sdk_client.allow_logins()
         await gluesync_sdk_client.initialize()
         logger.info("Gluesync SDK client initialized successfully")
 

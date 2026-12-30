@@ -93,7 +93,7 @@ class GluesyncSDKClient:
     _initializing = False
     # A forced re-login gave up: the old client is gone, so only a new login brings the link back.
     _relogin_failed = False
-    # shutdown() ran and no login started since.
+    # shutdown() ran: no login until allow_logins(), nothing would close its connection.
     _shut_down = False
     # The event loop the SDK lives on (the app's main loop): its WebSocket and ping task run there.
     _home_loop = None
@@ -174,7 +174,9 @@ class GluesyncSDKClient:
                 so a fresh login handshake is performed. This is used by the 401
                 retry path in CoreHubClient to recover from stale/invalidated tokens.
         """
-        self._shut_down = False
+        if self._shut_down:
+            logger.info("Chronos is shutting down: not logging in to CoreHub")
+            return
         if not force_reconnect and (self._home_loop is None or self._home_loop.is_closed()):
             self._home_loop = asyncio.get_running_loop()
         if force_reconnect:
@@ -458,8 +460,12 @@ class GluesyncSDKClient:
             logger.error("SDK client connected but no token received within timeout")
             raise GluesyncAuthenticationError("No authentication token received after connection")
     
+    def allow_logins(self):
+        """Let initialize() log in again after a shutdown(); called by the application's startup."""
+        self._shut_down = False
+
     async def shutdown(self):
-        """Shutdown the Gluesync client"""
+        """Disconnect the client for good; initialize() does nothing until allow_logins()."""
         self._shut_down = True
         await self._discard_client()
     

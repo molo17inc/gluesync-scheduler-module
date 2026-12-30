@@ -28,6 +28,7 @@ def clean_sdk_and_health_check():
     sdk._token = None
     sdk._client = None
     sdk._relogin_failed = False
+    sdk._shut_down = False
 
     # Ensure default env values
     os.environ.pop("CHRONOS_HEALTH_CHECK_ENABLED", None)
@@ -107,6 +108,22 @@ async def test_health_check_retries_a_failed_relogin(
         await hc._check_once()
 
     assert mock_init.call_count == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_health_check_goes_on_retrying_while_the_relogin_fails(clean_sdk_and_health_check):
+    hc = clean_sdk_and_health_check
+    sdk = _setup_mock_sdk(token=None, initialized=False)
+    sdk._client = None
+    sdk._relogin_failed = True
+
+    with patch.object(sdk, "_resolve_license_file", side_effect=OSError("no licence")) as attempt:
+        await hc._check_once()
+        assert sdk.relogin_failed
+        await hc._check_once()
+
+    assert attempt.call_count == 2
+    assert sdk.relogin_failed
 
 
 @pytest.mark.asyncio

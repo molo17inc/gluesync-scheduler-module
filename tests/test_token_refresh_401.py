@@ -7,7 +7,7 @@ Unit tests for the GSSD-1195 Token Refresh on 401 requirement.
 import asyncio
 import os
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import AsyncMock, patch, MagicMock
 from gluesync_scheduler.core.play_pause import CoreHubClient
 from gluesync_scheduler.core.gluesync_sdk_client import (
     GluesyncAuthenticationError,
@@ -393,8 +393,12 @@ async def test_client_discarded_during_discovery_does_not_stay_connected(
         else:
             await sdk.initialize(force_reconnect=True)
         first.discovered.set()
-        # Ends at once and without an error: the failure, if any, is the newer login's.
-        await asyncio.wait_for(startup, 0.4)
+        # Ends without an error, and without polling for a token.
+        with patch(
+            'gluesync_scheduler.core.gluesync_sdk_client.asyncio.sleep', new_callable=AsyncMock
+        ) as sleep:
+            await asyncio.wait_for(startup, 5)
+        sleep.assert_not_called()
 
     assert not first.is_connected
     if replaced_by == "shutdown":
@@ -442,6 +446,27 @@ async def test_replaced_login_waits_while_a_newer_one_disconnects(clean_sdk_and_
         await asyncio.wait_for(asyncio.gather(replaced, newest), 5)
 
     assert sdk.token == "third_token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force_reconnect", [True, False])
+async def test_no_login_after_a_shutdown_until_the_next_startup(
+    clean_sdk_and_client, corehub_env, force_reconnect
+):
+    """A job's 401 can still ask for a login: nothing would close its connection."""
+    sdk = _sdk_with({"connected": True})
+    await sdk.shutdown()
+
+    with patch(
+        'gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', return_value=FakeSdkClient(sdk)
+    ) as new_client:
+        await sdk.initialize(force_reconnect=force_reconnect)
+        new_client.assert_not_called()
+        assert sdk.token is None
+
+        sdk.allow_logins()
+        await sdk.initialize(force_reconnect=force_reconnect)
+    assert sdk.token == "fresh_token"
 
 
 @pytest.mark.asyncio
