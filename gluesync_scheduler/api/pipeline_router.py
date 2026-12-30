@@ -553,8 +553,8 @@ async def start_groups(
     body: dict = Body(default=None),
 ):
     """Start groups with Core Hub's start-group command, one call per group (chained events,
-    trigger flows and the command line runner; scheduled group jobs call Core Hub directly). Body: group_ids, with_snapshot,
-    snapshot_write_method. **INTERNAL USE ONLY**."""
+    trigger flows and the command line runner; scheduled group jobs call Core Hub directly).
+    Body: group_ids, with_snapshot, snapshot_write_method. **INTERNAL USE ONLY**."""
     return await _group_start_stop(request, pipeline_id, body, start=True)
 
 
