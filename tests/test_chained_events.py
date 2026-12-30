@@ -247,9 +247,10 @@ async def test_execute_chain_async_fires_immediately(db_session):
 
 @pytest.mark.asyncio
 async def test_execute_chain_sync_waits_for_webhook(db_session):
-    """execute_chain in sync mode must block until notify_webhook_received is called."""
+    """After an exit from maintenance, a sync event runs only once notify_webhook_received is called."""
     parent = _make_scheduled_job(db_session)
-    db_session.add(ChainedJobEvent(
+    parent.task_type = TaskType.PIPELINE_EXIT_MAINTENANCE  # the one step whose end is a webhook
+    event = ChainedJobEvent(
         parent_job_id=parent.id,
         position=0,
         task_type=TaskType.PIPELINE_STOP,
@@ -257,27 +258,35 @@ async def test_execute_chain_sync_waits_for_webhook(db_session):
         execution_mode=ExecutionMode.SYNC,
         with_snapshot=False,
         snapshot_write_method="UPSERT",
-    ))
+    )
+    db_session.add(event)
     db_session.commit()
+    key = str(event.id)
 
     svc = ChainExecutionService()
     svc._pending = {}  # isolate from module-level singleton
     svc._pre_arrival = {}
+    svc._active_listeners = set()
+    fired = []
 
     async def fake_execute(event, db):
+        fired.append(event.position)
         return True
 
-    # Persistent webhook model: _execute_sync_event waits for the preceding
-    # step's callback first, then fires.  Pre-populate the _pre_arrival
-    # buffer so _wait_for_webhook returns immediately without timing out.
-    chained_event_id = str(db_session.query(ChainedJobEvent).first().id)
-    svc._pre_arrival[chained_event_id] = True
+    async def until_waiting():
+        while key not in svc._pending:
+            await asyncio.sleep(0.01)
 
-    with (
-        patch.object(svc, "_execute_chained_event", side_effect=fake_execute),
-    ):
-        task = asyncio.create_task(svc.execute_chain(parent, db_session))
-        await task  # should complete without timing out
+    with patch.object(svc, "_execute_chained_event", side_effect=fake_execute):
+        chain = asyncio.create_task(svc.execute_chain(parent, db_session))
+        try:
+            await asyncio.wait_for(until_waiting(), timeout=5)
+            assert fired == []
+        finally:
+            svc.notify_webhook_received(key)
+        await asyncio.wait_for(chain, timeout=5)
+
+    assert fired == [0]
 
 
 # ---------------------------------------------------------------------------
