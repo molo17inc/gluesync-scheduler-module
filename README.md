@@ -998,9 +998,12 @@ was down. The replay in progress ends like any other run. The ones not
 started wait for the next start, which replays them within the same
 limits. A job disabled or given a new schedule before that start is not
 replayed. A job run by hand while its replay waits is still replayed.
-An exit from maintenance that succeeds drops the replays of the enters of
-its pipeline that were due before it, and a start of a pipeline those of
-the stops: they would leave it in maintenance, or stopped.
+An exit from maintenance that succeeds drops the waiting replays of the
+enters of its pipeline that were due before it, with their chained events:
+they would leave it in maintenance. A start of a pipeline, of entities or
+of groups does the same to the stops of the same target. The log names
+each replay that is dropped. An exit or a start that runs as a chained
+event or in a trigger flow drops nothing.
 
 ## Disaster recovery
 

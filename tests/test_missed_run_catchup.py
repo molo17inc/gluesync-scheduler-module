@@ -329,7 +329,7 @@ async def test_run_missed_executes_in_order_and_survives_failures(module, monkey
     service = module.SchedulerService.get_instance()
     calls = []
 
-    def fake_execute(job_id, job_name):
+    def fake_execute(job_id, job_name, due):
         calls.append((job_id, job_name, threading.current_thread() is threading.main_thread()))
         if job_id == 2:
             raise RuntimeError("boom")
@@ -352,7 +352,7 @@ def test_a_job_run_counts_as_in_progress(module, monkeypatch):
         def __init__(self, db):
             pass
 
-        def run_job(self, job_id):
+        def run_job(self, job_id, due):
             during.append(runs_in_progress.runs_in_progress())
             return {"success": True, "message": "done"}
 
@@ -567,11 +567,42 @@ async def test_an_exit_on_schedule_drops_the_older_waiting_enter(module, chronos
     assert [run.job_id for run in chronos.start()] == ([enter_id] if waits else [])
 
 
-async def test_the_replay_of_an_exit_keeps_the_later_enter(chronos):
-    chronos.add_job("exit", minutes_ago(10), TaskType.PIPELINE_EXIT_MAINTENANCE)
+@pytest.mark.parametrize("rescheduled", [False, True])
+async def test_the_replay_of_an_exit_keeps_the_later_enter(chronos, rescheduled):
+    exit_id = chronos.add_job("exit", minutes_ago(10), TaskType.PIPELINE_EXIT_MAINTENANCE)
     enter_id = chronos.add_job("enter", minutes_ago(5))
-    await chronos.stop_during_replay_of("exit", chronos.start())
+    plan = chronos.start()
+    if rescheduled:  # clears the missed_run_at of the exit, whose replay is planned already
+        with chronos.session_factory() as db:
+            job_service.JobService(db).update_job(exit_id, JobUpdate(cron_expression="0 0 1 1 *"))
+    await chronos.stop_during_replay_of("exit", plan)
     assert [run.job_id for run in chronos.start()] == [enter_id]
+
+
+async def test_an_exit_on_schedule_drops_an_enter_due_after_its_own_miss(module, chronos):
+    exit_id = chronos.add_job("exit", minutes_ago(10), TaskType.PIPELINE_EXIT_MAINTENANCE)
+    chronos.add_job("enter", minutes_ago(5))
+    chronos.start()
+    module.SchedulerService.get_instance()._execute_job(exit_id, "exit")
+    assert chronos.start() == []
+
+
+@pytest.mark.parametrize("stop, start, stop_ids, start_ids, waits", [
+    (TaskType.PIPELINE_STOP, TaskType.PIPELINE_START, {}, {"entity_ids": "[]"}, False),
+    (TaskType.PIPELINE_STOP, TaskType.PIPELINE_START, {}, {"entity_ids": '["e1"]'}, True),
+    (TaskType.ENTITY_STOP, TaskType.ENTITY_START, {"entity_ids": '["e1", "e2"]'}, {"entity_ids": '["e2", "e1"]'}, False),
+    (TaskType.ENTITY_STOP, TaskType.ENTITY_START, {"entity_ids": '["e1", "e2"]'}, {"entity_ids": '["e1"]'}, True),
+    (TaskType.GROUP_STOP, TaskType.GROUP_START, {"group_ids": '["g1"]'}, {"group_ids": '["g1"]'}, False),
+    (TaskType.GROUP_STOP, TaskType.GROUP_START, {"group_ids": '["g1"]'}, {"group_ids": '["g2"]'}, True),
+])
+async def test_a_start_drops_the_older_waiting_stop_of_the_same_target(
+        module, chronos, caplog, stop, start, stop_ids, start_ids, waits):
+    stop_id = chronos.add_job("the stop", minutes_ago(10), stop, **stop_ids)
+    start_id = chronos.add_job("the start", datetime.now(UTC) + timedelta(hours=1), start, **start_ids)
+    chronos.start()
+    module.SchedulerService.get_instance()._execute_job(start_id, "the start")
+    assert ("'the stop' is not replayed" in caplog.text) != waits
+    assert [run.job_id for run in chronos.start()] == ([stop_id] if waits else [])
 
 
 async def test_a_later_scheduled_run_drops_the_waiting_replay(module, chronos):

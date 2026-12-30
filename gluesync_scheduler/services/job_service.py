@@ -75,6 +75,8 @@ logger = logging.getLogger(__name__)
 _UNDONE_BY = {
     TaskType.PIPELINE_EXIT_MAINTENANCE: TaskType.PIPELINE_ENTER_MAINTENANCE,
     TaskType.PIPELINE_START: TaskType.PIPELINE_STOP,
+    TaskType.ENTITY_START: TaskType.ENTITY_STOP,
+    TaskType.GROUP_START: TaskType.GROUP_STOP,
 }
 
 _DOW_MAP = {
@@ -1148,17 +1150,26 @@ class JobService:
             )
 
     def _drop_undone_replays(self, job: ScheduledJob, due: datetime) -> None:
-        """After an exit from maintenance or a start, drop the waiting enter or stop of the pipeline that was
-        due before it: replayed at the next start, it would leave the pipeline in maintenance or stopped."""
+        """After an exit from maintenance or a start, drop the waiting enter or stop of the same target that
+        was due before it: replayed at the next start, it would leave the target in maintenance or stopped."""
         undone = _UNDONE_BY.get(job.task_type)
-        if undone is not None:
-            self.db.query(ScheduledJob).filter(
-                ScheduledJob.task_type == undone,
-                ScheduledJob.pipeline_id == job.pipeline_id,
-                ScheduledJob.missed_run_at <= due,
-            ).update({"missed_run_at": None}, synchronize_session=False)
+        if undone is None:
+            return
+        for waiting in self.db.query(ScheduledJob).filter(
+            ScheduledJob.task_type == undone,
+            ScheduledJob.pipeline_id == job.pipeline_id,
+            ScheduledJob.missed_run_at < due,
+        ):
+            if undone != TaskType.PIPELINE_ENTER_MAINTENANCE and self._targets(waiting) != self._targets(job):
+                continue
+            logger.warning("Job %s '%s' is not replayed for its run due at %s: job %s '%s' has run since",
+                           waiting.id, waiting.name, waiting.missed_run_at, job.id, job.name)
+            waiting.missed_run_at = None
 
-    def run_job(self, job_id: int, manual: bool = False) -> dict:
+    def _targets(self, job: ScheduledJob) -> List[set]:
+        return [set(ids or ()) for ids in self._parse_job_entity_and_group_ids(job)]
+
+    def run_job(self, job_id: int, manual: bool = False, due: Optional[datetime] = None) -> dict:
         """
         Run a job immediately
         
@@ -1166,6 +1177,7 @@ class JobService:
             job_id: The ID of the job to run
             manual: True when the run comes from ``POST /api/jobs/{id}/run``
                 rather than the schedule (reported to Core Hub by corehub_backup)
+            due: The fire time of a missed run that is replayed, None for any other run
             
         Returns:
             A dictionary with execution results
@@ -1210,8 +1222,6 @@ class JobService:
             # Update last run time
             now = datetime.now(timezone.utc)
             job.last_run = now
-            # A run due earlier, a replay, does not undo what was due after it
-            due = now if manual or job.missed_run_at is None else job.missed_run_at
             if not manual:
                 # In the commit of the outcome. A run by hand keeps the waiting replay: without it, the
                 # next start could replay an older enter and not the exit that follows it
@@ -1243,7 +1253,7 @@ class JobService:
                 job.last_successful_run = now
                 job.last_error_message = None
                 job.last_run_error_time = None
-                self._drop_undone_replays(job, due)
+                self._drop_undone_replays(job, due or now)
                 logger.info(f"Job {job_id} executed successfully: {message}")
             else:
                 job.last_error_message = message

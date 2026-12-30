@@ -430,7 +430,7 @@ class SchedulerService:
         logger.info("Replaying run of job %s '%s' missed at %s", run.job_id, run.job_name, run.fire_time.isoformat())
         chronos_metrics.record_missed_run_replayed()
         try:
-            self._execute_job(run.job_id, run.job_name)
+            self._execute_job(run.job_id, run.job_name, due=run.fire_time)
         finally:
             # In this thread, which goes on when a stop cancels run_missed. A failed run counts too
             self._forget_missed_run(run)
@@ -448,13 +448,14 @@ class SchedulerService:
             logger.exception("Could not clear the missed run of job %s", run.job_id)
 
     @track_run()
-    def _execute_job(self, job_id: int, job_name: str) -> None:
+    def _execute_job(self, job_id: int, job_name: str, due: Optional[datetime] = None) -> None:
         """
         Execute a job
         
         Args:
             job_id: The ID of the job to execute
             job_name: The name of the job (for logging)
+            due: The fire time of a missed run that is replayed, None for a scheduled run
         """
         try:
             cron_log_dir = os.getenv('CRON_LOG_DIR', './logs')
@@ -480,7 +481,7 @@ class SchedulerService:
             try:
                 # Create job service and run the job directly
                 job_service = JobService(db)
-                result = job_service.run_job(job_id)
+                result = job_service.run_job(job_id, due=due)
 
                 # Persist the next scheduled fire time so list views stay accurate
                 try:
