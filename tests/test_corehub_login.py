@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Chronos has one CoreHub client and one login at a time, and always gets back.
+
+The tests run on a clock of their own: a long outage takes a moment.
+"""
+
+import asyncio
+
+import pytest
+
+import gluesync_scheduler.core.gluesync_sdk_client as sdk_module
+from gluesync_scheduler.core.gluesync_sdk_client import (
+    GluesyncAuthenticationError,
+    GluesyncConnectionError,
+    GluesyncSDKClient,
+)
+from gluesync_scheduler.core.health_check import CoreHubHealthCheck
+
+MINUTE = 60
+HOUR = 60 * MINUTE
+OUTAGE = 30 * MINUTE
+
+
+def run_on_test_clock(scenario):
+    """Run a coroutine on a loop whose clock jumps to the next timer instead of waiting for it."""
+    loop = asyncio.new_event_loop()
+    now = loop.time()
+    real_select = loop._selector.select
+
+    def select(timeout=None):
+        nonlocal now
+        assert timeout is not None, "nothing left to run: the test would hang"
+        now += max(timeout, 0)
+        return real_select(0)
+
+    loop.time = lambda: now
+    loop._selector.select = select
+    try:
+        return loop.run_until_complete(asyncio.wait_for(scenario, 100 * HOUR))
+    finally:
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+        loop.run_until_complete(asyncio.sleep(0))
+        loop.close()
+
+
+class FakeHub:
+    """A CoreHub, and all the SDK clients Chronos made for it."""
+
+    def __init__(self):
+        self.failure = None  # what connect() raises, or None when CoreHub answers
+        self.clients = []
+        self.attempts = []  # when each connection was attempted
+        self.tokens = 0
+        self.most_active = 0
+
+    def count_active(self):
+        active = sum(client.is_active for client in self.clients)
+        self.most_active = max(self.most_active, active)
+
+    @property
+    def connected(self):
+        return [client for client in self.clients if client.is_connected]
+
+    async def handshake(self):
+        loop = asyncio.get_running_loop()
+        self.attempts.append(loop.time())
+        await asyncio.sleep(0.1)
+        if self.failure is not None:
+            raise self.failure
+        self.tokens += 1
+        return f"token-{self.tokens}"
+
+    def lose_connections(self):
+        for client in self.connected:
+            client.lose_connection()
+
+
+class FakeClient:
+    """Behaves as the SDK's GluesyncClient: it restores a lost connection by itself until disconnect()."""
+
+    def __init__(self, hub, host):
+        self.hub = hub
+        self.host = host
+        self.port = 1717
+        self.is_connected = False
+        self.is_connecting = False
+        self.token = None
+        self._reconnecting = False
+        self.reconnection = None
+        self.reconnects = True
+        self.on_connected = self.on_disconnected = self.on_error = None
+        hub.clients.append(self)
+
+    @property
+    def is_active(self):
+        return self.is_connected or self.is_connecting or self._reconnecting
+
+    def get_connection_headers(self):
+        return {}
+
+    async def connect(self):
+        self.is_connecting = True
+        self.hub.count_active()
+        try:
+            self.token = await self.hub.handshake()
+            self.is_connected = True
+        finally:
+            self.is_connecting = False
+        if self.on_connected:
+            await self.on_connected(self.token)
+        return self.token
+
+    def lose_connection(self):
+        self.is_connected = False
+        self._reconnecting = self.reconnects
+        self.reconnection = asyncio.ensure_future(self._lost())
+
+    async def _lost(self):
+        if self.on_disconnected:
+            await self.on_disconnected("connection lost")
+        while self._reconnecting:
+            self.hub.count_active()
+            try:
+                self.token = await self.hub.handshake()
+            except Exception:
+                await asyncio.sleep(30)
+                continue
+            self.is_connected = True
+            self._reconnecting = False
+            if self.on_connected:
+                await self.on_connected(self.token)
+
+    async def disconnect(self):
+        self._reconnecting = False
+        if self.reconnection is not None:
+            self.reconnection.cancel()
+        await asyncio.sleep(0.1)
+        self.is_connected = False
+
+
+@pytest.fixture
+def hub(monkeypatch):
+    hub = FakeHub()
+    monkeypatch.setenv("SSL_ENABLED", "false")
+    monkeypatch.setenv("GLUESYNC_HOST", "http://core-hub.test:1717")
+    monkeypatch.setattr(sdk_module, "GluesyncClient", lambda **args: FakeClient(hub, args["host"]))
+    return hub
+
+
+@pytest.fixture
+def sdk(monkeypatch, hub):
+    """A wrapper of its own, which the health check uses too."""
+    sdk = GluesyncSDKClient()
+    monkeypatch.setattr(sdk_module, "gluesync_sdk_client", sdk)
+    return sdk
+
+
+async def _forced_login(sdk, **args):
+    """What a job does after a 401; it goes on without a login when there is none in time."""
+    try:
+        await sdk.initialize(force_reconnect=True, **args)
+    except (GluesyncConnectionError, GluesyncAuthenticationError):
+        pass
+
+
+async def _schedule(sdk, every=10):
+    """Runs that come due during an outage: each finds no token, gets a 401 and forces a login."""
+    runs = set()
+    while True:
+        if not sdk.token:
+            run = asyncio.ensure_future(_forced_login(sdk))
+            runs.add(run)
+            run.add_done_callback(runs.discard)
+        await asyncio.sleep(every)
+
+
+REFUSALS = [
+    GluesyncConnectionError("connection refused"),
+    GluesyncAuthenticationError("License not valid or expired"),
+    GluesyncConnectionError("Failed to discover CoreHub"),
+    RuntimeError("keystore not readable"),
+]
+
+
+@pytest.mark.parametrize("failure", REFUSALS, ids=lambda failure: type(failure).__name__ + str(failure)[:12])
+@pytest.mark.parametrize("started", ["connected", "CoreHub down"])
+def test_one_client_and_one_retry_loop_during_a_long_outage_with_a_schedule(sdk, hub, failure, started):
+    async def scenario():
+        if started == "CoreHub down":
+            hub.failure = failure
+            startup = asyncio.ensure_future(sdk.initialize())
+        else:
+            await sdk.initialize()
+            startup = asyncio.sleep(0)
+        hub.failure = failure
+        hub.attempts.clear()
+        hub.lose_connections()
+
+        health_check = CoreHubHealthCheck()
+        checks = asyncio.ensure_future(health_check._run())
+        schedule = asyncio.ensure_future(_schedule(sdk))
+        await asyncio.sleep(OUTAGE)
+
+        assert hub.most_active == 1
+        # Waits of 15 to 30 seconds once they have grown: runs and checks add no attempt of their own
+        assert OUTAGE / 31 < len(hub.attempts) < OUTAGE / 15 + 20
+        gaps = [after - before for before, after in zip(hub.attempts, hub.attempts[1:])]
+        assert max(gaps) < 35
+
+        hub.failure = None
+        await asyncio.sleep(35)
+        assert len(hub.connected) == 1
+        assert hub.connected == [sdk.client]
+        assert sdk.token == sdk.client.token
+        await startup
+        schedule.cancel()
+        checks.cancel()
+
+    run_on_test_clock(scenario())
+    assert hub.most_active == 1
+
+
+def test_forced_logins_at_once_share_one_login(sdk, hub):
+    async def scenario():
+        await sdk.initialize()
+        refused = sdk.token
+        await asyncio.gather(*(sdk.initialize(force_reconnect=True, rejected_token=refused) for _ in range(5)))
+        assert len(hub.attempts) == 2
+        assert sdk.token == "token-2"
+        # A sixth one was slower to get its 401 for the same token
+        await sdk.initialize(force_reconnect=True, rejected_token=refused)
+        assert len(hub.attempts) == 2
+        assert hub.connected == [sdk.client]
+
+    run_on_test_clock(scenario())
+    assert hub.most_active == 1
+
+
+def test_a_run_without_a_token_does_not_replace_the_connection_that_came_back(sdk, hub):
+    """It asked CoreHub with no token at all; meanwhile the SDK has reconnected."""
+    async def scenario():
+        await sdk.initialize()
+        await sdk.initialize(force_reconnect=True, rejected_token="")
+        assert sdk.token == "token-1"
+
+    run_on_test_clock(scenario())
+    assert len(hub.clients) == 1
+
+
+def test_forced_login_waits_for_the_sdk_reconnection(sdk, hub):
+    async def scenario():
+        await sdk.initialize()
+        client = sdk.client
+        client.lose_connection()
+        await asyncio.sleep(0)
+        await sdk.initialize(force_reconnect=True, rejected_token="token-1")
+        assert sdk.client is client
+        assert sdk.token == "token-2"
+
+    run_on_test_clock(scenario())
+
+
+def test_forced_login_gives_up_waiting_but_the_login_goes_on(sdk, hub):
+    async def scenario():
+        await sdk.initialize()
+        hub.failure = GluesyncConnectionError("connection refused")
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(GluesyncConnectionError):
+            await sdk.initialize(force_reconnect=True)
+        # A job's thread waits for 30 seconds: it gets the reason, not a timeout
+        assert asyncio.get_running_loop().time() - started < 30
+        hub.failure = None
+        await asyncio.sleep(31)
+        assert sdk.token == "token-2"
+
+    run_on_test_clock(scenario())
+
+
+def test_new_client_takes_over_from_an_sdk_reconnection_that_lasts(sdk, hub):
+    """The SDK goes on with the certificates it has read: only a new client reads the ones replaced since."""
+    async def scenario():
+        await sdk.initialize()
+        old = sdk.client
+        hub.failure = GluesyncConnectionError("certificate expired")
+        old.lose_connection()
+        await asyncio.sleep(sdk_module.SDK_RECONNECTION_PATIENCE_SECONDS - 1)
+        await _forced_login(sdk)  # begins before the limit, ends after it
+        assert sdk.client is not old
+        assert not old.is_active
+        hub.failure = None
+        await asyncio.sleep(31)
+        assert sdk.token
+
+    run_on_test_clock(scenario())
+    assert hub.most_active == 1
+
+
+def test_health_check_logs_in_when_the_sdk_does_not_reconnect(sdk, hub):
+    async def scenario():
+        await sdk.initialize()
+        sdk.client.reconnects = False
+        sdk.client.lose_connection()
+        await asyncio.sleep(1)
+        assert sdk.needs_login
+        await CoreHubHealthCheck()._check_once()
+        assert sdk.token == "token-2"
+        assert not sdk.needs_login
+
+    run_on_test_clock(scenario())
+
+
+def test_an_attempt_that_hangs_is_not_the_last(sdk, hub, monkeypatch):
+    answers = hub.handshake
+
+    async def hangs():
+        monkeypatch.setattr(hub, "handshake", answers)
+        await asyncio.Event().wait()
+
+    async def scenario():
+        hub.handshake = hangs
+        await sdk.initialize()
+        assert sdk.token == "token-1"
+
+    run_on_test_clock(scenario())
+    assert hub.most_active == 1
+
+
+def test_connection_lost_right_after_the_login_is_another_attempt(sdk, hub):
+    """The SDK has not said that it reconnects: the login goes on until a connection is live."""
+    async def scenario():
+        make = sdk_module.GluesyncClient
+
+        def make_one_that_drops(**args):
+            client = make(**args)
+            if len(hub.clients) == 1:
+                connect = client.connect
+
+                async def connect_and_drop():
+                    token = await connect()
+                    client.lose_connection()
+                    return token
+
+                client.connect = connect_and_drop
+            return client
+
+        sdk_module.GluesyncClient = make_one_that_drops
+        await sdk.initialize()
+        assert hub.connected == [sdk.client]
+        assert sdk.token == sdk.client.token == "token-2"
+
+    run_on_test_clock(scenario())
+
+
+def test_shutdown_ends_a_login_that_is_retrying(sdk, hub):
+    async def scenario():
+        hub.failure = GluesyncConnectionError("connection refused")
+        startup = asyncio.ensure_future(sdk.initialize())
+        await asyncio.sleep(100)
+        await sdk.shutdown()
+        await startup
+        attempts = len(hub.attempts)
+        await asyncio.sleep(HOUR)
+        assert len(hub.attempts) == attempts
+        assert not any(client.is_active for client in hub.clients)
+        assert not sdk.needs_login
+
+    run_on_test_clock(scenario())
+
+
+def test_cancelled_caller_does_not_end_the_login(sdk, hub):
+    async def scenario():
+        hub.failure = GluesyncConnectionError("connection refused")
+        startup = asyncio.ensure_future(sdk.initialize())
+        await asyncio.sleep(10)
+        startup.cancel()
+        hub.failure = None
+        await asyncio.sleep(31)
+        assert sdk.token == "token-1"
+
+    run_on_test_clock(scenario())
+
+
+def test_request_login_from_the_loop_itself_starts_one_login(sdk, hub):
+    async def scenario():
+        await sdk.initialize()
+        for _ in range(3):
+            sdk.request_login("token-1")
+        await asyncio.sleep(1)
+        assert sdk.token == "token-2"
+        sdk.request_login("token-1")
+        await asyncio.sleep(1)
+        assert sdk.token == "token-2"
+
+    run_on_test_clock(scenario())
+    assert hub.most_active == 1
+
+
+def test_login_left_on_a_stopped_loop_does_not_block_the_next(sdk, hub):
+    """The CLI job runner uses a loop per call: a login it left half-way never ends."""
+    hub.failure = GluesyncConnectionError("connection refused")
+    first = asyncio.new_event_loop()
+    first.run_until_complete(asyncio.wait({first.create_task(sdk.initialize())}, timeout=0.2))
+    hub.failure = None
+
+    async def scenario():
+        await sdk.initialize(force_reconnect=True)
+        assert sdk.token == "token-1"
+
+    try:
+        run_on_test_clock(scenario())
+        first.run_until_complete(asyncio.sleep(0.2))
+        assert len(hub.connected) == 1
+    finally:
+        first.close()
+
+
+def test_failed_attempts_are_logged_with_their_reason(sdk, hub, caplog):
+    async def scenario():
+        hub.failure = GluesyncAuthenticationError("License not valid or expired")
+        asyncio.ensure_future(sdk.initialize())
+        await asyncio.sleep(1)
+
+    with caplog.at_level("INFO"):
+        run_on_test_clock(scenario())
+    assert "GluesyncAuthenticationError: License not valid or expired" in caplog.text

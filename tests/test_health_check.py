@@ -24,10 +24,10 @@ def clean_sdk_and_health_check():
     """
     sdk = sdk_module.gluesync_sdk_client
     sdk._is_initialized = False
-    sdk._initializing = False
+    sdk._login_task = None
+    sdk._lost_at = None
     sdk._token = None
     sdk._client = None
-    sdk._relogin_failed = False
     sdk._shut_down = False
 
     # Ensure default env values
@@ -90,40 +90,28 @@ async def test_health_check_reconnect_on_401(clean_sdk_and_health_check):
         await hc._check_once()
 
         mock_http_client.get.assert_called_once()
-        mock_init.assert_called_once_with(force_reconnect=True)
+        mock_init.assert_called_once_with(force_reconnect=True, rejected_token="valid_token")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("initializing, expected_calls", [(False, 1), (True, 0)])
-async def test_health_check_retries_a_failed_relogin(
-    clean_sdk_and_health_check, initializing, expected_calls
+@pytest.mark.parametrize("in_progress, expected_calls", [("nothing", 1), ("login", 0), ("SDK reconnection", 0)])
+async def test_health_check_logs_in_when_nothing_else_does(
+    clean_sdk_and_health_check, in_progress, expected_calls
 ):
-    """Nothing else logs in again, unless a login is already running."""
     hc = clean_sdk_and_health_check
     sdk = _setup_mock_sdk(token=None, initialized=False)
-    sdk._relogin_failed = True
-    sdk._initializing = initializing
+    sdk._client.is_connected = False
+    sdk._client._reconnecting = in_progress == "SDK reconnection"
+    never = asyncio.Event()
+    sdk._login_task = asyncio.create_task(never.wait() if in_progress == "login" else asyncio.sleep(0))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
 
     with patch.object(GluesyncSDKClient, "initialize", new_callable=AsyncMock) as mock_init:
         await hc._check_once()
+    sdk._login_task.cancel()
 
     assert mock_init.call_count == expected_calls
-
-
-@pytest.mark.asyncio
-async def test_health_check_goes_on_retrying_while_the_relogin_fails(clean_sdk_and_health_check):
-    hc = clean_sdk_and_health_check
-    sdk = _setup_mock_sdk(token=None, initialized=False)
-    sdk._client = None
-    sdk._relogin_failed = True
-
-    with patch.object(sdk, "_resolve_license_file", side_effect=OSError("no licence")) as attempt:
-        await hc._check_once()
-        assert sdk.relogin_failed
-        await hc._check_once()
-
-    assert attempt.call_count == 2
-    assert sdk.relogin_failed
 
 
 @pytest.mark.asyncio
@@ -142,7 +130,7 @@ async def test_health_check_reconnect_on_network_error(clean_sdk_and_health_chec
         await hc._check_once()
 
         mock_http_client.get.assert_called_once()
-        mock_init.assert_called_once_with(force_reconnect=True)
+        mock_init.assert_called_once_with(force_reconnect=True, rejected_token="valid_token")
 
 
 @pytest.mark.asyncio

@@ -12,7 +12,6 @@ from gluesync_scheduler.core.play_pause import CoreHubClient
 from gluesync_scheduler.core.gluesync_sdk_client import (
     GluesyncAuthenticationError,
     GluesyncConnectionError,
-    GluesyncLicenseError,
     GluesyncSDKClient,
 )
 
@@ -21,10 +20,11 @@ def clean_sdk_and_client():
     """Reset the singleton instance of GluesyncSDKClient and CoreHubClient for testing."""
     GluesyncSDKClient._instance = None
     GluesyncSDKClient._is_initialized = False
-    GluesyncSDKClient._initializing = False
+    GluesyncSDKClient._login_task = None
+    GluesyncSDKClient._lost_at = None
+    GluesyncSDKClient._home_loop = None
     GluesyncSDKClient._token = None
     GluesyncSDKClient._client = None
-    GluesyncSDKClient._relogin_failed = False
     GluesyncSDKClient._shut_down = False
     
     CoreHubClient._instance = None
@@ -314,49 +314,6 @@ async def test_shutdown_clears_the_state_when_the_disconnect_fails(clean_sdk_and
     assert not sdk.is_initialized
 
 
-@pytest.mark.asyncio
-async def test_failed_relogin_is_reported_until_a_login_succeeds(clean_sdk_and_client, corehub_env):
-    sdk = _sdk_with({"connected": True})
-    assert not sdk.relogin_failed
-
-    broken = FakeSdkClient(sdk, connect_error=GluesyncLicenseError("no licence"))
-    with patch('gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', return_value=broken):
-        with pytest.raises(GluesyncLicenseError):
-            await sdk.initialize(force_reconnect=True)
-    assert sdk.relogin_failed
-
-    with patch(
-        'gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', return_value=FakeSdkClient(sdk)
-    ):
-        await sdk.initialize(force_reconnect=True)
-    assert not sdk.relogin_failed
-
-
-@pytest.mark.asyncio
-async def test_failed_relogin_survives_another_failed_login(clean_sdk_and_client, corehub_env):
-    """A plain login that fails too must not stop the health check from trying again."""
-    sdk = _sdk_with({"connected": True})
-    broken = FakeSdkClient(sdk, connect_error=GluesyncLicenseError("no licence"))
-
-    with patch('gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', return_value=broken):
-        for force_reconnect in (True, False):
-            with pytest.raises(GluesyncLicenseError):
-                await sdk.initialize(force_reconnect=force_reconnect)
-
-    assert sdk.relogin_failed
-
-
-@pytest.mark.asyncio
-async def test_sdk_reconnection_clears_a_failed_relogin(clean_sdk_and_client):
-    sdk = _sdk_with({"connected": True})
-    sdk._relogin_failed = True
-
-    await sdk._on_connected("fresh_token")
-    await sdk._on_disconnected("connection lost")
-
-    assert not sdk.relogin_failed
-
-
 class DiscoveringSdkClient(FakeSdkClient):
     """In UDP discovery the SDK has no connection yet: a disconnect() then stops nothing."""
 
@@ -374,78 +331,23 @@ class DiscoveringSdkClient(FakeSdkClient):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replaced_by", ["forced login", "shutdown"])
 async def test_client_discarded_during_discovery_does_not_stay_connected(
-    clean_sdk_and_client, corehub_env, monkeypatch, replaced_by
+    clean_sdk_and_client, corehub_env, monkeypatch
 ):
     monkeypatch.setenv("GLUESYNC_HOST", "")
     sdk = GluesyncSDKClient.get_instance()
     first = DiscoveringSdkClient(sdk)
-    second = FakeSdkClient(sdk)
 
-    with patch(
-        'gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', side_effect=[first, second]
-    ):
+    with patch('gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', side_effect=[first]):
         startup = asyncio.create_task(sdk.initialize())
         await first.discovering.wait()
-        if replaced_by == "shutdown":
-            await sdk.shutdown()
-        else:
-            await sdk.initialize(force_reconnect=True)
+        await sdk.shutdown()
         first.discovered.set()
-        # Ends without an error, and without polling for a token.
-        with patch(
-            'gluesync_scheduler.core.gluesync_sdk_client.asyncio.sleep', new_callable=AsyncMock
-        ) as sleep:
-            await asyncio.wait_for(startup, 5)
-        sleep.assert_not_called()
+        await asyncio.wait_for(startup, 5)  # ends without an error
 
     assert not first.is_connected
-    if replaced_by == "shutdown":
-        assert sdk.token is None
-        assert not sdk.is_initialized
-    else:
-        assert sdk._client is second
-        assert second.is_connected
-        assert sdk.token == "fresh_token"
-
-
-@pytest.mark.asyncio
-async def test_replaced_login_waits_while_a_newer_one_disconnects(clean_sdk_and_client, corehub_env):
-    """Between two clients there is none for a moment: the token is still on its way."""
-    sdk = GluesyncSDKClient.get_instance()
-    first = DiscoveringSdkClient(sdk)
-    second = FakeSdkClient(sdk, token="second_token")
-    third = FakeSdkClient(sdk, token="third_token")
-    disconnecting = asyncio.Event()
-    disconnected = asyncio.Event()
-
-    async def slow_disconnect():
-        disconnecting.set()
-        await disconnected.wait()
-        second.is_connected = False
-
-    second.disconnect = slow_disconnect
-
-    with patch(
-        'gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient',
-        side_effect=[first, second, third],
-    ):
-        replaced = asyncio.create_task(sdk.initialize())
-        await first.discovering.wait()
-        await sdk.initialize(force_reconnect=True)
-        newest = asyncio.create_task(sdk.initialize(force_reconnect=True))
-        await disconnecting.wait()
-        first.discovered.set()
-        # Let the replaced login run until it waits for the token.
-        for _ in range(10):
-            await asyncio.sleep(0)
-        assert not replaced.done()
-
-        disconnected.set()
-        await asyncio.wait_for(asyncio.gather(replaced, newest), 5)
-
-    assert sdk.token == "third_token"
+    assert sdk.token is None
+    assert not sdk.is_initialized
 
 
 @pytest.mark.asyncio
@@ -490,72 +392,7 @@ async def test_shutdown_while_a_forced_login_disconnects(clean_sdk_and_client, c
 
     new_client.assert_not_called()
     assert sdk.token is None
-    assert not sdk.relogin_failed
-
-
-@pytest.mark.asyncio
-async def test_replaced_login_without_a_token_is_not_a_success(clean_sdk_and_client, corehub_env):
-    """The caller logs success when initialize() returns: there is no token here."""
-    sdk = GluesyncSDKClient.get_instance()
-    first = DiscoveringSdkClient(sdk)
-    broken = FakeSdkClient(sdk, connect_error=GluesyncLicenseError("no licence"))
-
-    async def no_wait(_delay):
-        """Skip the ten seconds of polling for the token."""
-
-    with patch(
-        'gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', side_effect=[first, broken]
-    ):
-        replaced = asyncio.create_task(sdk.initialize())
-        await first.discovering.wait()
-        with pytest.raises(GluesyncLicenseError):
-            await sdk.initialize(force_reconnect=True)
-        first.discovered.set()
-        with patch('gluesync_scheduler.core.gluesync_sdk_client.asyncio.sleep', no_wait):
-            with pytest.raises(GluesyncAuthenticationError):
-                await asyncio.wait_for(replaced, 5)
-
-    # The failure of the newest login still counts.
-    assert sdk.relogin_failed
-
-
-@pytest.mark.asyncio
-async def test_forced_login_replaces_one_still_connecting(clean_sdk_and_client, corehub_env):
-    """The replaced login stops retrying: on the new client it would open a second connection."""
-    sdk = GluesyncSDKClient.get_instance()
-    connecting = asyncio.Event()
-    discarded = asyncio.Event()
-    first = FakeSdkClient(sdk)
-    second = FakeSdkClient(sdk)
-    second_connects = []
-
-    async def connect_until_discarded():
-        connecting.set()
-        await discarded.wait()
-        raise GluesyncConnectionError("Disconnected by client while connecting")
-
-    async def disconnect():
-        discarded.set()
-
-    async def connect_second():
-        second_connects.append(True)
-        await FakeSdkClient.connect(second)
-
-    first.connect = connect_until_discarded
-    first.disconnect = disconnect
-    second.connect = connect_second
-
-    with patch(
-        'gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient', side_effect=[first, second]
-    ):
-        startup = asyncio.create_task(sdk.initialize())
-        await connecting.wait()
-        await sdk.initialize(force_reconnect=True)
-        await startup
-
-    assert len(second_connects) == 1
-    assert sdk._client is second
-    assert sdk.token == "fresh_token"
+    assert not sdk.needs_login
 
 
 @pytest.mark.asyncio

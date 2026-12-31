@@ -77,7 +77,7 @@ def test_token_refresh_after_401_logs_neither_token(sdk, monkeypatch, caplog, le
     monkeypatch.setattr(play_pause.requests, "get", get)
     monkeypatch.setenv("CHRONOS_SDK_TOKEN_REFRESH_ON_401", "true")
     monkeypatch.setattr(
-        CoreHubClient, "_reinitialize_sdk_client", staticmethod(lambda: setattr(sdk, "token", NEW_TOKEN))
+        CoreHubClient, "_reinitialize_sdk_client", staticmethod(lambda _rejected: setattr(sdk, "token", NEW_TOKEN))
     )
 
     with caplog.at_level(level):

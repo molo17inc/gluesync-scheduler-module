@@ -997,22 +997,35 @@ has been restarted or a network blip invalidated the WebSocket
 session — before a scheduled job fails.
 
 When the health check receives a 401 (token rejected) or cannot
-reach CoreHub at all, it automatically triggers a force-reconnect
-of the SDK client (`initialize(force_reconnect=True)`), which
-disconnects the old WebSocket, creates a fresh client, and performs
-a new login handshake. This is the same mechanism used by the
-401-retry path in outbound CoreHub API calls.
+reach CoreHub at all, it automatically triggers a forced login of the
+SDK client (`initialize(force_reconnect=True)`), which disconnects
+the old WebSocket, creates a fresh client, and performs a new login
+handshake. This is the same mechanism used by the 401-retry path in
+outbound CoreHub API calls.
 
 A 5xx response from CoreHub is treated as a transient server-side
-issue and does **not** trigger a reconnect — the token is likely
+issue and does **not** trigger a login — the token is likely
 still valid and CoreHub will recover on its own.
 
-The health check starts after the SDK client initializes (during
-FastAPI startup) and stops cleanly during shutdown. If the SDK
-client is not yet initialized, the health check skips that tick
-and waits for the next one. A force-reconnect that failed (for
-example because the licence file could not be read) is tried again
-at the next tick.
+Chronos has one connection to CoreHub and one login at a time. Until
+an attempt succeeds, Chronos tries again after a wait that grows to 30
+seconds, partly random, whatever made the attempt fail: CoreHub not
+reachable, a licence that is expired or missing, a keystore that
+cannot be read. Each attempt reads the licence, the security config
+and the certificates again. Job runs and health checks that need a
+login while one is in progress wait for it (25 seconds at most)
+instead of starting another one, and a run that was refused with a
+token that has been replaced since uses the new token.
+
+A connection that is lost is restored by the SDK. If that takes more
+than 5 minutes, the next job run or health check replaces the SDK
+client with a new one.
+
+The health check starts after the first login (which runs in the
+background of the FastAPI startup) and stops cleanly during shutdown.
+While a login or a reconnection is in progress it skips the tick. If
+Chronos is not logged in and nothing is reconnecting, it logs in
+again.
 
 | Variable                                | Default | Description                                                |
 | --------------------------------------- | ------- | ---------------------------------------------------------- |
