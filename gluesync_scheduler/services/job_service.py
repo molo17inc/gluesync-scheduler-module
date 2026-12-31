@@ -21,6 +21,7 @@
  * Copyright (C) 2025 MOLO17. All rights reserved.
 """
 
+import hashlib
 import json
 import time
 import logging
@@ -36,7 +37,7 @@ from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from gluesync_scheduler.core import metrics as chronos_metrics
-from gluesync_scheduler.models.models import NO_MISSED_RUN, ScheduledJob, TaskType, Setting, ChainedJobEvent, ExecutionMode, require_query_studio_fields, query_read_only_of, query_studio_http_payload, payload_for_logs, QUERY_STUDIO_AGENT_ID, QUERY_STUDIO_SQL, QUERY_STUDIO_SAVED_ID
+from gluesync_scheduler.models.models import NO_MISSED_RUN, STATE_TASK_TYPES, ScheduledJob, TaskType, Setting, ChainedJobEvent, ExecutionMode, require_query_studio_fields, query_read_only_of, query_studio_http_payload, payload_for_logs, QUERY_STUDIO_AGENT_ID, QUERY_STUDIO_SQL, QUERY_STUDIO_SAVED_ID
 from gluesync_scheduler.models.ai_agent_run import (
     ai_agent_run_http_payload,
     ai_agent_run_orm_kwargs,
@@ -66,7 +67,9 @@ from gluesync_scheduler.models.transactions_audit import (
     purge_http_timeout_seconds,
 )
 from gluesync_scheduler.models.schemas import JobCreate, JobUpdate, Job, ScheduleConfig, ChainedEventResponse
-from gluesync_scheduler.services.pipeline_changes import chained_events_change_pipelines, changes_of, may_be_undone
+from gluesync_scheduler.services.pipeline_changes import (
+    change_of, chained_events_change_pipelines, changes_of, may_be_undone,
+)
 from gluesync_scheduler.services.scheduler_service import scheduler_service
 from gluesync_scheduler.core.internal_auth import internal_headers, internal_http_timeout_seconds
 from gluesync_scheduler.models.redo import REDO_TASK_TYPES, redo_http_timeout_seconds
@@ -75,7 +78,7 @@ from gluesync_scheduler.core.job_changes import catch_up_ended, job_changes
 from gluesync_scheduler.core.runs_in_progress import JobRun, end_job_run, job_runs_in_progress, start_job_run, track_job_run
 from gluesync_scheduler.core.stop_signal import RunLeftToNextStart, is_stopping
 from gluesync_scheduler.core.cron_weekdays import cron_weekday_names, cron_weekdays
-from gluesync_scheduler.services import run_events
+from gluesync_scheduler.services import killed_runs, run_events
 from gluesync_scheduler.core.timezone_utils import as_utc, firing_timezone_name, get_env_timezone, get_zone, next_cron_fire
 
 logger = logging.getLogger(__name__)
@@ -88,6 +91,8 @@ _OPPOSITES = [
     (TaskType.ENTITY_STOP, TaskType.ENTITY_START),
     (TaskType.GROUP_STOP, TaskType.GROUP_START),
 ]
+_STOPS = (TaskType.PIPELINE_STOP, TaskType.ENTITY_STOP, TaskType.GROUP_STOP)
+_SNAPSHOTS = (TaskType.PIPELINE_SNAPSHOT, TaskType.ENTITY_SNAPSHOT, TaskType.GROUP_SNAPSHOT)
 _OPPOSITE_OF = {task: other for pair in _OPPOSITES for task, other in (pair, pair[::-1])}
 
 _DOW_MAP = {
@@ -934,6 +939,10 @@ class JobService:
         return [[_comparable(name, getattr(action, name, None)) for name in _ACTION_COLUMNS]
                 for action in (job, *chained_events)]
 
+    def action_hash(self, job: ScheduledJob) -> str:
+        """What the job does, to store and compare without the text of its queries and prompts."""
+        return hashlib.sha256(json.dumps(self._action_of(job), default=str).encode()).hexdigest()
+
     def _forget_run_of_another_action(self, db_job: ScheduledJob, action_before: list,
                                       job_data: Optional[JobUpdate] = None) -> None:
         """An edited job that does something else now, which is not due, is not sent again after an older replay.
@@ -1235,6 +1244,21 @@ class JobService:
                 continue
             self._drop_undone_replay(waiting, job, loading, now)
 
+    def drop_stops_before(self, job: ScheduledJob, due: datetime) -> None:
+        """Drop what waits since before a killed run of the job and would stop what the run may have started again,
+        since the run is not sent again after it. Not what stops more than that, nor what goes on with chained events
+        that change a pipeline: they may start it again, or end a maintenance."""
+        if job.task_type not in STATE_TASK_TYPES:
+            return
+        stopping = _STOPS if job.task_type in _SNAPSHOTS else _STOPS + _SNAPSHOTS  # a snapshot stops its target
+        for waiting in self.db.query(ScheduledJob).filter(
+            ScheduledJob.enabled.is_(True), ScheduledJob.task_type.in_(stopping),
+            ScheduledJob.pipeline_id == job.pipeline_id,
+            or_(ScheduledJob.missed_run_at < due, ScheduledJob.next_run < due),
+        ):
+            if change_of(job).covers(change_of(waiting)) and not chained_events_change_pipelines(self.db, waiting.id):
+                self._drop_undone_replay(waiting, job, True, due)
+
     def _drop_undone_replay(self, waiting: ScheduledJob, job: ScheduledJob, loading: bool, now: datetime) -> None:
         """Drop what waits of a job, now that the opposite one has run: a miss, a run to send again, or both."""
         has_run = waiting.missed_run_succeeded
@@ -1244,13 +1268,13 @@ class JobService:
             missed_at = not_loaded
             waiting.next_run = now  # the job load still finds a fire that came due during this run
         if missed_at is not None:
-            logger.warning("Job %s '%s' is not replayed for its run due at %s: job %s '%s' has run since",
+            logger.warning("Job %s '%s' is not replayed for its run due at %s: job %s '%s' has begun since",
                            waiting.id, waiting.name, missed_at, job.id, job.name)
             run_events.report_missed(run_events.context_for_job(waiting), missed_at, None, False)
         if not has_run:
             waiting.forget_missed_run()
         elif not chained_events_change_pipelines(self.db, waiting.id):
-            logger.info("Job %s '%s' is not sent again: job %s '%s' has run since",
+            logger.info("Job %s '%s' is not sent again: job %s '%s' has begun since",
                         waiting.id, waiting.name, job.id, job.name)
             waiting.forget_missed_run()
         # else the opposite job did not undo its chained events: both are sent again, in this order
@@ -1434,9 +1458,13 @@ class JobService:
                     "group_ids_raw": job.group_ids
                 }
         
+        begun = None
         try:
             # Update last run time
             now = datetime.now(timezone.utc)
+            # A run by hand is never replayed. The commit comes before last_run, which only the outcome stores
+            if not manual and not killed_runs.may_repeat(job):
+                begun = killed_runs.note_begun(self.db, job_id, now, due, self.action_hash(job))
             job.last_run = now
             
             # Log job execution
@@ -1454,6 +1482,7 @@ class JobService:
                 if due is None and (manual or not success):
                     self._keep_missed_run(job, now)
                 self._settle_missed_run(job_id, success, manual, due, now, run)
+                killed_runs.forget_begun(self.db, job_id, begun)
                 self.db.commit()
 
             if success:
@@ -1471,9 +1500,11 @@ class JobService:
             }
         except RunLeftToNextStart:
             self.db.rollback()  # last_run too: it would tell the next start that the job ran
+            killed_runs.forget_not_sent(self.db, job_id, begun)
             raise
         except Exception as e:
             self.db.rollback()
+            killed_runs.note_ended(begun)
             logger.exception("Error running job")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

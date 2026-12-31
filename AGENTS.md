@@ -79,11 +79,15 @@ These rules apply to every review, human or AI, of the merge request and of the 
   waiting replay may undo), and replays run in fire-time order so an enter precedes its exit.
   One exception runs a job twice on purpose: a run, by hand or not, that a waiting replay may undo is noted
   (`missed_run_succeeded`) and sent again after that replay, so that a pipeline does not end as the older action left it.
+  Another leaves a run out on purpose: a scheduled run killed before its outcome was stored is not replayed, unless its
+  command does no harm twice (`may_repeat` in `services/killed_runs.py`). `begun_runs` is the evidence that it began,
+  and the next start shows it as failed with an unknown outcome.
 - **The scheduler ids stay `job_<id>` with `replace_existing`.** Startup loads jobs in a background task after the Core
   Hub link (!57), so a job created or updated in that window must not be scheduled twice; `max_instances=1` and
   `coalesce=True` stay on every job.
 - **A new task type is wired everywhere task types are listed, in one merge request**: `TaskType` in
-  `models/models.py` (and `STATE_TASK_TYPES` there when it changes the state of a pipeline), the validation and
+  `models/models.py` (and `STATE_TASK_TYPES` there when it changes the state of a pipeline), `_REPEATABLE` in
+  `services/killed_runs.py` when its command does no harm twice, the validation and
   descriptions in `models/schemas.py` (jobs and chained events) and
   `models/trigger_schemas.py` (trigger flows), `_SINGLE_TASK_ACTIONS` and the run path in `services/job_service.py`, the action maps and the run path in
   `services/chain_execution_service.py`, `_RAW_PIPELINE_ACTIONS` / `_PATH_ID_ACTIONS` in `cli/job_runner.py`, its

@@ -23,6 +23,13 @@ class PipelineChange(NamedTuple):
         # Only ids of the same level tell two targets apart: an entity may be in the group
         return self.level != other.level or not self.ids or not other.ids or bool(self.ids & other.ids)
 
+    def covers(self, other: "PipelineChange") -> bool:
+        """Whether this one surely changes all that the other one changes."""
+        if self.pipeline_id != other.pipeline_id:
+            return False
+        return self.level == "pipeline" or (
+            self.level == other.level and bool(other.ids) and other.ids <= self.ids)
+
 
 # None stands for the changes of a job that could not be read: it may change anything
 PipelineChanges = Optional[Set[PipelineChange]]
@@ -35,7 +42,7 @@ def _ids(stored: Optional[str]) -> FrozenSet[str]:
         return frozenset()  # not readable: the whole pipeline
 
 
-def _change_of(action) -> PipelineChange:
+def change_of(action) -> PipelineChange:
     """The change that a job or a chained event makes."""
     if action.task_type.name.startswith("ENTITY_"):
         return PipelineChange(action.pipeline_id, "entity", _ids(action.entity_ids))
@@ -54,7 +61,7 @@ def changes_of(db: Session, job_id: int) -> PipelineChanges:
         job = db.get(ScheduledJob, job_id)
         if job is None:
             return set()
-        return {_change_of(action) for action in (job, *_chained_events_of(db, job_id))
+        return {change_of(action) for action in (job, *_chained_events_of(db, job_id))
                 if action.task_type in STATE_TASK_TYPES and action.pipeline_id}
     except Exception:
         logger.exception("Could not read what job %s changes: it may change any pipeline", job_id)

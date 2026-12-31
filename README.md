@@ -889,7 +889,7 @@ Core Hub can tell a Chronos action from a manual one, and say which schedule or 
   The names are percent-encoded UTF-8 (RFC 3986), so non-ASCII names (Japanese, for instance) survive. A header with no value is left out. Core Hub reads them only from the module (`EXTERNAL_MODULE`) and puts them in the `initiator` of its events; an older Core Hub ignores them.
 - **Run events.** Chronos posts each run's `started`, `completed`, `failed` and `missed` to `POST <Core Hub>/api/modules/chronos/run-events` with the module JWT; Core Hub sends them to webhooks and email as `gluesync.chronos.run.*`. Delivery runs on a background thread with a short timeout: it never fails or delays a run. A Core Hub without the endpoint (404, 405 or 501) is logged once at INFO and not asked again for `CHRONOS_RUN_EVENTS_RETRY_AFTER` seconds; a 403 or a 2xx that is not a run-events reply (a UI catch-all) is a WARNING with the same back-off. A 401 makes Chronos re-read the module token and retry once when it changed, otherwise it backs off `CHRONOS_RUN_EVENTS_AUTH_RETRY_AFTER` seconds. Without a token or Core Hub URL the event is dropped, with one WARNING per window. Error text sent in `error` and `coreHubReason` is shortened and masked (passwords, tokens, API keys, Basic and Bearer values, credentials in URLs and `user/pass@db`). A chained event or trigger action started asynchronously counts toward the run outcome: a snapshot followed by an async CDC start that fails reports `failed`.
 - **CLI runs.** `python3 -m gluesync_scheduler.cli.job_runner` (and `run_job.sh`) is a manual and debugging path: production schedules run in the in-memory scheduler of the server, which reports run events. A CLI run sends the initiator headers but no run events.
-- **Missed.** A missed fire replayed at start-up (within the one-hour catch-up window) is reported `missed` with `catchUp: true`, then `started` and `completed` or `failed` under the same run id. A miss older than the window, or a fire APScheduler skipped over an hour late while Chronos ran, is reported `missed` with `catchUp: false` and `ranAt: null`, and so is a missed run that is not replayed because a later run of the opposite task took its place (see "Stopping Chronos"). A job sent again after an older replay did not miss its run: its second run is reported as a run of its own, without `missed`. A missed run dropped because someone edited, disabled, enabled again or deleted its job is not reported. A run that had just started when Chronos was stopped, and did not get to run, is reported `failed` with `mayStillApply: false`; its replay at the next start is a run of its own.
+- **Missed.** A missed fire replayed at start-up (within the one-hour catch-up window) is reported `missed` with `catchUp: true`, then `started` and `completed` or `failed` under the same run id. A miss older than the window, or a fire APScheduler skipped over an hour late while Chronos ran, is reported `missed` with `catchUp: false` and `ranAt: null`, and so is a missed run that is not replayed because a later run of the opposite task, or a later snapshot, redo or start that was killed, took its place (see "Stopping Chronos"). A job sent again after an older replay did not miss its run: its second run is reported as a run of its own, without `missed`. A missed run dropped because someone edited, disabled, enabled again or deleted its job is not reported. A run that had just started when Chronos was stopped, and did not get to run, is reported `failed` with `mayStillApply: false`; its replay at the next start is a run of its own. A run killed before its result was recorded, and not sent again, is reported `failed` with `mayStillApply: true` at the next start, under its own run id.
 - **Loop guard.** A trigger flow cannot use a Chronos event (`gluesync.chronos.*`, or Core Hub's `CHRONOS_*` name) as its platform event: create and update answer 422. A platform event that still arrives is ignored when it is a Chronos event, or when its `initiator.via.triggerId` is the flow itself, or when it would be hop 4 or deeper of a chain of flows: a platform-event run starts at depth 1 and each run it causes is one deeper, the same numbering and cap of 3 as Core Hub, so both stop at hop 4. A skipped fire answers status `skipped` to `wait=true` and writes an execution-log row with status `skipped` and the reason.
 
 | Variable | Description | Default |
@@ -1039,16 +1039,31 @@ previous scheduled run is still in progress skips that fire, as it does
 when Chronos is not stopping.
 
 There is no time limit on the requests because cutting one off does not
-take back the command it already sent to CoreHub: the run would look as
-if it never happened, and the next start would send the command again.
+take back the command it already sent to CoreHub: Chronos would not know
+how the run ended, as when it is killed (see below).
 
 Docker kills the container when all this takes longer than its grace
-period (10 seconds by default). A scheduled run killed before its result
-is recorded counts as missed: the next start replays it within the same
-limits, so its action may be sent to CoreHub twice. For long runs, give
-the container a longer grace period (`stop_grace_period` in Compose,
-`docker stop -t`). The chained events of a run that already ended are not
-replayed.
+period (10 seconds by default). What the next start does with a scheduled
+run killed before its result is recorded depends on its task:
+
+- An enter or exit maintenance, a stop, a start without a snapshot, and a
+  start or stop of the audit do no harm when CoreHub gets them twice. The
+  run counts as missed and is replayed, within the same limits.
+- Any other task (a snapshot, a redo, a start with a snapshot, a backup, a
+  query, an AI agent run, a validation, an audit purge and so on) is not
+  sent again. The job shows the run as failed with an unknown outcome:
+  check in CoreHub whether it took place. A snapshot or a redo stops its
+  target first, so the kill can leave it stopped. The chained events of the
+  run do not take place either. A stop that was due before a killed
+  snapshot, redo or start, and still waited, is dropped when the killed run
+  covers all that it stops; so is a snapshot due before a killed redo or
+  start. One with chained events that change a pipeline is still replayed,
+  and so is one that stops more: they can leave stopped what the killed run
+  had started again.
+
+For long runs, give the container a longer grace period
+(`stop_grace_period` in Compose, `docker stop -t`). The chained events of
+a run that already ended are not replayed.
 
 A stop can also come while Chronos replays the runs it missed while it
 was down. The replay in progress ends like any other run. The ones not

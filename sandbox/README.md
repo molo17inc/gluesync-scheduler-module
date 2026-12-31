@@ -80,6 +80,7 @@ Scenarios that need their own Chronos (clock, time zone, restarts) start contain
 | `dst-missed-order` | Chronos is down while the clocks go back and misses an enter and then an exit maintenance in the repeated hour: they are replayed in that order | 1 min |
 | `restart-catchup` | a daily job, and one with a weekday range, miss their fire time while Chronos is down; the scheduler fires a range on the days of standard cron | 2 min |
 | `stop-during-catchup` | two jobs miss their fire times and Chronos is stopped again during the first replay: the second one runs at the next start | 2 min |
+| `killed-run` | Chronos is killed while a snapshot and a stop are in progress: the next start repeats the stop only | 2 min |
 | `upgrade-from-ga` | GSSD-1457 upgrade from the published GA image: `next_run` converted when the GA predates the fix, else the marker is already there; runs missed during the upgrade replayed | 2 min |
 | `upgrade-from-pre-utc` | GSSD-1457 conversion: upgrade from 0.3.1, the last release that stored `next_run` as wall clock; the rows are converted and the missed runs replayed | 2 min |
 
@@ -174,7 +175,7 @@ Two jobs in `.gitlab-ci.yml`, on merge request pipelines only (never manual), on
 
 | Shard | Scenarios | Real time |
 |---|---|---|
-| 1 | `jobs-crud task-types chains triggers webhooks internal-api settings query-studio ai-agent core-hub-tasks maintenance corehub-faults corehub-outage corehub-slow dst-next-run dst-missed-order restart-catchup stop-during-catchup upgrade-from-ga upgrade-from-pre-utc` | ~15 min |
+| 1 | `jobs-crud task-types chains triggers webhooks internal-api settings query-studio ai-agent core-hub-tasks maintenance corehub-faults corehub-outage corehub-slow dst-next-run dst-missed-order restart-catchup stop-during-catchup killed-run upgrade-from-ga upgrade-from-pre-utc` | ~15 min |
 | 2 | `dst-fallback-customer` | ~14 min |
 | 3 | `dst-fallback-freeze dst-springforward` | ~14 min |
 | 4 | `dst-fallback-patterns --concurrency 16` | ~14 min (estimate) |

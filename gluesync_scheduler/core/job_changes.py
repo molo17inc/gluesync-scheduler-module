@@ -10,7 +10,8 @@ planned yet or to note that the run is to be sent again, which a reschedule or t
 before would not clear. Its last_run is when it started, before any fire of a schedule saved during the run, so it
 never hides a miss of that schedule. The job runner is another process and does not hold it: it stores last_run and its
 outcome, never missed_run_at. The replay of a missed run holds the lock while it looks for the runs it undoes, and the
-end of the catch-up while it clears what is settled.
+end of the catch-up while it clears what is settled. So do the note that a run has begun and the look for the runs
+that were killed, which would otherwise take a run that begins at that moment for one of them.
 Never wait for the event loop or for Core Hub while holding it: the job load may be waiting for the lock on that
 loop. Webhooks are registered and deleted outside it.
 """

@@ -12,6 +12,7 @@ import dstNextRun from './dst-next-run.mjs';
 import dstSpringforward from './dst-springforward.mjs';
 import internalApi from './internal-api.mjs';
 import jobsCrud from './jobs-crud.mjs';
+import killedRun from './killed-run.mjs';
 import maintenance from './maintenance.mjs';
 import queryStudio from './query-studio.mjs';
 import restartCatchup from './restart-catchup.mjs';
@@ -48,6 +49,7 @@ export const scenarios = [
   dstMissedOrder,
   restartCatchup,
   stopDuringCatchup,
+  killedRun,
   upgradeFromGa,
   upgradeFromPreUtc,
 ];

@@ -3,8 +3,8 @@
 The shutdown lets them end before it takes Core Hub away. APScheduler cannot tell: its shutdown cancels
 the futures of the runs, while their threads go on.
 
-The replays of missed runs ask here too: the database learns of a run only when it ends,
-so that a run killed before that still counts as missed.
+The replays of missed runs ask here too: the database learns the outcome of a run only when it ends. What
+the next start does with a run killed before that is in services/killed_runs.py.
 """
 
 import asyncio
