@@ -289,7 +289,7 @@ To run the Gluesync Chronos module (aka Chronos) locally and test the API with P
    FIRE_ONCE=False
    ```
 
-   **Note**: Set `FIRE_ONCE=True` to have jobs automatically disabled after their first execution. The scheduler will retry connecting to CoreHub indefinitely with exponential backoff (1s, 2s, 4s, 8s, 16s, 30s max) until successful.
+   **Note**: Set `FIRE_ONCE=True` to have jobs automatically disabled after their first execution. The scheduler will retry connecting to CoreHub indefinitely until successful, with waits that grow to 30 seconds and are partly random.
 
 ### Running the Application
 
@@ -965,7 +965,7 @@ During the `/ext-module` handshake Chronos also advertises its REST API
 uses these values for direct module calls and `{{chronos_address}}` webhook
 resolution.
 
-**Connection Behavior**: Whether using `GLUESYNC_HOST` for direct connection or UDP discovery, the scheduler will retry connecting to CoreHub indefinitely with exponential backoff (1s, 2s, 4s, 8s, 16s, 30s max) until successful. This ensures reliable operation in containerized environments where services may start in different orders.
+**Connection Behavior**: Whether using `GLUESYNC_HOST` for direct connection or UDP discovery, the scheduler will retry connecting to CoreHub indefinitely until successful, with waits that grow to 30 seconds and are partly random. This ensures reliable operation in containerized environments where services may start in different orders.
 
 ### Pause before redo
 

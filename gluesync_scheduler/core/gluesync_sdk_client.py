@@ -73,7 +73,9 @@ FIRST_RETRY_DELAY_SECONDS = 1
 MAX_RETRY_DELAY_SECONDS = 30
 # The SDK bounds its own steps (the longest, UDP discovery, takes 15 seconds): this ends an attempt that hangs anyway
 ATTEMPT_TIMEOUT_SECONDS = 60
-DISCONNECT_TIMEOUT_SECONDS = 10
+# Longer than the 10 seconds after which websockets drops a connection whose close is not answered:
+# cut short before that, the disconnection would leave the socket open
+DISCONNECT_TIMEOUT_SECONDS = 15
 # How long a caller of a forced login waits for it. The login itself goes on.
 RELOGIN_WAIT_SECONDS = 25
 RELOGIN_POLL_SECONDS = 0.5
@@ -316,17 +318,18 @@ class GluesyncSDKClient:
             # On a loop that stopped (see _is_logging_in): it must not go on if that loop runs again
             if not self._login_task.get_loop().is_closed():
                 self._login_task.cancel()
-        replaced = self._take_client()
-        self._login_task = asyncio.get_running_loop().create_task(self._login(replaced))
+        # Started here, not in the login: a shutdown can cancel that before its first step
+        disconnection = self._retire(self._take_client())
+        self._login_task = asyncio.get_running_loop().create_task(self._login(disconnection))
         return self._login_task
 
-    async def _login(self, replaced):
-        """Disconnect the replaced client, then try to connect until it succeeds or Chronos stops.
+    async def _login(self, disconnection):
+        """Wait until the replaced client is disconnected, then try to connect until it succeeds or Chronos stops.
 
         Each attempt has a client of its own, so it uses the licence, the security config and the
         certificates as they are now.
         """
-        await self._retire(replaced)
+        await asyncio.shield(disconnection)
         failures = 0
         last_unexpected = None
         while not self._shut_down:
@@ -335,7 +338,7 @@ class GluesyncSDKClient:
                 return
             except Exception as error:
                 # Also when an attempt fails, the SDK can have started to reconnect on its own
-                await self._retire(self._take_client())
+                await asyncio.shield(self._retire(self._take_client()))
                 if self._shut_down:
                     return
                 failures += 1
@@ -415,19 +418,20 @@ class GluesyncSDKClient:
             client.on_error = None
         return client
 
-    async def _retire(self, client):
-        """Disconnect a client that the login replaces, if there is one.
+    def _retire(self, client):
+        """Start to disconnect a client that the login replaces, if there is one. Returns the task.
 
-        A shutdown cancels the login, not this: the connection would stay open.
+        To be awaited through a shield: a shutdown cancels the login, not this, or the connection
+        would stay open.
         """
-        if client is None:
-            return
         self._disconnect_task = asyncio.ensure_future(self._disconnect_quietly(client))
-        await asyncio.shield(self._disconnect_task)
+        return self._disconnect_task
 
     @staticmethod
     async def _disconnect_quietly(client):
         """Disconnect a client nobody uses any more; an error is logged, not raised."""
+        if client is None:
+            return
         logger.info("Disconnecting the SDK client from CoreHub...")
         try:
             await asyncio.wait_for(client.disconnect(), timeout=DISCONNECT_TIMEOUT_SECONDS)
@@ -536,9 +540,7 @@ class GluesyncSDKClient:
             self._login_task.cancel()
             # It ends at once; the bound is for an SDK that holds the cancellation back
             await asyncio.wait({self._login_task}, timeout=1)
-        client = self._take_client()
-        if client is not None:
-            await self._disconnect_quietly(client)
+        await self._disconnect_quietly(self._take_client())
         if self._disconnect_task is not None and not self._disconnect_task.done():
             # The client that the login was replacing. The caller bounds the whole shutdown.
             await asyncio.wait({self._disconnect_task})

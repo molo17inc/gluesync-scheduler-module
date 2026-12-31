@@ -27,8 +27,8 @@ HOUR = 60 * MINUTE
 OUTAGE = 30 * MINUTE
 
 
-def run_on_test_clock(scenario):
-    """Run a coroutine on a loop whose clock jumps to the next timer instead of waiting for it."""
+def new_test_clock_loop():
+    """An event loop whose clock jumps to the next timer instead of waiting for it."""
     loop = asyncio.new_event_loop()
     now = loop.time()
     real_select = loop._selector.select
@@ -41,6 +41,12 @@ def run_on_test_clock(scenario):
 
     loop.time = lambda: now
     loop._selector.select = select
+    return loop
+
+
+def run_on_test_clock(scenario):
+    """Run a coroutine on a loop of its own with the test clock."""
+    loop = new_test_clock_loop()
     try:
         return loop.run_until_complete(asyncio.wait_for(scenario, 100 * HOUR))
     finally:
@@ -58,6 +64,7 @@ class FakeHub:
         self.clients = []
         self.attempts = []  # when each connection was attempted
         self.tokens = 0
+        self.delay = 0.1  # of each answer; 0 for a test on a loop with the real clock
         self.most_active = 0
 
     def count_active(self):
@@ -71,7 +78,7 @@ class FakeHub:
     async def handshake(self):
         loop = asyncio.get_running_loop()
         self.attempts.append(loop.time())
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(self.delay)
         if self.failure is not None:
             raise self.failure
         self.tokens += 1
@@ -141,7 +148,7 @@ class FakeClient:
         self._reconnecting = False
         if self.reconnection is not None:
             self.reconnection.cancel()
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(self.hub.delay)
         self.is_connected = False
 
 
@@ -404,9 +411,9 @@ def test_request_login_from_the_loop_itself_starts_one_login(sdk, hub):
 
 def test_login_left_on_a_stopped_loop_does_not_block_the_next(sdk, hub):
     """The CLI job runner uses a loop per call: a login it left half-way never ends."""
+    first = new_test_clock_loop()
     hub.failure = GluesyncConnectionError("connection refused")
-    first = asyncio.new_event_loop()
-    first.run_until_complete(asyncio.wait({first.create_task(sdk.initialize())}, timeout=0.2))
+    first.run_until_complete(asyncio.wait({first.create_task(sdk.initialize())}, timeout=10))
     hub.failure = None
 
     async def scenario():
@@ -415,7 +422,7 @@ def test_login_left_on_a_stopped_loop_does_not_block_the_next(sdk, hub):
 
     try:
         run_on_test_clock(scenario())
-        first.run_until_complete(asyncio.sleep(0.2))
+        first.run_until_complete(asyncio.sleep(MINUTE))
         assert len(hub.connected) == 1
     finally:
         first.close()
@@ -484,6 +491,34 @@ def test_shutdown_lets_the_replaced_client_finish_its_disconnection(sdk, hub):
     run_on_test_clock(scenario())
 
 
+def test_shutdown_right_after_a_forced_login_closes_the_connection(sdk, hub):
+    """The login is cancelled before its first step."""
+    async def scenario():
+        await sdk.initialize()
+        sdk.request_login("token-1")
+        await sdk.shutdown()
+        assert hub.connected == []
+
+    run_on_test_clock(scenario())
+
+
+def test_disconnection_is_not_cut_short_before_websockets_drops_the_socket(sdk, hub):
+    async def scenario():
+        await sdk.initialize()
+        old = sdk.client
+
+        async def drops_the_socket_after_the_close_timeout():
+            await asyncio.sleep(10)
+            old.is_connected = False
+
+        old.disconnect = drops_the_socket_after_the_close_timeout
+        await sdk.initialize(force_reconnect=True)
+        assert hub.connected == [sdk.client]
+        assert sdk.token == "token-2"
+
+    run_on_test_clock(scenario())
+
+
 def test_connection_that_opens_after_the_shutdown_is_closed(sdk, hub):
     async def scenario():
         answers = hub.handshake
@@ -528,6 +563,7 @@ def test_stack_trace_of_an_unexpected_error_is_logged_once(sdk, hub, caplog, fai
 
 def test_login_asked_for_on_another_loop_runs_on_the_loop_of_the_sdk(sdk, hub):
     """The connection dies with the loop that opened it."""
+    hub.delay = 0
     home = asyncio.new_event_loop()
     runner = threading.Thread(target=home.run_forever, daemon=True)
     runner.start()
@@ -558,6 +594,7 @@ def _answer(status):
 
 def test_late_401_for_an_old_token_keeps_the_new_login(sdk, hub, hub_client, monkeypatch):
     """Another run has renewed the token while CoreHub was refusing this one."""
+    hub.delay = 0
     sent = []
 
     def get(url, headers=None, **_):
@@ -588,18 +625,17 @@ def test_401_on_the_loop_of_the_sdk_starts_a_login_without_waiting(sdk, hub, hub
 def test_call_without_a_loop_does_not_wait_for_ever(sdk, hub, hub_client, monkeypatch):
     """The CLI job runner: the login goes on for as long as CoreHub refuses it."""
     hub.failure = GluesyncConnectionError("connection refused")
-    monkeypatch.setattr(play_pause, "RELOGIN_WAIT_SECONDS", 0.2)
-    loop = asyncio.new_event_loop()
+    loop = new_test_clock_loop()
     monkeypatch.setattr(asyncio, "get_event_loop", lambda: loop)
+    # Without a bound the login below would end only here
+    loop.call_later(HOUR, lambda: setattr(hub, "failure", None))
+    started = loop.time()
     try:
-        caller = threading.Thread(target=hub_client._try_reinit_and_reacquire_token, daemon=True)
-        caller.start()
-        caller.join(5)
-        assert not caller.is_alive()
-        assert hub.attempts
+        hub_client._try_reinit_and_reacquire_token()
+        assert loop.time() - started < MINUTE
+        assert len(hub.attempts) > 1
     finally:
-        if not loop.is_running():
-            loop.close()
+        loop.close()
 
 
 def test_jobs_are_loaded_after_the_first_login_whatever_holds_it_back(sdk, hub, monkeypatch):
