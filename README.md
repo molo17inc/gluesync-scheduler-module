@@ -1022,10 +1022,10 @@ than 30 seconds, the SDK client is replaced with a new one by the next
 health check, or by the next job run that CoreHub answers with a 401.
 
 At startup the jobs are loaded after the first login, so none runs on
-schedule while CoreHub cannot be reached. When the login fails for
-another reason, such as a missing licence or a keystore that cannot be
-read, the jobs are loaded without it: their runs fail, and say so, until
-the login succeeds.
+schedule while CoreHub cannot be reached or refuses the licence. When
+Chronos cannot even try, because the licence is missing or the keystore
+cannot be read, the jobs are loaded without a login: their runs fail,
+and say so, until the login succeeds.
 
 The health check starts when the jobs are loaded, in the background of
 the FastAPI startup, and stops cleanly during shutdown.

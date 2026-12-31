@@ -691,10 +691,12 @@ class GluesyncSSLError(GluesyncConnectionError):
 @pytest.mark.parametrize("where, failure, loaded_during_the_outage", [
     ("failure", GluesyncConnectionError("connection refused"), []),
     ("failure", asyncio.TimeoutError(), []),
+    # What the SDK raises when CoreHub closes the connection because of the licence
+    ("failure", GluesyncConnectionError("License not valid or expired"), []),
     # The runs of the jobs then fail where somebody sees it
     ("unusable", sdk_module.GluesyncLicenseError("License file not found"), [None]),
     ("unusable", GluesyncSSLError("Security config not found"), [None]),
-    ("failure", GluesyncAuthenticationError("License not valid or expired"), [None]),
+    ("failure", GluesyncAuthenticationError("No authentication token received after connection"), [None]),
     ("failure", RuntimeError("something else"), [None]),
 ], ids=lambda value: type(value).__name__)
 def test_startup_loads_the_jobs_without_a_login_only_when_it_is_refused(
@@ -757,5 +759,20 @@ def test_files_missing_for_a_while_are_read_again_from_the_configured_paths(sdk,
         await login
         assert used[-1] == configured
         assert sdk.token == "token-1"
+
+    run_on_test_clock(scenario())
+
+
+def test_run_that_waits_in_vain_says_why_the_login_fails(sdk, hub):
+    async def scenario():
+        hub.unusable = sdk_module.GluesyncLicenseError("License file not found")
+        with pytest.raises(GluesyncConnectionError, match="after 25 seconds.*License file not found"):
+            await sdk.initialize(force_reconnect=True)
+        # The reason is that of the last attempt, not of the first
+        hub.unusable = None
+        hub.failure = GluesyncConnectionError("connection refused")
+        await asyncio.sleep(MINUTE)
+        with pytest.raises(GluesyncConnectionError, match="after 25 seconds.*connection refused"):
+            await sdk.initialize(force_reconnect=True)
 
     run_on_test_clock(scenario())

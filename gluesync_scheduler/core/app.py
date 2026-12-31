@@ -537,8 +537,10 @@ def _log_configuration(db_url: str):
     logger.info(f"SSL Enabled: {_ssl_enabled_flag()}")
     logger.info(f"CoreHub URL: {os.getenv('GLUESYNC_HOST', '')}")
     logger.info(f"Gluesync Module Tag: {os.getenv('GLUESYNC_MODULE_TAG', 'chronos')}")
-    logger.info(f"Gluesync License File: {resolve_gluesync_file('GLUESYNC_LICENSE_FILE', 'gs-license.dat')[0]}")
-    logger.info(f"Gluesync Security Config: {resolve_gluesync_file('GLUESYNC_SECURITY_CONFIG', 'security-config.json')[0]}")
+    logger.info("Gluesync License File: %s", resolve_gluesync_file('GLUESYNC_LICENSE_FILE', 'gs-license.dat')[0])
+    logger.info(
+        "Gluesync Security Config: %s", resolve_gluesync_file('GLUESYNC_SECURITY_CONFIG', 'security-config.json')[0]
+    )
 
 
 async def _cleanup_stale_webhooks():

@@ -121,8 +121,10 @@ class GluesyncSDKClient:
     _is_initialized = False
     # The one login in progress, or the last one. Kept here also because the loop holds only a weak reference.
     _login_task = None
-    # The first error of that login that is not about reaching CoreHub (a refused licence, a keystore), for its caller.
+    # The first error of that login that is not about reaching CoreHub (a missing licence, a keystore), for its caller.
     _login_refused = None
+    # Why the last attempt of that login failed, for the runs that wait for it in vain.
+    _last_login_error = None
     # The last disconnection of a client that the login replaced.
     _disconnect_task = None
     # When the connection was lost (event loop time), until there is a new one.
@@ -232,8 +234,9 @@ class GluesyncSDKClient:
 
         Without force_reconnect this returns when the login it started succeeds, and at once when
         there is nothing to start. It raises the first error that is not about reaching CoreHub (a
-        refused or missing licence, a keystore that cannot be read), so that the startup goes on
-        without CoreHub. The login goes on too.
+        missing licence, a keystore that cannot be read), so that the startup goes on without
+        CoreHub. The login goes on too. A licence that CoreHub refuses is not such an error: the
+        SDK reports it as a connection that failed.
 
         Args:
             force_reconnect: When True, replace a connection that looks healthy, because CoreHub
@@ -311,8 +314,10 @@ class GluesyncSDKClient:
                 self._start_login()
             remaining = deadline - loop.time()
             if remaining <= 0:
+                error = self._last_login_error
+                reason = f". Last attempt: {type(error).__name__}: {error}" if error else ""
                 raise GluesyncConnectionError(
-                    f"Not logged in to CoreHub after {RELOGIN_WAIT_SECONDS} seconds, still trying"
+                    f"Not logged in to CoreHub after {RELOGIN_WAIT_SECONDS} seconds, still trying{reason}"
                 )
             pause = min(RELOGIN_POLL_SECONDS, remaining)
             if self._is_logging_in:
@@ -334,6 +339,7 @@ class GluesyncSDKClient:
         disconnection = self._retire(self._take_client())
         loop = asyncio.get_running_loop()
         self._login_refused = loop.create_future()
+        self._last_login_error = None
         self._login_task = loop.create_task(self._login(disconnection, self._login_refused))
         return self._login_task
 
@@ -355,6 +361,7 @@ class GluesyncSDKClient:
                 await asyncio.shield(self._retire(self._take_client()))
                 if self._shut_down:
                     return
+                self._last_login_error = error
                 failures += 1
                 delay = self._retry_delay(failures)
                 # The stack trace of an unexpected error, once: the attempts go on for as long as it lasts
