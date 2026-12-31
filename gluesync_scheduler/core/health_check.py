@@ -29,7 +29,8 @@ A background ``asyncio`` task that calls CoreHub's
 JWT token.  When the token is rejected (401) or CoreHub is
 unreachable, the check automatically triggers a force-reconnect
 of the SDK client so that scheduled jobs don't fail with a stale
-token.  A force-reconnect that failed is tried again at the next check.
+token.  A login goes on in the background until it succeeds; the check
+starts one when Chronos is logged out and nothing is reconnecting.
 
 Configuration (environment variables):
 
@@ -184,9 +185,9 @@ class CoreHubHealthCheck:
         """Perform a single health check tick."""
         from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
 
-        # Nothing else retries a forced re-login that failed
-        if gluesync_sdk_client and gluesync_sdk_client.relogin_failed:
-            logger.warning("CoreHub health check: the last re-login failed, trying again")
+        # The safety net below the SDK's own reconnection and the login task: neither should stop
+        if gluesync_sdk_client and gluesync_sdk_client.needs_login:
+            logger.warning("CoreHub health check: not logged in and nothing is reconnecting, logging in again")
             await self._trigger_reconnect()
             return
 
@@ -213,7 +214,7 @@ class CoreHubHealthCheck:
             response = await client.get(url, headers=headers)
         except httpx.HTTPError as exc:
             logger.warning("CoreHub health check: unreachable (%s)", exc)
-            await self._trigger_reconnect()
+            await self._trigger_reconnect(token)
             return
 
         if response.status_code == 200:
@@ -225,7 +226,7 @@ class CoreHubHealthCheck:
                 "CoreHub health check failed: token rejected (%d)",
                 response.status_code,
             )
-            await self._trigger_reconnect()
+            await self._trigger_reconnect(token)
             return
 
         if response.status_code >= 500:
@@ -240,14 +241,17 @@ class CoreHubHealthCheck:
             "CoreHub health check: unexpected status %d", response.status_code
         )
 
-    async def _trigger_reconnect(self) -> None:
-        """Force the SDK client to disconnect and perform a fresh login."""
-        from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
+    async def _trigger_reconnect(self, failed_token: Optional[str] = None) -> None:
+        """Force a fresh login, unless another caller has replaced failed_token already."""
+        from gluesync_scheduler.core.gluesync_sdk_client import GluesyncConnectionError, gluesync_sdk_client
 
         try:
             logger.info("CoreHub health check: triggering SDK force-reconnect...")
-            await gluesync_sdk_client.initialize(force_reconnect=True)
+            await gluesync_sdk_client.initialize(force_reconnect=True, rejected_token=failed_token)
             logger.info("CoreHub health check: SDK force-reconnect completed")
+        except GluesyncConnectionError as exc:
+            # Expected while CoreHub is away: the login goes on in the background
+            logger.warning("CoreHub health check: %s", exc)
         except Exception:
             logger.exception("CoreHub health check: force-reconnect failed")
 

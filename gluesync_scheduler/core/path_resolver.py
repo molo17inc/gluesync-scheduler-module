@@ -21,8 +21,8 @@ def resolve_gluesync_file(env_var: str, filename: str) -> Tuple[str, bool]:
        - Windows: C:\\opt\\gluesync\\data\\{filename} (directory created if missing)
 
     Returns the resolved path and a boolean indicating whether the file exists.
-    The selected path is stored back into the environment variable for
-    consistency across the process.
+    The environment variable is left as it is: a file that is missing for a moment, while
+    somebody replaces it, is found again at the configured path by the next call.
     """
     candidate_paths = []
 
@@ -55,7 +55,6 @@ def resolve_gluesync_file(env_var: str, filename: str) -> Tuple[str, bool]:
     # Return first existing path
     for path in unique_candidates:
         if path.exists():
-            os.environ[env_var] = str(path)
             return str(path), True
 
     # Ensure legacy directory exists (create on Windows as requested)
@@ -66,5 +65,4 @@ def resolve_gluesync_file(env_var: str, filename: str) -> Tuple[str, bool]:
         pass
 
     fallback_path = unique_candidates[-1] if unique_candidates else (legacy_dir / filename)
-    os.environ[env_var] = str(fallback_path)
     return str(fallback_path), False

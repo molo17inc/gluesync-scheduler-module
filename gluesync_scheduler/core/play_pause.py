@@ -41,7 +41,7 @@ import uuid
 
 from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.core import run_context
-from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
+from gluesync_scheduler.core.gluesync_sdk_client import RELOGIN_WAIT_SECONDS, gluesync_sdk_client
 from gluesync_scheduler.core.url_utils import normalize_corehub_host
 from gluesync_scheduler.models.entity_validation import VALIDATION_MODE_FULL
 from gluesync_scheduler.models.redo import redo_pause_timeout_seconds, redo_poll_seconds
@@ -689,7 +689,8 @@ class CoreHubClient:
                 asyncio.create_task(gluesync_sdk_client.initialize())
                 logger.info("SDK reinitialization scheduled")
                 return None
-            loop.run_until_complete(gluesync_sdk_client.initialize())
+            # Bounded: the login retries for as long as CoreHub cannot be reached
+            loop.run_until_complete(asyncio.wait_for(gluesync_sdk_client.initialize(), RELOGIN_WAIT_SECONDS))
             logger.info("SDK reinitialization completed")
         except Exception:
             logger.exception("Failed to reinitialize SDK")
@@ -821,7 +822,7 @@ class CoreHubClient:
         )
         try:
             old_token = (ctx["headers"].get('Authorization') or '').replace('Bearer ', '')
-            self._reinitialize_sdk_client()
+            self._reinitialize_sdk_client(old_token)
             new_token, _from_sdk = self._get_current_token()
             if not new_token:
                 logger.error("Failed to retrieve a fresh token after SDK client reinitialization")
@@ -850,15 +851,16 @@ class CoreHubClient:
             return None
 
     @staticmethod
-    def _reinitialize_sdk_client():
-        """Reset the shared SDK client so the next call performs a fresh login handshake.
+    def _reinitialize_sdk_client(rejected_token=None):
+        """Log the shared SDK client in again, because CoreHub refused ``rejected_token``.
 
-        Uses ``force_reconnect=True`` so :meth:`initialize` disconnects and discards the old
-        client instead of reusing a stale token. The reconnect must run on the loop the SDK lives
-        on (the app's main loop): the new WebSocket and its ping task belong to whichever loop
-        runs it, and a throw-away loop (asyncio.run from a worker thread) closes as soon as the
-        call returns, so Core Hub saw Chronos disconnect right after the retried call (sandbox
-        finding sdk-relogin-on-throwaway-event-loop).
+        Uses ``force_reconnect=True`` so :meth:`initialize` replaces a client that looks connected
+        instead of reusing its stale token. When a login is in progress already it is waited for,
+        and when another call has renewed the token already that one is used. The login must run
+        on the loop the SDK lives on (the app's main loop): the new WebSocket and its ping task
+        belong to whichever loop runs it, and a throw-away loop (asyncio.run from a worker thread)
+        closes as soon as the call returns, so Core Hub saw Chronos disconnect right after the
+        retried call (sandbox finding sdk-relogin-on-throwaway-event-loop).
         """
         import asyncio
 
@@ -870,14 +872,14 @@ class CoreHubClient:
                 on_home = False
             if on_home:
                 # Called synchronously on the loop itself: blocking here would deadlock it.
-                home.create_task(gluesync_sdk_client.initialize(force_reconnect=True))
+                gluesync_sdk_client.request_login(rejected_token)
                 return
             asyncio.run_coroutine_threadsafe(
-                gluesync_sdk_client.initialize(force_reconnect=True), home,
+                gluesync_sdk_client.initialize(force_reconnect=True, rejected_token=rejected_token), home,
             ).result(timeout=30)
             return
         # No SDK loop running (CLI job runner, tests): a private loop is all there is.
-        asyncio.run(gluesync_sdk_client.initialize(force_reconnect=True))
+        asyncio.run(gluesync_sdk_client.initialize(force_reconnect=True, rejected_token=rejected_token))
 
     def _process_retry_response(self, retry_response, raw=False):
         """Convert a retry response into the standard result dict."""

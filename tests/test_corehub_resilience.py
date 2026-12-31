@@ -128,17 +128,17 @@ def test_relogin_from_a_worker_thread_runs_on_the_sdk_loop(monkeypatch):
     runner.start()
     seen = []
 
-    async def fake_initialize(self, force_reconnect=False):
-        seen.append((asyncio.get_running_loop(), force_reconnect))
+    async def fake_initialize(self, force_reconnect=False, rejected_token=None):
+        seen.append((asyncio.get_running_loop(), force_reconnect, rejected_token))
 
     # Patch the class, not the singleton: an instance attribute would outlive the test.
     monkeypatch.setattr(type(sdk), "_home_loop", loop, raising=False)
     monkeypatch.setattr(type(sdk), "initialize", fake_initialize)
     try:
-        worker = threading.Thread(target=CoreHubClient._reinitialize_sdk_client)
+        worker = threading.Thread(target=CoreHubClient._reinitialize_sdk_client, args=("refused",))
         worker.start()
         worker.join(5)
-        assert seen == [(loop, True)]
+        assert seen == [(loop, True, "refused")]
     finally:
         loop.call_soon_threadsafe(loop.stop)
         runner.join(5)

@@ -102,7 +102,7 @@ def _client(monkeypatch, responses, tokens=None):
 
     monkeypatch.setattr(client, "_get_current_token", _token)
     monkeypatch.setattr(client, "_get_current_corehub_url", lambda: "http://corehub.test")
-    monkeypatch.setattr(CoreHubClient, "_reinitialize_sdk_client", staticmethod(lambda: None))
+    monkeypatch.setattr(CoreHubClient, "_reinitialize_sdk_client", staticmethod(lambda _rejected: None))
     calls = []
 
     def fake_post(url, json=None, headers=None, params=None, verify=None, timeout=None):
@@ -201,7 +201,7 @@ def test_401_reauthenticates_once(monkeypatch):
     )
     refreshed = {"n": 0}
 
-    def _reinit():
+    def _reinit(_rejected):
         refreshed["n"] += 1
 
     monkeypatch.setattr(

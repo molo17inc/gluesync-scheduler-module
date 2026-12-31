@@ -25,15 +25,15 @@ import asyncio
 import logging
 import logging.handlers
 import os
-import ssl
+import random
 from typing import Optional
 
 from gluesync_sdk import (
     GluesyncClient,
-    GluesyncError,
     GluesyncConnectionError,
     GluesyncAuthenticationError,
-    GluesyncLicenseError
+    GluesyncError,
+    GluesyncLicenseError,
 )
 
 from .path_resolver import resolve_gluesync_file
@@ -63,6 +63,29 @@ logging.getLogger("websockets").setLevel(max(log_level, logging.INFO))
 # The INFO lines of the SDK's keystore loading are not free of secrets: only its warnings are kept.
 logging.getLogger("gluesync_sdk.utils").setLevel(max(log_level, logging.WARNING))
 logger = logging.getLogger(__name__)
+
+# How the SDK says that CoreHub cannot be reached or refuses the login: the message says it all
+EXPECTED_LOGIN_ERRORS = (
+    GluesyncError, GluesyncConnectionError, GluesyncAuthenticationError, GluesyncLicenseError, asyncio.TimeoutError,
+)
+# The wait between two login attempts doubles from the first value to the second. There is no last attempt.
+FIRST_RETRY_DELAY_SECONDS = 1
+# The longest wait is well below RELOGIN_WAIT_SECONDS: a run that comes due when CoreHub is back sees an attempt.
+MAX_RETRY_DELAY_SECONDS = 20
+# With UDP discovery the attempt itself takes long: CoreHub broadcasts its address every 6 seconds or more
+MAX_DISCOVERY_RETRY_DELAY_SECONDS = 10
+# The SDK bounds its own steps (the longest, UDP discovery, takes 15 seconds): this ends an attempt that hangs anyway
+ATTEMPT_TIMEOUT_SECONDS = 60
+# Longer than the 10 seconds after which websockets drops a connection whose close is not answered:
+# cut short before that, the disconnection would leave the socket open
+DISCONNECT_TIMEOUT_SECONDS = 15
+# How long a caller of a forced login waits for it. The login itself goes on.
+RELOGIN_WAIT_SECONDS = 25
+RELOGIN_POLL_SECONDS = 0.5
+# The SDK restores a lost connection with the settings and certificates its client was created with.
+# After this long a new client, which reads them again, takes over as soon as somebody needs the login.
+# By then the waits of the SDK can be longer than RELOGIN_WAIT_SECONDS too.
+SDK_RECONNECTION_PATIENCE_SECONDS = 30
 
 
 def _module_endpoint_headers():
@@ -96,9 +119,16 @@ class GluesyncSDKClient:
     _token = None
     _client = None
     _is_initialized = False
-    _initializing = False
-    # A forced re-login gave up: the old client is gone, so only a new login brings the link back.
-    _relogin_failed = False
+    # The one login in progress, or the last one. Kept here also because the loop holds only a weak reference.
+    _login_task = None
+    # The first error of that login that is not about reaching CoreHub (a missing licence, a keystore), for its caller.
+    _login_refused = None
+    # Why the last attempt of that login failed, for the runs that wait for it in vain.
+    _last_login_error = None
+    # The last disconnection of a client that the login replaced.
+    _disconnect_task = None
+    # When the connection was lost (event loop time), until there is a new one.
+    _lost_at = None
     # shutdown() ran: no login until allow_logins(), nothing would close its connection.
     _shut_down = False
     # The event loop the SDK lives on (the app's main loop): its WebSocket and ping task run there.
@@ -132,10 +162,39 @@ class GluesyncSDKClient:
         return self._is_initialized
 
     @property
-    def relogin_failed(self) -> bool:
-        """True when a forced re-login failed and nothing is logging in again."""
-        return self._relogin_failed and not self._is_initialized and not self._initializing
-        
+    def needs_login(self) -> bool:
+        """True when Chronos lost its login to CoreHub and nothing is bringing it back.
+
+        Also when the connection ended without a word from the SDK: the token is then still here,
+        and CoreHub can still accept it.
+        """
+        return (
+            self._login_task is not None
+            and not self._shut_down
+            and not (self._is_initialized and self._token and self._client and self._client.is_connected)
+            and not self._is_connecting
+        )
+
+    @property
+    def _is_logging_in(self) -> bool:
+        """True while the login task runs. One left on an event loop that stopped never ends."""
+        task = self._login_task
+        return task is not None and not task.done() and task.get_loop().is_running()
+
+    @property
+    def _is_connecting(self) -> bool:
+        """True while a login, or the SDK's own reconnection, is on its way to a connection."""
+        if self._is_logging_in:
+            return True
+        client = self._client
+        if client is None or client.is_connected or not getattr(client, '_reconnecting', False):
+            return False
+        now = asyncio.get_running_loop().time()
+        if self._lost_at is None:
+            # The SDK reconnects without having said so: its time counts from here
+            self._lost_at = now
+        return now - self._lost_at < SDK_RECONNECTION_PATIENCE_SECONDS
+
     @property
     def corehub_url(self) -> str:
         """Get the CoreHub URL after discovery"""
@@ -169,108 +228,269 @@ class GluesyncSDKClient:
         scheme = "https" if os.getenv('SSL_ENABLED', 'False').lower() in ('true', '1', 't') else "http"
         return f"{scheme}://{host}:{port}"
     
-    async def initialize(self, force_reconnect: bool = False):
-        """Initialize the Gluesync client with indefinite retries and exponential backoff
+    async def initialize(self, force_reconnect: bool = False, rejected_token: Optional[str] = None):
+        """Log in to CoreHub, unless Chronos is logged in or on its way to be.
 
-        The method will retry indefinitely with exponential backoff starting at 1 second,
-        doubling each time up to 30 seconds, then resetting back to 1 second.
+        There is one login at a time, whoever asks for it: a second one would open a second
+        connection next to the first, or start its waits again. It retries until it succeeds or
+        shutdown() is called, whatever makes an attempt fail.
+
+        Without force_reconnect this returns when the login it started succeeds, and at once when
+        there is nothing to start. It raises the first error that is not about reaching CoreHub (a
+        missing licence, a keystore that cannot be read), so that the startup goes on without
+        CoreHub. The login goes on too. A licence that CoreHub refuses is not such an error: the
+        SDK reports it as a connection that failed.
 
         Args:
-            force_reconnect: When True, disconnect and discard the existing client
-                so a fresh login handshake is performed. This is used by the 401
-                retry path in CoreHubClient to recover from stale/invalidated tokens.
+            force_reconnect: When True, replace a connection that looks healthy, because CoreHub
+                refused its token or does not answer. A login or an SDK reconnection already in
+                progress is waited for, not replaced.
+            rejected_token: The token CoreHub refused. When another caller has replaced it
+                already, the new login is kept.
+
+        Raises:
+            GluesyncConnectionError: A forced login has not succeeded within RELOGIN_WAIT_SECONDS.
+                It goes on in the background.
         """
         if self._shut_down:
             logger.info("Chronos is shutting down: not logging in to CoreHub")
             return
-        if not force_reconnect and (self._home_loop is None or self._home_loop.is_closed()):
-            self._home_loop = asyncio.get_running_loop()
-        if force_reconnect:
-            await self._discard_client()
-            # Another login may have started during that disconnect: two clients would stay connected.
-            while self._client is not None:
-                await self._discard_client()
-            if self._shut_down:
-                logger.info("Shut down during a forced re-login: not logging in again")
-                return
-        elif self._initializing:
-            logger.info("Gluesync SDK client is already initializing, skipping duplicate initialization call")
-            return
-
-        self._initializing = True
-        client = None
-        try:
-            if self._is_initialized and self._token:
-                logger.info("Gluesync SDK client already initialized with valid token")
-                return
-            elif self._is_initialized and not self._token:
-                logger.warning("SDK client marked as initialized but no token available - reinitializing")
-                self._is_initialized = False
-
-            # If client already exists and is active (connected or reconnecting), do not re-create it
-            if self._client and (self._client.is_connected or getattr(self._client, '_reconnecting', False)):
-                logger.info("SDK client already exists and is connected or reconnecting, skipping recreation")
-                if self._client.is_connected and not self._token:
-                    self._token = self._client.token
-                    if self._token:
-                        self._is_initialized = True
-                return
-
-            ssl_enabled = os.getenv('SSL_ENABLED', 'False').lower() in ('true', '1', 't')
-            ssl_skip_verify = os.getenv('SSL_SKIP_VERIFY', 'False').lower() in ('true', '1', 't')
-            logger.info(f"SSL is {'enabled' if ssl_enabled else 'disabled'}")
-
-            host, port = self._resolve_host_and_port(ssl_enabled)
-            license_file_path = self._resolve_license_file()
-            security_config = self._resolve_security_config(ssl_enabled)
-
-            client_args = self._build_client_args(
-                host, port, ssl_enabled, ssl_skip_verify,
-                license_file_path, security_config,
+        loop = asyncio.get_running_loop()
+        home = self._home_loop
+        if home is not None and home is not loop and home.is_running():
+            # The connection belongs to the loop that opens it, and so does the state here
+            await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(self.initialize(force_reconnect, rejected_token), home)
             )
+            return
+        if not force_reconnect and (home is None or home.is_closed()):
+            self._home_loop = loop
 
-            client = _with_module_endpoint_headers(GluesyncClient(**client_args))
-            self._client = client
-            self._setup_event_handlers()
+        if force_reconnect:
+            self.request_login(rejected_token)
+            await self._wait_for_relogin(rejected_token)
+            return
+        if self._is_connecting:
+            logger.info("Already logging in to CoreHub, not starting a second login")
+            return
+        if self._is_initialized and self._token:
+            logger.info("Gluesync SDK client already initialized with valid token")
+            return
+        if self._client and self._client.is_connected and self._client.token:
+            logger.info("SDK client is connected already, using its token")
+            self._logged_in(self._client.token)
+            return
+        # Not awaited itself: a caller that is cancelled must not cancel the login of the others
+        login = self._start_login()
+        refused = self._login_refused
+        await asyncio.wait({login, refused}, return_when=asyncio.FIRST_COMPLETED)
+        if refused.done():
+            raise refused.result()
 
-            protocol = 'https' if ssl_enabled else 'http'
-            await self._connect_with_retry(host, port, protocol)
+    def request_login(self, rejected_token: Optional[str] = None):
+        """Start a forced login without waiting for it, unless one is in progress or not needed any more.
 
-            await self._wait_for_token(client)
-        except Exception:
-            if client is None or self._client is client:
-                # Only a login that succeeds clears it (_on_connected).
-                self._relogin_failed = self._relogin_failed or force_reconnect
+        To be called on the event loop the SDK lives on.
+        """
+        if self._shut_down or self._is_connecting or self._has_other_token(rejected_token):
+            return
+        self._start_login()
+
+    def _has_other_token(self, rejected_token):
+        """True when there is a token that CoreHub is not known to refuse."""
+        return bool(
+            rejected_token is not None and self._is_initialized
+            and self._token and self._token != rejected_token
+        )
+
+    async def _wait_for_relogin(self, rejected_token):
+        """Wait until the login in progress brings a token, for RELOGIN_WAIT_SECONDS at most."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + RELOGIN_WAIT_SECONDS
+        while not self._shut_down:
+            if self._has_other_token(rejected_token):
+                return
+            if not self._is_connecting:
+                if self._is_initialized and self._token:
+                    return
+                # The reconnection waited for has ended without a connection
+                self._start_login()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise self._no_login_in_time()
+            pause = min(RELOGIN_POLL_SECONDS, remaining)
+            if self._is_logging_in:
+                await asyncio.wait({self._login_task}, timeout=pause)
+            else:
+                await asyncio.sleep(pause)
+
+    def _no_login_in_time(self):
+        """The error of a caller that waited for a login in vain, with the reason of the last attempt."""
+        error = self._last_login_error
+        reason = f". Last attempt: {type(error).__name__}: {error}" if error else ""
+        return GluesyncConnectionError(
+            f"Not logged in to CoreHub after {RELOGIN_WAIT_SECONDS} seconds, still trying{reason}"
+        )
+
+    def _start_login(self):
+        """Replace the current client, if any, with one that logs in. Returns the login task.
+
+        The state is cleared here, before anything is awaited: from this moment every other caller
+        finds a login in progress and no token.
+        """
+        if self._login_task is not None and not self._login_task.done():
+            # On a loop that stopped (see _is_logging_in): it must not go on if that loop runs again
+            if not self._login_task.get_loop().is_closed():
+                self._login_task.cancel()
+        # Started here, not in the login: a shutdown can cancel that before its first step
+        disconnection = self._retire(self._take_client())
+        loop = asyncio.get_running_loop()
+        self._login_refused = loop.create_future()
+        self._last_login_error = None
+        self._login_task = loop.create_task(self._login(disconnection, self._login_refused))
+        return self._login_task
+
+    async def _login(self, disconnection, refused):
+        """Wait until the replaced client is disconnected, then try to connect until it succeeds or Chronos stops.
+
+        Each attempt has a client of its own, so it uses the licence, the security config and the
+        certificates as they are now.
+        """
+        await asyncio.shield(disconnection)
+        failures = 0
+        last_unexpected = None
+        while not self._shut_down:
+            try:
+                await self._attempt_login(refused)
+                return
+            except Exception as error:
+                # Also when an attempt fails, the SDK can have started to reconnect on its own
+                await asyncio.shield(self._retire(self._take_client()))
+                if self._shut_down:
+                    return
+                self._last_login_error = error
+                failures += 1
+                delay = self._retry_delay(failures)
+                # The stack trace of an unexpected error, once: the attempts go on for as long as it lasts
+                unexpected = None if isinstance(error, EXPECTED_LOGIN_ERRORS) else repr(error)
+                show_trace = unexpected is not None and unexpected != last_unexpected
+                last_unexpected = unexpected
+                logger.warning(
+                    "Login attempt %d to CoreHub failed (%s: %s). Next one in %.1f seconds",
+                    failures, type(error).__name__, error, delay, exc_info=show_trace,
+                )
+            await asyncio.sleep(delay)
+
+    @staticmethod
+    def _retry_delay(failures):
+        """Seconds to wait after this many failed attempts."""
+        maximum = MAX_RETRY_DELAY_SECONDS if os.getenv('GLUESYNC_HOST') else MAX_DISCOVERY_RETRY_DELAY_SECONDS
+        longest = min(FIRST_RETRY_DELAY_SECONDS * 2 ** min(failures - 1, 10), maximum)
+        # Partly random: the modules of a CoreHub that comes back do not all call it at once
+        return longest * random.uniform(0.5, 1)
+
+    async def _attempt_login(self, refused):
+        """Create a client and connect it. Raises when it does not end with a live connection and a token.
+
+        An error that is not about reaching CoreHub is also the result of `refused`, the first time.
+        """
+        try:
+            client = self._create_client()
+        except Exception as error:
+            # Whatever its class: the SDK reports a keystore it cannot read as a connection error
+            self._refuse(refused, error)
             raise
-        finally:
-            # A login that a newer one replaced leaves the newer one's state alone.
-            if client is None or self._client is client:
-                self._initializing = False
+        try:
+            await self._connect(client)
+        except (GluesyncConnectionError, asyncio.TimeoutError):
+            raise
+        except Exception as error:
+            self._refuse(refused, error)
+            raise
 
-    async def _discard_client(self):
-        """Clear the login state and disconnect the existing client for good.
+    @staticmethod
+    def _refuse(refused, error):
+        if not refused.done():
+            refused.set_result(error)
 
-        The client is disconnected even when its connection is lost: the SDK is then retrying in
-        the background, and would open a second Core Hub connection next to the new client's.
+    async def _connect(self, client):
+        self._client = client
+        if client.host:
+            logger.info("Connecting to CoreHub at %s:%s...", client.host, client.port)
+        else:
+            logger.info("Starting UDP discovery to find CoreHub...")
+        token = await asyncio.wait_for(client.connect(), timeout=ATTEMPT_TIMEOUT_SECONDS)
+        if self._shut_down:
+            # shutdown() has disconnected this client already, when there was no connection to close yet
+            await self._disconnect_quietly(client)
+            return
+        if not client.host:
+            raise GluesyncConnectionError("UDP discovery did not find a CoreHub")
+        if not client.is_connected:
+            raise GluesyncConnectionError("The connection was lost right after the login")
+        token = token or client.token
+        if not token:
+            raise GluesyncAuthenticationError("No authentication token received after connection")
+        self._logged_in(token)
+        logger.info(
+            "Gluesync SDK client initialized successfully with token (CoreHub at %s)",
+            self._build_corehub_url(client.host, client.port),
+        )
+
+    def _logged_in(self, token):
+        """Store the token of a live connection."""
+        self._token = token
+        self._is_initialized = True
+        self._lost_at = None
+
+    def _create_client(self):
+        """Create an SDK client from the environment and the files as they are now."""
+        ssl_enabled = os.getenv('SSL_ENABLED', 'False').lower() in ('true', '1', 't')
+        ssl_skip_verify = os.getenv('SSL_SKIP_VERIFY', 'False').lower() in ('true', '1', 't')
+        host, port = self._resolve_host_and_port(ssl_enabled)
+        client = _with_module_endpoint_headers(GluesyncClient(**self._build_client_args(
+            host, port, ssl_enabled, ssl_skip_verify,
+            self._resolve_license_file(), self._resolve_security_config(ssl_enabled),
+        )))
+        client.on_connected = self._on_connected
+        client.on_disconnected = self._on_disconnected
+        client.on_error = self._on_error
+        return client
+
+    def _take_client(self):
+        """Clear the login state and return the client it belonged to, if any, to be disconnected.
+
+        It has to be disconnected even when its connection is lost: the SDK is then retrying in the
+        background, and would open a second CoreHub connection next to the new client's.
         """
         client, self._client = self._client, None
         self._token = None
         self._is_initialized = False
-        self._initializing = False
-        if client is None:
-            return
-        # What the old client still reports must not touch the state of the next one.
-        client.on_connected = None
-        client.on_disconnected = None
-        client.on_error = None
-        await self._disconnect_quietly(client)
+        self._lost_at = None
+        if client is not None:
+            # What the old client still reports must not touch the state of the next one.
+            client.on_connected = None
+            client.on_disconnected = None
+            client.on_error = None
+        return client
+
+    def _retire(self, client):
+        """Start to disconnect a client that the login replaces, if there is one. Returns the task.
+
+        To be awaited through a shield: a shutdown cancels the login, not this, or the connection
+        would stay open.
+        """
+        self._disconnect_task = asyncio.ensure_future(self._disconnect_quietly(client))
+        return self._disconnect_task
 
     @staticmethod
     async def _disconnect_quietly(client):
         """Disconnect a client nobody uses any more; an error is logged, not raised."""
+        if client is None:
+            return
         logger.info("Disconnecting the SDK client from CoreHub...")
         try:
-            await client.disconnect()
+            await asyncio.wait_for(client.disconnect(), timeout=DISCONNECT_TIMEOUT_SECONDS)
         except Exception:
             logger.exception("Error disconnecting the SDK client")
 
@@ -365,107 +585,6 @@ class GluesyncSDKClient:
         logger.info(f"Initializing GluesyncClient with args: {safe_args}")
         return client_args
 
-    def _setup_event_handlers(self):
-        """Attach connection event handlers to the SDK client."""
-        self._client.on_connected = self._on_connected
-        self._client.on_disconnected = self._on_disconnected
-        self._client.on_error = self._on_error
-
-    async def _connect_with_retry(self, host, port, protocol):
-        """Connect to CoreHub with indefinite retry and exponential backoff.
-
-        Stops when the client is discarded meanwhile (a forced re-login, a shutdown): whoever
-        discarded it takes care of the next login.
-        """
-        client = self._client
-        retry_count = 0
-        backoff_delay = 1
-        max_backoff = 30
-        cycle_count = 0
-
-        while self._client is client:
-            try:
-                await self._connect_once(client, host, port, protocol, retry_count, cycle_count)
-                break
-            except GluesyncConnectionError as e:
-                if self._client is not client:
-                    break
-                retry_count += 1
-                logger.warning(f"Connection attempt {retry_count} failed: {e}")
-                logger.info(f"Waiting {backoff_delay} seconds before next retry...")
-                await asyncio.sleep(backoff_delay)
-                backoff_delay = min(backoff_delay * 2, max_backoff)
-                if backoff_delay >= max_backoff:
-                    backoff_delay = 1
-                    cycle_count += 1
-                    logger.info(f"Completed backoff cycle {cycle_count}, resetting delay to 1 second")
-            except (GluesyncLicenseError, GluesyncAuthenticationError) as e:
-                logger.exception(f"{type(e).__name__}: {e}")
-                raise
-
-        if self._client is not client:
-            # Discarded during UDP discovery, the SDK had no connection to stop yet: it connected
-            # anyway. For a client that is not connected this does nothing.
-            await self._disconnect_quietly(client)
-
-    async def _connect_once(self, client, host, port, protocol, retry_count, cycle_count):
-        """Connect to the configured host, or to the one UDP discovery finds."""
-        if host and port:
-            await self._connect_direct(client, host, port, protocol, retry_count, cycle_count)
-        else:
-            await self._connect_discovery(client, retry_count, cycle_count)
-
-    async def _connect_direct(self, client, host, port, protocol, retry_count, cycle_count):
-        """Connect using a known host and port."""
-        if retry_count == 0:
-            logger.info(f"Connecting to CoreHub at {protocol}://{host}:{port}...")
-        else:
-            logger.info(f"Retry {retry_count} (cycle {cycle_count}) connecting to CoreHub at {protocol}://{host}:{port}...")
-        await client.connect()
-
-    async def _connect_discovery(self, client, retry_count, cycle_count):
-        """Connect using UDP discovery."""
-        if retry_count > 0:
-            logger.info(f"Retry {retry_count} (cycle {cycle_count}) for UDP discovery...")
-        else:
-            logger.info("Starting UDP discovery to find CoreHub...")
-        await client.connect()
-        if client.host:
-            logger.info("UDP discovery successful! Found CoreHub at %s:%s", client.host, client.port)
-            corehub_url = self._build_corehub_url(client.host, client.port)
-            logger.info("Updated CoreHub URL to %s", corehub_url)
-        else:
-            raise GluesyncConnectionError("UDP discovery did not find a CoreHub")
-
-    async def _wait_for_token(self, client):
-        """Wait for the SDK token to arrive after connection, with a timeout.
-
-        When a newer login replaced this one, its token is what the caller gets, and the shared
-        state is left to that login.
-        """
-        connection_timeout = 10
-        token_check_interval = 0.5
-        total_wait = 0
-
-        while total_wait < connection_timeout and not self._token and not self._shut_down:
-            await asyncio.sleep(token_check_interval)
-            total_wait += token_check_interval
-            logger.debug(f"Waiting for token... ({total_wait}s/{connection_timeout}s)")
-
-        if self._client is not client:
-            if not self._token and not self._shut_down:
-                raise GluesyncAuthenticationError(
-                    "This login was replaced by a newer one, which has no token yet"
-                )
-            logger.info("This login to CoreHub was replaced by a newer one or by a shutdown")
-        elif self._token:
-            self._is_initialized = True
-            logger.info("Gluesync SDK client initialized successfully with token")
-        else:
-            self._is_initialized = False
-            logger.error("SDK client connected but no token received within timeout")
-            raise GluesyncAuthenticationError("No authentication token received after connection")
-    
     def allow_logins(self):
         """Let initialize() log in again after a shutdown(); called by the application's startup."""
         self._shut_down = False
@@ -473,8 +592,22 @@ class GluesyncSDKClient:
     async def shutdown(self):
         """Disconnect the client for good; initialize() does nothing until allow_logins()."""
         self._shut_down = True
-        await self._discard_client()
+        if self._is_logging_in:
+            self._login_task.cancel()
+            # It ends at once; the bound is for an SDK that holds the cancellation back
+            await asyncio.wait({self._login_task}, timeout=1)
+        await self._disconnect_quietly(self._take_client())
+        if self._disconnect_task is not None and not self._disconnect_task.done():
+            # The client that the login was replacing. The caller bounds the whole shutdown.
+            await asyncio.wait({self._disconnect_task})
     
+    def _forget_token(self):
+        """Clear the token of a lost connection, and remember since when it is lost."""
+        self._token = None
+        self._is_initialized = False
+        if self._lost_at is None:
+            self._lost_at = asyncio.get_running_loop().time()
+
     async def _on_connected(self, token):
         """
         Handle the connected event.
@@ -483,9 +616,7 @@ class GluesyncSDKClient:
             token: The JWT token received from the server
         """
         if token:
-            self._token = token
-            self._relogin_failed = False
-            self._is_initialized = True  # Mark as initialized when connected
+            self._logged_in(token)
             logger.info(f"Connected to CoreHub successfully! Token received and stored.")
         else:
             logger.error("Connected to CoreHub but no token provided in callback")
@@ -503,8 +634,7 @@ class GluesyncSDKClient:
         
         # Clear authentication state
         old_token = self._token
-        self._token = None
-        self._is_initialized = False
+        self._forget_token()
         
         if old_token:
             logger.info("Previous authentication token invalidated")
@@ -522,8 +652,7 @@ class GluesyncSDKClient:
         logger.error(f"Error in connection: {error}")
         
         # Reset token and initialization state
-        self._token = None
-        self._is_initialized = False
+        self._forget_token()
         
         # Note: The SDK handles reconnection internally, so we don't need custom reconnection logic
         logger.info("Connection error occurred - SDK will handle reconnection automatically")
