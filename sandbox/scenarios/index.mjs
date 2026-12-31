@@ -7,6 +7,7 @@ import coreHubTasks from './core-hub-tasks.mjs';
 import dstFallbackCustomer from './dst-fallback-customer.mjs';
 import dstFallbackFreeze from './dst-fallback-freeze.mjs';
 import dstFallbackPatterns from './dst-fallback-patterns.mjs';
+import dstMissedOrder from './dst-missed-order.mjs';
 import dstNextRun from './dst-next-run.mjs';
 import dstSpringforward from './dst-springforward.mjs';
 import internalApi from './internal-api.mjs';
@@ -44,6 +45,7 @@ export const scenarios = [
   dstFallbackPatterns,
   dstSpringforward,
   dstNextRun,
+  dstMissedOrder,
   restartCatchup,
   stopDuringCatchup,
   upgradeFromGa,
