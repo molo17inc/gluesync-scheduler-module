@@ -61,6 +61,7 @@ class FakeHub:
 
     def __init__(self):
         self.failure = None  # what connect() raises, or None when CoreHub answers
+        self.unusable = None  # what the constructor of a client raises
         self.clients = []
         self.attempts = []  # when each connection was attempted
         self.tokens = 0
@@ -102,6 +103,8 @@ class FakeClient:
     """Behaves as the SDK's GluesyncClient: it restores a lost connection by itself until disconnect()."""
 
     def __init__(self, hub, host):
+        if hub.unusable is not None:
+            raise hub.unusable
         self.hub = hub
         self.host = host
         self.port = 1717
@@ -681,15 +684,21 @@ def test_call_without_a_loop_does_not_wait_for_ever(sdk, hub, hub_client, monkey
         loop.close()
 
 
-@pytest.mark.parametrize("failure, loaded_during_the_outage", [
-    (GluesyncConnectionError("connection refused"), []),
+class GluesyncSSLError(GluesyncConnectionError):
+    """As in the SDK, where the constructor of the client raises it for a keystore."""
+
+
+@pytest.mark.parametrize("where, failure, loaded_during_the_outage", [
+    ("failure", GluesyncConnectionError("connection refused"), []),
+    ("failure", asyncio.TimeoutError(), []),
     # The runs of the jobs then fail where somebody sees it
-    (sdk_module.GluesyncLicenseError("License file not found"), [None]),
-    (GluesyncAuthenticationError("License not valid or expired"), [None]),
-    (RuntimeError("keystore not readable"), [None]),
+    ("unusable", sdk_module.GluesyncLicenseError("License file not found"), [None]),
+    ("unusable", GluesyncSSLError("Security config not found"), [None]),
+    ("failure", GluesyncAuthenticationError("License not valid or expired"), [None]),
+    ("failure", RuntimeError("something else"), [None]),
 ], ids=lambda value: type(value).__name__)
 def test_startup_loads_the_jobs_without_a_login_only_when_it_is_refused(
-    sdk, hub, monkeypatch, failure, loaded_during_the_outage
+    sdk, hub, monkeypatch, where, failure, loaded_during_the_outage
 ):
     loaded = []
     monkeypatch.setattr(app_module, "gluesync_sdk_client", sdk)
@@ -700,15 +709,53 @@ def test_startup_loads_the_jobs_without_a_login_only_when_it_is_refused(
     monkeypatch.setattr(app_module, "_reregister_platform_webhooks", AsyncMock())
 
     async def scenario():
-        hub.failure = failure
+        setattr(hub, where, failure)
         link = asyncio.ensure_future(app_module._corehub_link())
         await asyncio.sleep(HOUR)
         assert loaded == loaded_during_the_outage
-        hub.failure = None
+        setattr(hub, where, None)
         await asyncio.sleep(MINUTE)
         await link
         # The login went on in either case, and the jobs are loaded once
         assert sdk.token == "token-1"
         assert len(loaded) == 1
+
+    run_on_test_clock(scenario())
+
+
+@pytest.mark.parametrize("missing_at_startup", [False, True])
+def test_files_missing_for_a_while_are_read_again_from_the_configured_paths(sdk, hub, monkeypatch, tmp_path, missing_at_startup):
+    files = {"license_file_path": tmp_path / "custom.dat", "security_config": tmp_path / "custom.json"}
+    monkeypatch.setenv("SSL_ENABLED", "true")
+    monkeypatch.setenv("GLUESYNC_LICENSE_FILE", str(files["license_file_path"]))
+    monkeypatch.setenv("GLUESYNC_SECURITY_CONFIG", str(files["security_config"]))
+    used = []
+
+    def create(**args):
+        used.append({name: args.get(name) for name in files})
+        return FakeClient(hub, args["host"])
+
+    monkeypatch.setattr(sdk_module, "GluesyncClient", create)
+    configured = {name: str(path) for name, path in files.items()}
+
+    async def scenario():
+        hub.failure = GluesyncAuthenticationError("License not valid or expired")
+        if not missing_at_startup:
+            for path in files.values():
+                path.write_text("{}")
+        login = asyncio.ensure_future(_forced_login(sdk))
+        await asyncio.sleep(MINUTE)
+        assert (used[-1] == configured) is not missing_at_startup
+        for path in files.values():
+            path.unlink(missing_ok=True)
+        await asyncio.sleep(MINUTE)
+        assert used[-1] != configured
+        for path in files.values():
+            path.write_text("{}")
+        hub.failure = None
+        await asyncio.sleep(MINUTE)
+        await login
+        assert used[-1] == configured
+        assert sdk.token == "token-1"
 
     run_on_test_clock(scenario())

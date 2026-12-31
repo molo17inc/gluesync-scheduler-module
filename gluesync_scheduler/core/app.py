@@ -59,10 +59,6 @@ from gluesync_scheduler.models.models import ScheduledJob
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker, Session
 
-# Ensure Gluesync file paths resolve to supported locations
-resolve_gluesync_file('GLUESYNC_LICENSE_FILE', 'gs-license.dat')
-resolve_gluesync_file('GLUESYNC_SECURITY_CONFIG', 'security-config.json')
-
 # Configure logging with rotation
 logging.basicConfig(
     level=getattr(logging, os.getenv('LOG_LEVEL', 'INFO'), logging.INFO),
@@ -541,8 +537,8 @@ def _log_configuration(db_url: str):
     logger.info(f"SSL Enabled: {_ssl_enabled_flag()}")
     logger.info(f"CoreHub URL: {os.getenv('GLUESYNC_HOST', '')}")
     logger.info(f"Gluesync Module Tag: {os.getenv('GLUESYNC_MODULE_TAG', 'chronos')}")
-    logger.info(f"Gluesync License File: {os.getenv('GLUESYNC_LICENSE_FILE', '/opt/gluesync/shared/gs-license.dat')}")
-    logger.info(f"Gluesync Security Config: {os.getenv('GLUESYNC_SECURITY_CONFIG', '/opt/gluesync/shared/security-config.json')}")
+    logger.info(f"Gluesync License File: {resolve_gluesync_file('GLUESYNC_LICENSE_FILE', 'gs-license.dat')[0]}")
+    logger.info(f"Gluesync Security Config: {resolve_gluesync_file('GLUESYNC_SECURITY_CONFIG', 'security-config.json')[0]}")
 
 
 async def _cleanup_stale_webhooks():

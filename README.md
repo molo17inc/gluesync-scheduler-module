@@ -1009,9 +1009,9 @@ still valid and CoreHub will recover on its own.
 
 Chronos has one connection to CoreHub and one login at a time. Until
 an attempt succeeds, Chronos tries again after a wait that grows to 20
-seconds (10 with UDP discovery), partly random, whatever made the attempt fail: CoreHub not
-reachable, a licence that is expired or missing, a keystore that
-cannot be read. Each attempt reads the licence, the security config
+seconds (10 with UDP discovery), partly random, whatever made the
+attempt fail: CoreHub not reachable, a licence that is expired or
+missing, a keystore that cannot be read. Each attempt reads the licence, the security config
 and the certificates again. Job runs and health checks that need a
 login while one is in progress wait for it (25 seconds at most)
 instead of starting another one, and a run that was refused with a
@@ -1027,8 +1027,8 @@ another reason, such as a missing licence or a keystore that cannot be
 read, the jobs are loaded without it: their runs fail, and say so, until
 the login succeeds.
 
-The health check starts after the first login (which runs in the
-background of the FastAPI startup) and stops cleanly during shutdown.
+The health check starts when the jobs are loaded, in the background of
+the FastAPI startup, and stops cleanly during shutdown.
 While a login or a reconnection is in progress it skips the tick. If
 Chronos is not logged in and nothing is reconnecting, it logs in
 again.

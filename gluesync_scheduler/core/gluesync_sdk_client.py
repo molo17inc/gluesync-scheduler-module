@@ -121,7 +121,7 @@ class GluesyncSDKClient:
     _is_initialized = False
     # The one login in progress, or the last one. Kept here also because the loop holds only a weak reference.
     _login_task = None
-    # The first error of that login that is not about the connection (a refused licence, a keystore), for its caller.
+    # The first error of that login that is not about reaching CoreHub (a refused licence, a keystore), for its caller.
     _login_refused = None
     # The last disconnection of a client that the login replaced.
     _disconnect_task = None
@@ -231,7 +231,7 @@ class GluesyncSDKClient:
         shutdown() is called, whatever makes an attempt fail.
 
         Without force_reconnect this returns when the login it started succeeds, and at once when
-        there is nothing to start. It raises the first error that is not about the connection (a
+        there is nothing to start. It raises the first error that is not about reaching CoreHub (a
         refused or missing licence, a keystore that cannot be read), so that the startup goes on
         without CoreHub. The login goes on too.
 
@@ -348,20 +348,15 @@ class GluesyncSDKClient:
         last_unexpected = None
         while not self._shut_down:
             try:
-                await self._attempt_login()
+                await self._attempt_login(refused)
                 return
             except Exception as error:
                 # Also when an attempt fails, the SDK can have started to reconnect on its own
                 await asyncio.shield(self._retire(self._take_client()))
                 if self._shut_down:
                     return
-                if not isinstance(error, (GluesyncConnectionError, asyncio.TimeoutError)) and not refused.done():
-                    refused.set_result(error)
                 failures += 1
-                maximum = MAX_RETRY_DELAY_SECONDS if os.getenv('GLUESYNC_HOST') else MAX_DISCOVERY_RETRY_DELAY_SECONDS
-                longest = min(FIRST_RETRY_DELAY_SECONDS * 2 ** min(failures - 1, 10), maximum)
-                # Partly random: the modules of a CoreHub that comes back do not all call it at once
-                delay = longest * random.uniform(0.5, 1)
+                delay = self._retry_delay(failures)
                 # The stack trace of an unexpected error, once: the attempts go on for as long as it lasts
                 unexpected = None if isinstance(error, EXPECTED_LOGIN_ERRORS) else repr(error)
                 show_trace = unexpected is not None and unexpected != last_unexpected
@@ -372,9 +367,39 @@ class GluesyncSDKClient:
                 )
             await asyncio.sleep(delay)
 
-    async def _attempt_login(self):
-        """Create a client and connect it. Raises when it does not end with a live connection and a token."""
-        client = self._create_client()
+    @staticmethod
+    def _retry_delay(failures):
+        """Seconds to wait after this many failed attempts."""
+        maximum = MAX_RETRY_DELAY_SECONDS if os.getenv('GLUESYNC_HOST') else MAX_DISCOVERY_RETRY_DELAY_SECONDS
+        longest = min(FIRST_RETRY_DELAY_SECONDS * 2 ** min(failures - 1, 10), maximum)
+        # Partly random: the modules of a CoreHub that comes back do not all call it at once
+        return longest * random.uniform(0.5, 1)
+
+    async def _attempt_login(self, refused):
+        """Create a client and connect it. Raises when it does not end with a live connection and a token.
+
+        An error that is not about reaching CoreHub is also the result of `refused`, the first time.
+        """
+        try:
+            client = self._create_client()
+        except Exception as error:
+            # Whatever its class: the SDK reports a keystore it cannot read as a connection error
+            self._refuse(refused, error)
+            raise
+        try:
+            await self._connect(client)
+        except (GluesyncConnectionError, asyncio.TimeoutError):
+            raise
+        except Exception as error:
+            self._refuse(refused, error)
+            raise
+
+    @staticmethod
+    def _refuse(refused, error):
+        if not refused.done():
+            refused.set_result(error)
+
+    async def _connect(self, client):
         self._client = client
         if client.host:
             logger.info("Connecting to CoreHub at %s:%s...", client.host, client.port)
