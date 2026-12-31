@@ -189,8 +189,11 @@ class GluesyncSDKClient:
         client = self._client
         if client is None or client.is_connected or not getattr(client, '_reconnecting', False):
             return False
-        lost_for = 0 if self._lost_at is None else asyncio.get_running_loop().time() - self._lost_at
-        return lost_for < SDK_RECONNECTION_PATIENCE_SECONDS
+        now = asyncio.get_running_loop().time()
+        if self._lost_at is None:
+            # The SDK reconnects without having said so: its time counts from here
+            self._lost_at = now
+        return now - self._lost_at < SDK_RECONNECTION_PATIENCE_SECONDS
 
     @property
     def corehub_url(self) -> str:

@@ -776,3 +776,35 @@ def test_run_that_waits_in_vain_says_why_the_login_fails(sdk, hub):
             await sdk.initialize(force_reconnect=True)
 
     run_on_test_clock(scenario())
+
+
+def test_an_sdk_reconnection_nobody_was_told_about_has_the_same_limit(sdk, hub):
+    async def scenario():
+        await sdk.initialize()
+        silent = sdk.client
+        silent.is_connected = False
+        silent._reconnecting = True  # no callback came
+        assert not sdk.needs_login
+        await asyncio.sleep(sdk_module.SDK_RECONNECTION_PATIENCE_SECONDS + 1)
+        assert sdk.needs_login
+        await CoreHubHealthCheck()._check_once()
+        assert sdk.client is not silent
+        assert sdk.token == "token-2"
+        assert hub.connected == [sdk.client]
+
+    run_on_test_clock(scenario())
+
+
+def test_health_check_that_waits_in_vain_logs_a_warning_without_a_stack_trace(sdk, hub, caplog):
+    async def scenario():
+        await sdk.initialize()
+        hub.failure = GluesyncConnectionError("connection refused")
+        await CoreHubHealthCheck()._trigger_reconnect(sdk.token)
+
+    with caplog.at_level(logging.INFO):
+        run_on_test_clock(scenario())
+    [record] = [record for record in caplog.records if "health check: Not logged in" in record.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert "connection refused" in record.getMessage()
+    assert "force-reconnect failed" not in caplog.text
