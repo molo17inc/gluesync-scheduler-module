@@ -314,16 +314,20 @@ class GluesyncSDKClient:
                 self._start_login()
             remaining = deadline - loop.time()
             if remaining <= 0:
-                error = self._last_login_error
-                reason = f". Last attempt: {type(error).__name__}: {error}" if error else ""
-                raise GluesyncConnectionError(
-                    f"Not logged in to CoreHub after {RELOGIN_WAIT_SECONDS} seconds, still trying{reason}"
-                )
+                raise self._no_login_in_time()
             pause = min(RELOGIN_POLL_SECONDS, remaining)
             if self._is_logging_in:
                 await asyncio.wait({self._login_task}, timeout=pause)
             else:
                 await asyncio.sleep(pause)
+
+    def _no_login_in_time(self):
+        """The error of a caller that waited for a login in vain, with the reason of the last attempt."""
+        error = self._last_login_error
+        reason = f". Last attempt: {type(error).__name__}: {error}" if error else ""
+        return GluesyncConnectionError(
+            f"Not logged in to CoreHub after {RELOGIN_WAIT_SECONDS} seconds, still trying{reason}"
+        )
 
     def _start_login(self):
         """Replace the current client, if any, with one that logs in. Returns the login task.
