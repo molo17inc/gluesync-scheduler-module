@@ -324,7 +324,8 @@ def test_new_client_takes_over_from_an_sdk_reconnection_that_lasts(sdk, hub):
 
 @pytest.mark.parametrize("host", ["http://core-hub.test:1717", ""], ids=["host", "discovery"])
 @pytest.mark.parametrize("started", ["connected", "CoreHub down"])
-@pytest.mark.parametrize("back_after", range(1, 100, 4))
+# The last three are in the longest waits of a login that discovers CoreHub: a limit of 20 seconds fails there
+@pytest.mark.parametrize("back_after", [*range(1, 100, 4), 116, 151, 186])
 def test_run_that_comes_due_when_corehub_is_back_gets_a_token(sdk, hub, monkeypatch, host, started, back_after):
     """However long the wait is that the login, or the SDK, has just begun."""
     monkeypatch.setattr(sdk_module.random, "uniform", lambda _low, high: high)
