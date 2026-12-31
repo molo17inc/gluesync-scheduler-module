@@ -132,12 +132,14 @@ class FakeClient:
     async def _lost(self):
         if self.on_disconnected:
             await self.on_disconnected("connection lost")
+        delay = 1
         while self._reconnecting:
             self.hub.count_active()
             try:
                 self.token = await self.hub.handshake()
             except Exception:
-                await asyncio.sleep(30)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)  # the longest waits that an SDK version has
                 continue
             self.is_connected = True
             self._reconnecting = False
@@ -216,8 +218,8 @@ def test_one_client_and_one_retry_loop_during_a_long_outage_with_a_schedule(sdk,
         await asyncio.sleep(OUTAGE)
 
         assert hub.most_active == 1
-        # Waits of 15 to 30 seconds once they have grown: runs and checks add no attempt of their own
-        assert OUTAGE / 31 < len(hub.attempts) < OUTAGE / 15 + 20
+        # Waits of 10 to 20 seconds once they have grown, 15 on average: runs and checks add no attempt
+        assert OUTAGE / 21 < len(hub.attempts) < OUTAGE / 13 + 20
         gaps = [after - before for before, after in zip(hub.attempts, hub.attempts[1:])]
         assert max(gaps) < 35
 
@@ -304,6 +306,31 @@ def test_new_client_takes_over_from_an_sdk_reconnection_that_lasts(sdk, hub):
         hub.failure = None
         await asyncio.sleep(31)
         assert sdk.token
+
+    run_on_test_clock(scenario())
+    assert hub.most_active == 1
+
+
+@pytest.mark.parametrize("started", ["connected", "CoreHub down"])
+@pytest.mark.parametrize("back_after", range(1, 100, 4))
+def test_run_that_comes_due_when_corehub_is_back_gets_a_token(sdk, hub, monkeypatch, started, back_after):
+    """However long the wait is that the login, or the SDK, has just begun."""
+    monkeypatch.setattr(sdk_module.random, "uniform", lambda _low, high: high)
+
+    async def scenario():
+        if started == "CoreHub down":
+            hub.failure = GluesyncConnectionError("connection refused")
+            startup = asyncio.ensure_future(sdk.initialize())
+        else:
+            await sdk.initialize()
+            startup = asyncio.sleep(0)
+        hub.failure = GluesyncConnectionError("connection refused")
+        hub.lose_connections()
+        await asyncio.sleep(back_after)
+        hub.failure = None
+        await sdk.initialize(force_reconnect=True, rejected_token="")
+        assert sdk.token
+        await startup
 
     run_on_test_clock(scenario())
     assert hub.most_active == 1
@@ -431,8 +458,9 @@ def test_login_left_on_a_stopped_loop_does_not_block_the_next(sdk, hub):
 def test_failed_attempts_are_logged_with_their_reason(sdk, hub, caplog):
     async def scenario():
         hub.failure = GluesyncAuthenticationError("License not valid or expired")
-        asyncio.ensure_future(sdk.initialize())
+        login = asyncio.ensure_future(sdk.initialize())
         await asyncio.sleep(1)
+        login.cancel()
 
     with caplog.at_level("INFO"):
         run_on_test_clock(scenario())

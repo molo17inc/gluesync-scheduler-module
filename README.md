@@ -289,7 +289,7 @@ To run the Gluesync Chronos module (aka Chronos) locally and test the API with P
    FIRE_ONCE=False
    ```
 
-   **Note**: Set `FIRE_ONCE=True` to have jobs automatically disabled after their first execution. The scheduler will retry connecting to CoreHub indefinitely until successful, with waits that grow to 30 seconds and are partly random.
+   **Note**: Set `FIRE_ONCE=True` to have jobs automatically disabled after their first execution. The scheduler will retry connecting to CoreHub indefinitely until successful, with waits that grow to 20 seconds and are partly random.
 
 ### Running the Application
 
@@ -965,7 +965,7 @@ During the `/ext-module` handshake Chronos also advertises its REST API
 uses these values for direct module calls and `{{chronos_address}}` webhook
 resolution.
 
-**Connection Behavior**: Whether using `GLUESYNC_HOST` for direct connection or UDP discovery, the scheduler will retry connecting to CoreHub indefinitely until successful, with waits that grow to 30 seconds and are partly random. This ensures reliable operation in containerized environments where services may start in different orders.
+**Connection Behavior**: Whether using `GLUESYNC_HOST` for direct connection or UDP discovery, the scheduler will retry connecting to CoreHub indefinitely until successful, with waits that grow to 20 seconds and are partly random. This ensures reliable operation in containerized environments where services may start in different orders.
 
 ### Pause before redo
 
@@ -1008,7 +1008,7 @@ issue and does **not** trigger a login — the token is likely
 still valid and CoreHub will recover on its own.
 
 Chronos has one connection to CoreHub and one login at a time. Until
-an attempt succeeds, Chronos tries again after a wait that grows to 30
+an attempt succeeds, Chronos tries again after a wait that grows to 20
 seconds, partly random, whatever made the attempt fail: CoreHub not
 reachable, a licence that is expired or missing, a keystore that
 cannot be read. Each attempt reads the licence, the security config
@@ -1018,7 +1018,7 @@ instead of starting another one, and a run that was refused with a
 token that has been replaced since uses the new token.
 
 A connection that is lost is restored by the SDK. If that takes more
-than 5 minutes, the SDK client is replaced with a new one by the next
+than 30 seconds, the SDK client is replaced with a new one by the next
 health check, or by the next job run that CoreHub answers with a 401.
 
 The jobs are loaded after the first login, whatever holds it back: a

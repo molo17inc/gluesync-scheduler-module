@@ -29,7 +29,8 @@ A background ``asyncio`` task that calls CoreHub's
 JWT token.  When the token is rejected (401) or CoreHub is
 unreachable, the check automatically triggers a force-reconnect
 of the SDK client so that scheduled jobs don't fail with a stale
-token.  A force-reconnect that failed is tried again at the next check.
+token.  A login goes on in the background until it succeeds; the check
+starts one when Chronos is logged out and nothing is reconnecting.
 
 Configuration (environment variables):
 

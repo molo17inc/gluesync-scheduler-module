@@ -70,7 +70,8 @@ EXPECTED_LOGIN_ERRORS = (
 )
 # The wait between two login attempts doubles from the first value to the second. There is no last attempt.
 FIRST_RETRY_DELAY_SECONDS = 1
-MAX_RETRY_DELAY_SECONDS = 30
+# The longest wait is well below RELOGIN_WAIT_SECONDS: a run that comes due when CoreHub is back sees an attempt.
+MAX_RETRY_DELAY_SECONDS = 20
 # The SDK bounds its own steps (the longest, UDP discovery, takes 15 seconds): this ends an attempt that hangs anyway
 ATTEMPT_TIMEOUT_SECONDS = 60
 # Longer than the 10 seconds after which websockets drops a connection whose close is not answered:
@@ -80,8 +81,9 @@ DISCONNECT_TIMEOUT_SECONDS = 15
 RELOGIN_WAIT_SECONDS = 25
 RELOGIN_POLL_SECONDS = 0.5
 # The SDK restores a lost connection with the settings and certificates its client was created with.
-# After this long a new client, which reads them again, takes over.
-SDK_RECONNECTION_PATIENCE_SECONDS = 300
+# After this long a new client, which reads them again, takes over as soon as somebody needs the login.
+# By then the waits of the SDK can be longer than RELOGIN_WAIT_SECONDS too.
+SDK_RECONNECTION_PATIENCE_SECONDS = 30
 
 
 def _module_endpoint_headers():
