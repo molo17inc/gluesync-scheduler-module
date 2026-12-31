@@ -386,9 +386,12 @@ async def test_shutdown_while_a_forced_login_disconnects(clean_sdk_and_client, c
     with patch('gluesync_scheduler.core.gluesync_sdk_client.GluesyncClient') as new_client:
         login = asyncio.create_task(sdk.initialize(force_reconnect=True))
         await disconnecting.wait()
-        await sdk.shutdown()
+        shutdown = asyncio.create_task(sdk.shutdown())
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not shutdown.done()  # the old connection is still being closed
         disconnected.set()
-        await asyncio.wait_for(login, 5)
+        await asyncio.wait_for(asyncio.gather(login, shutdown), 5)
 
     new_client.assert_not_called()
     assert sdk.token is None

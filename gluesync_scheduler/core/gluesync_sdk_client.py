@@ -32,6 +32,8 @@ from gluesync_sdk import (
     GluesyncClient,
     GluesyncConnectionError,
     GluesyncAuthenticationError,
+    GluesyncError,
+    GluesyncLicenseError,
 )
 
 from .path_resolver import resolve_gluesync_file
@@ -62,6 +64,10 @@ logging.getLogger("websockets").setLevel(max(log_level, logging.INFO))
 logging.getLogger("gluesync_sdk.utils").setLevel(max(log_level, logging.WARNING))
 logger = logging.getLogger(__name__)
 
+# How the SDK says that CoreHub cannot be reached or refuses the login: the message says it all
+EXPECTED_LOGIN_ERRORS = (
+    GluesyncError, GluesyncConnectionError, GluesyncAuthenticationError, GluesyncLicenseError, asyncio.TimeoutError,
+)
 # The wait between two login attempts doubles from the first value to the second. There is no last attempt.
 FIRST_RETRY_DELAY_SECONDS = 1
 MAX_RETRY_DELAY_SECONDS = 30
@@ -147,11 +153,15 @@ class GluesyncSDKClient:
 
     @property
     def needs_login(self) -> bool:
-        """True when Chronos lost its login to CoreHub and nothing is bringing it back."""
+        """True when Chronos lost its login to CoreHub and nothing is bringing it back.
+
+        Also when the connection ended without a word from the SDK: the token is then still here,
+        and CoreHub can still accept it.
+        """
         return (
             self._login_task is not None
             and not self._shut_down
-            and not (self._is_initialized and self._token)
+            and not (self._is_initialized and self._token and self._client and self._client.is_connected)
             and not self._is_connecting
         )
 
@@ -318,6 +328,7 @@ class GluesyncSDKClient:
         """
         await self._retire(replaced)
         failures = 0
+        last_unexpected = None
         while not self._shut_down:
             try:
                 await self._attempt_login()
@@ -331,9 +342,13 @@ class GluesyncSDKClient:
                 longest = min(FIRST_RETRY_DELAY_SECONDS * 2 ** min(failures - 1, 10), MAX_RETRY_DELAY_SECONDS)
                 # Partly random: the modules of a CoreHub that comes back do not all call it at once
                 delay = longest * random.uniform(0.5, 1)
+                # The stack trace of an unexpected error, once: the attempts go on for as long as it lasts
+                unexpected = None if isinstance(error, EXPECTED_LOGIN_ERRORS) else repr(error)
+                show_trace = unexpected is not None and unexpected != last_unexpected
+                last_unexpected = unexpected
                 logger.warning(
                     "Login attempt %d to CoreHub failed (%s: %s). Next one in %.1f seconds",
-                    failures, type(error).__name__, error, delay,
+                    failures, type(error).__name__, error, delay, exc_info=show_trace,
                 )
             await asyncio.sleep(delay)
 
@@ -347,7 +362,9 @@ class GluesyncSDKClient:
             logger.info("Starting UDP discovery to find CoreHub...")
         token = await asyncio.wait_for(client.connect(), timeout=ATTEMPT_TIMEOUT_SECONDS)
         if self._shut_down:
-            raise GluesyncConnectionError("Chronos is shutting down")
+            # shutdown() has disconnected this client already, when there was no connection to close yet
+            await self._disconnect_quietly(client)
+            return
         if not client.host:
             raise GluesyncConnectionError("UDP discovery did not find a CoreHub")
         if not client.is_connected:
@@ -522,6 +539,9 @@ class GluesyncSDKClient:
         client = self._take_client()
         if client is not None:
             await self._disconnect_quietly(client)
+        if self._disconnect_task is not None and not self._disconnect_task.done():
+            # The client that the login was replacing. The caller bounds the whole shutdown.
+            await asyncio.wait({self._disconnect_task})
     
     def _forget_token(self):
         """Clear the token of a lost connection, and remember since when it is lost."""

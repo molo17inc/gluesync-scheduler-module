@@ -1018,8 +1018,12 @@ instead of starting another one, and a run that was refused with a
 token that has been replaced since uses the new token.
 
 A connection that is lost is restored by the SDK. If that takes more
-than 5 minutes, the next job run or health check replaces the SDK
-client with a new one.
+than 5 minutes, the SDK client is replaced with a new one by the next
+health check, or by the next job run that CoreHub answers with a 401.
+
+The jobs are loaded after the first login, whatever holds it back: a
+licence that is refused or missing as much as a CoreHub that is down.
+Until then no scheduled job runs.
 
 The health check starts after the first login (which runs in the
 background of the FastAPI startup) and stops cleanly during shutdown.
