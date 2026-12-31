@@ -1009,7 +1009,7 @@ still valid and CoreHub will recover on its own.
 
 Chronos has one connection to CoreHub and one login at a time. Until
 an attempt succeeds, Chronos tries again after a wait that grows to 20
-seconds, partly random, whatever made the attempt fail: CoreHub not
+seconds (10 with UDP discovery), partly random, whatever made the attempt fail: CoreHub not
 reachable, a licence that is expired or missing, a keystore that
 cannot be read. Each attempt reads the licence, the security config
 and the certificates again. Job runs and health checks that need a
@@ -1021,9 +1021,11 @@ A connection that is lost is restored by the SDK. If that takes more
 than 30 seconds, the SDK client is replaced with a new one by the next
 health check, or by the next job run that CoreHub answers with a 401.
 
-The jobs are loaded after the first login, whatever holds it back: a
-licence that is refused or missing as much as a CoreHub that is down.
-Until then no scheduled job runs.
+At startup the jobs are loaded after the first login, so none runs on
+schedule while CoreHub cannot be reached. When the login fails for
+another reason, such as a missing licence or a keystore that cannot be
+read, the jobs are loaded without it: their runs fail, and say so, until
+the login succeeds.
 
 The health check starts after the first login (which runs in the
 background of the FastAPI startup) and stops cleanly during shutdown.

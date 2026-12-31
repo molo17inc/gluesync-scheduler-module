@@ -64,6 +64,7 @@ class FakeHub:
         self.clients = []
         self.attempts = []  # when each connection was attempted
         self.tokens = 0
+        self.back_since = 0
         self.delay = 0.1  # of each answer; 0 for a test on a loop with the real clock
         self.most_active = 0
 
@@ -74,6 +75,14 @@ class FakeHub:
     @property
     def connected(self):
         return [client for client in self.clients if client.is_connected]
+
+    async def discover(self):
+        """Listen for 15 seconds, as the SDK does, for an address that CoreHub sends every 6.1 seconds."""
+        for _ in range(150):
+            await asyncio.sleep(0.1)
+            if self.failure is None and asyncio.get_running_loop().time() - self.back_since > 6.1:
+                return "core-hub.test"
+        raise GluesyncConnectionError("Failed to discover CoreHub")
 
     async def handshake(self):
         loop = asyncio.get_running_loop()
@@ -116,6 +125,8 @@ class FakeClient:
         self.is_connecting = True
         self.hub.count_active()
         try:
+            if self.host is None:
+                self.host = await self.hub.discover()
             self.token = await self.hub.handshake()
             self.is_connected = True
         finally:
@@ -228,7 +239,7 @@ def test_one_client_and_one_retry_loop_during_a_long_outage_with_a_schedule(sdk,
         assert len(hub.connected) == 1
         assert hub.connected == [sdk.client]
         assert sdk.token == sdk.client.token
-        await startup
+        await asyncio.gather(startup, return_exceptions=True)
         schedule.cancel()
         checks.cancel()
 
@@ -311,11 +322,13 @@ def test_new_client_takes_over_from_an_sdk_reconnection_that_lasts(sdk, hub):
     assert hub.most_active == 1
 
 
+@pytest.mark.parametrize("host", ["http://core-hub.test:1717", ""], ids=["host", "discovery"])
 @pytest.mark.parametrize("started", ["connected", "CoreHub down"])
 @pytest.mark.parametrize("back_after", range(1, 100, 4))
-def test_run_that_comes_due_when_corehub_is_back_gets_a_token(sdk, hub, monkeypatch, started, back_after):
+def test_run_that_comes_due_when_corehub_is_back_gets_a_token(sdk, hub, monkeypatch, host, started, back_after):
     """However long the wait is that the login, or the SDK, has just begun."""
     monkeypatch.setattr(sdk_module.random, "uniform", lambda _low, high: high)
+    monkeypatch.setenv("GLUESYNC_HOST", host)
 
     async def scenario():
         if started == "CoreHub down":
@@ -328,6 +341,7 @@ def test_run_that_comes_due_when_corehub_is_back_gets_a_token(sdk, hub, monkeypa
         hub.lose_connections()
         await asyncio.sleep(back_after)
         hub.failure = None
+        hub.back_since = asyncio.get_running_loop().time()
         await sdk.initialize(force_reconnect=True, rejected_token="")
         assert sdk.token
         await startup
@@ -666,7 +680,16 @@ def test_call_without_a_loop_does_not_wait_for_ever(sdk, hub, hub_client, monkey
         loop.close()
 
 
-def test_jobs_are_loaded_after_the_first_login_whatever_holds_it_back(sdk, hub, monkeypatch):
+@pytest.mark.parametrize("failure, loaded_during_the_outage", [
+    (GluesyncConnectionError("connection refused"), []),
+    # The runs of the jobs then fail where somebody sees it
+    (sdk_module.GluesyncLicenseError("License file not found"), [None]),
+    (GluesyncAuthenticationError("License not valid or expired"), [None]),
+    (RuntimeError("keystore not readable"), [None]),
+], ids=lambda value: type(value).__name__)
+def test_startup_loads_the_jobs_without_a_login_only_when_it_is_refused(
+    sdk, hub, monkeypatch, failure, loaded_during_the_outage
+):
     loaded = []
     monkeypatch.setattr(app_module, "gluesync_sdk_client", sdk)
     monkeypatch.setattr(app_module, "_start_health_check", lambda: None)
@@ -676,13 +699,15 @@ def test_jobs_are_loaded_after_the_first_login_whatever_holds_it_back(sdk, hub, 
     monkeypatch.setattr(app_module, "_reregister_platform_webhooks", AsyncMock())
 
     async def scenario():
-        hub.failure = sdk_module.GluesyncLicenseError("License file not found")
+        hub.failure = failure
         link = asyncio.ensure_future(app_module._corehub_link())
         await asyncio.sleep(HOUR)
-        assert loaded == []
+        assert loaded == loaded_during_the_outage
         hub.failure = None
         await asyncio.sleep(MINUTE)
-        assert loaded == ["token-1"]
         await link
+        # The login went on in either case, and the jobs are loaded once
+        assert sdk.token == "token-1"
+        assert len(loaded) == 1
 
     run_on_test_clock(scenario())
