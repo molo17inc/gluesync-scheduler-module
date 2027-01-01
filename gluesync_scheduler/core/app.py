@@ -24,7 +24,6 @@
 import asyncio
 import logging
 import os
-import ssl
 import json
 import uvicorn
 from datetime import datetime, timezone
@@ -784,91 +783,3 @@ fastapi.encoders.jsonable_encoder = lambda obj, *args, **kwargs: json.loads(
 @app.get("/")
 async def root():
     return RedirectResponse(url="/api/docs")
-
-def create_ssl_context():
-    """Create SSL context with relaxed protocol settings for broader client compatibility"""
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(certfile=os.getenv('SSL_CERT_FILE'), keyfile=os.getenv('SSL_KEY_FILE'))
-    
-    # Set the minimum TLS version to TLS 1.0 for broader compatibility
-    # This is less secure but may be necessary for some clients
-    context.minimum_version = ssl.TLSVersion.TLSv1
-    
-    # Enable all available cipher suites for maximum compatibility
-    # This is less secure but may be necessary for some clients
-    context.set_ciphers('ALL')
-    
-    return context
-
-def extract_from_pkcs12():
-    """Extract certificate and key from PKCS12 file if available"""
-    # Resolve security config file with fallbacks
-    gluesync_security_config, config_exists = resolve_gluesync_file(
-        'GLUESYNC_SECURITY_CONFIG', 'security-config.json'
-    )
-    if not config_exists:
-        logger.warning(f"Security config file not found: {gluesync_security_config}")
-        return None, None
-    
-    try:
-        # Load the security config
-        with open(gluesync_security_config, 'r') as f:
-            security_config = json.load(f)
-        
-        # Check if SSL is configured
-        if 'ssl' not in security_config or 'sslCertificatePath' not in security_config['ssl']:
-            logger.warning("SSL not configured in security config")
-            return None, None
-        
-        # Get the certificate path and password
-        cert_path = security_config['ssl']['sslCertificatePath']
-        cert_password = security_config['ssl'].get('certificatePassword', '')
-        
-        if not os.path.exists(cert_path):
-            logger.warning(f"Certificate file not found: {cert_path}")
-            return None, None
-        
-        # Check if the certificate is a PKCS12 file (usually .p12 or .pfx, but may be .jks in Gluesync)
-        if cert_path.endswith('.p12') or cert_path.endswith('.pfx') or cert_path.endswith('.jks'):
-            logger.info(f"Extracting certificate and key from PKCS12 file: {cert_path}")
-            
-            # Create temporary files for the extracted certificate and key
-            cert_file = os.path.join(os.path.dirname(cert_path), 'temp_cert.pem')
-            key_file = os.path.join(os.path.dirname(cert_path), 'temp_key.pem')
-            
-            # Extract the certificate and key using OpenSSL
-            # For .jks files, we need to convert to PKCS12 first, but in this case we assume
-            # the .jks file is actually a PKCS12 file with a .jks extension (as is common in Gluesync)
-            
-            # Extract the certificate
-            os.system(f'openssl pkcs12 -in "{cert_path}" -out "{cert_file}" -nokeys -passin pass:"{cert_password}"')
-            
-            # Extract the key
-            os.system(f'openssl pkcs12 -in "{cert_path}" -out "{key_file}" -nocerts -nodes -passin pass:"{cert_password}"')
-            
-            # Check if the extraction was successful
-            if os.path.exists(cert_file) and os.path.exists(key_file):
-                logger.info(f"Certificate and key extracted successfully")
-                
-                # Register cleanup function to remove temporary files on shutdown
-                @app.on_event("shutdown")
-                async def cleanup_temp_files():
-                    try:
-                        if os.path.exists(cert_file):
-                            os.remove(cert_file)
-                        if os.path.exists(key_file):
-                            os.remove(key_file)
-                        logger.info("Temporary certificate and key files removed")
-                    except Exception as e:
-                        logger.error(f"Error removing temporary files: {e}")
-                
-                return cert_file, key_file
-            else:
-                logger.error("Failed to extract certificate and key from PKCS12 file")
-                return None, None
-        else:
-            logger.info(f"Certificate file is not a PKCS12 file: {cert_path}")
-            return None, None
-    except Exception as e:
-        logger.error(f"Error extracting certificate and key from PKCS12 file: {e}")
-        return None, None
