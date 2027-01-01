@@ -7,6 +7,7 @@ The tests run on a clock of their own: a long outage takes a moment.
 import asyncio
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -607,21 +608,25 @@ def test_stack_trace_of_an_unexpected_error_is_logged_once(sdk, hub, caplog, fai
     assert sum(bool(record.exc_info) for record in failed) == traces
 
 
-def test_login_asked_for_on_another_loop_runs_on_the_loop_of_the_sdk(sdk, hub):
+@pytest.fixture
+def home_loop():
+    """The event loop of the app, running in a thread of its own."""
+    loop = asyncio.new_event_loop()
+    runner = threading.Thread(target=loop.run_forever, daemon=True)
+    runner.start()
+    yield loop
+    loop.call_soon_threadsafe(loop.stop)
+    runner.join(5)
+    loop.close()
+
+
+def test_login_asked_for_on_another_loop_runs_on_the_loop_of_the_sdk(sdk, hub, home_loop):
     """The connection dies with the loop that opened it."""
     hub.delay = 0
-    home = asyncio.new_event_loop()
-    runner = threading.Thread(target=home.run_forever, daemon=True)
-    runner.start()
-    try:
-        asyncio.run_coroutine_threadsafe(sdk.initialize(), home).result(5)
-        asyncio.run(sdk.initialize(force_reconnect=True, rejected_token="token-1"))
-        assert sdk.token == "token-2"
-        assert sdk._login_task.get_loop() is home
-    finally:
-        home.call_soon_threadsafe(home.stop)
-        runner.join(5)
-        home.close()
+    asyncio.run_coroutine_threadsafe(sdk.initialize(), home_loop).result(5)
+    asyncio.run(sdk.initialize(force_reconnect=True, rejected_token="token-1"))
+    assert sdk.token == "token-2"
+    assert sdk._login_task.get_loop() is home_loop
 
 
 @pytest.fixture
@@ -668,20 +673,46 @@ def test_401_on_the_loop_of_the_sdk_starts_a_login_without_waiting(sdk, hub, hub
     run_on_test_clock(scenario())
 
 
-def test_call_without_a_loop_does_not_wait_for_ever(sdk, hub, hub_client, monkeypatch):
-    """The CLI job runner: the login goes on for as long as CoreHub refuses it."""
-    hub.failure = GluesyncConnectionError("connection refused")
-    loop = new_test_clock_loop()
-    monkeypatch.setattr(asyncio, "get_event_loop", lambda: loop)
-    # Without a bound the login below would end only here
-    loop.call_later(HOUR, lambda: setattr(hub, "failure", None))
-    started = loop.time()
-    try:
-        hub_client._try_reinit_and_reacquire_token()
-        assert loop.time() - started < MINUTE
-        assert len(hub.attempts) > 1
-    finally:
-        loop.close()
+@pytest.mark.parametrize("refresh_on_401, error", [("True", None), ("False", "authentication_failed")])
+def test_run_without_a_connection_logs_in_from_its_worker_thread(
+    sdk, hub, hub_client, home_loop, monkeypatch, caplog, refresh_on_401, error
+):
+    """Scheduled runs work in threads, which have no event loop of their own."""
+    monkeypatch.setenv("CHRONOS_SDK_TOKEN_REFRESH_ON_401", refresh_on_401)
+    monkeypatch.setattr(
+        play_pause.requests, "get",
+        lambda url, headers=None, **_: _answer(200 if headers["Authorization"] == "Bearer token-2" else 401),
+    )
+    hub.delay = 0
+
+    async def lose_connection():
+        await sdk.initialize()
+        client = hub.clients[-1]
+        client.reconnects = False
+        client.lose_connection()
+        await client.reconnection
+
+    async def login():
+        # Asked for by the run on this loop, so it has begun by now
+        await asyncio.wait({sdk._login_task}, timeout=5)
+
+    asyncio.run_coroutine_threadsafe(lose_connection(), home_loop).result(5)
+    assert not sdk.token
+    with caplog.at_level(logging.INFO), ThreadPoolExecutor(1) as worker:
+        answer = worker.submit(hub_client.fetch_core_hub, "/pipelines").result(10)
+        asyncio.run_coroutine_threadsafe(login(), home_loop).result(10)
+    assert answer.get("error") == error
+    assert sdk.token == "token-2"
+    assert sdk._login_task.get_loop() is home_loop
+    assert len(hub.connected) == 1
+    assert not [record for record in caplog.records if record.exc_info]
+
+
+def test_run_without_the_loop_of_the_sdk_leaves_the_login_to_the_401(sdk, hub, hub_client):
+    """A process that never started the SDK: there is no loop that could keep the connection."""
+    assert sdk.home_loop is None
+    assert hub_client._acquire_token() is None
+    assert not hub.attempts
 
 
 class GluesyncSSLError(GluesyncConnectionError):

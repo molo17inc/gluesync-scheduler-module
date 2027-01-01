@@ -172,7 +172,7 @@ Configure the application using environment variables:
 | `ENTITY_START_TIMEOUT`                  | Timeout in seconds for entity start operations                                                                                                                                                       | `2`                        |
 | `ALLOWED_ORIGINS`                       | CORS allowed origins (comma-separated)                                                                                                                                                               | `*`                        |
 | `CRONTAB_USER`                          | User for crontab operations (None for current user)                                                                                                                                                  | `None`                     |
-| `CHRONOS_SDK_TOKEN_REFRESH_ON_401`      | Whether to automatically refresh the SDK token on 401 Unauthorized and retry outbound CoreHub calls exactly once                                                                                     | `True`                     |
+| `CHRONOS_SDK_TOKEN_REFRESH_ON_401`      | Whether to automatically refresh the SDK token on 401 Unauthorized and retry outbound CoreHub calls exactly once. When `False`, a run without a token still asks for a login, but is not sent again | `True`                     |
 | `CHRONOS_COREHUB_TIMEOUT`               | Seconds Chronos waits for Core Hub to answer a request that sets no timeout of its own (pipeline commands)                                                                                           | `300`                      |
 | `CHRONOS_COREHUB_RETRIES`               | How many times a command Core Hub answered with 502 or 503 is sent again (after 1 s, 2 s, ...)                                                                                                       | `2`                        |
 | `SCHEDULER_INTERNAL_HTTP_TIMEOUT`       | Seconds a job waits for Chronos's own internal route; keep it above `CHRONOS_COREHUB_TIMEOUT`. A redo waits `CHRONOS_REDO_PAUSE_TIMEOUT` longer for each entity or group                                                                                                        | `900`                      |
@@ -1019,7 +1019,8 @@ token that has been replaced since uses the new token.
 
 A connection that is lost is restored by the SDK. If that takes more
 than 30 seconds, the SDK client is replaced with a new one by the next
-health check, or by the next job run that CoreHub answers with a 401.
+health check, or by the next job run that has no token or that CoreHub
+answers with a 401.
 
 At startup the jobs are loaded after the first login, so none runs on
 schedule while CoreHub cannot be reached or refuses the licence. When

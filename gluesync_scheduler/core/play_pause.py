@@ -41,7 +41,7 @@ import uuid
 
 from gluesync_scheduler.core import metrics as chronos_metrics
 from gluesync_scheduler.core import run_context
-from gluesync_scheduler.core.gluesync_sdk_client import RELOGIN_WAIT_SECONDS, gluesync_sdk_client
+from gluesync_scheduler.core.gluesync_sdk_client import gluesync_sdk_client
 from gluesync_scheduler.core.url_utils import normalize_corehub_host
 from gluesync_scheduler.models.entity_validation import VALIDATION_MODE_FULL
 from gluesync_scheduler.models.redo import redo_pause_timeout_seconds, redo_poll_seconds
@@ -661,7 +661,7 @@ class CoreHubClient:
         return url, headers, verify
 
     def _acquire_token(self):
-        """Pull a token from the SDK, log its provenance, and attempt one reinit if missing."""
+        """Pull a token from the SDK, log its provenance, and ask for a login if missing."""
         current_token, from_sdk = self._get_current_token()
         if from_sdk:
             logger.info("Token retrieval result: SUCCESS (from SDK)")
@@ -675,31 +675,21 @@ class CoreHubClient:
 
         logger.warning("No authentication token available - proceeding with unauthenticated request")
         if gluesync_sdk_client and not gluesync_sdk_client.is_initialized:
-            current_token = self._try_reinit_and_reacquire_token()
-        return current_token
+            self._request_login()
+        return None
 
     @staticmethod
-    def _try_reinit_and_reacquire_token():
-        """Best-effort SDK reinit + token re-fetch. Returns the fresh token or None."""
-        logger.info("Attempting to reinitialize SDK client...")
-        try:
-            import asyncio
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                asyncio.create_task(gluesync_sdk_client.initialize())
-                logger.info("SDK reinitialization scheduled")
-                return None
-            # Bounded: the login retries for as long as CoreHub cannot be reached
-            loop.run_until_complete(asyncio.wait_for(gluesync_sdk_client.initialize(), RELOGIN_WAIT_SECONDS))
-            logger.info("SDK reinitialization completed")
-        except Exception:
-            logger.exception("Failed to reinitialize SDK")
-            return None
+    def _request_login():
+        """Ask for a login on the event loop the SDK lives on, without waiting for it.
 
-        # Cannot call self._get_current_token from a staticmethod; caller retries via CoreHubClient path.
-        # Return None here so the caller falls back to unauthenticated; subsequent 401 will trigger the
-        # full refresh_and_retry flow.
-        return None
+        The request goes out without a token meanwhile. When CoreHub answers 401 and
+        CHRONOS_SDK_TOKEN_REFRESH_ON_401 is on, a caller in another thread then waits for this
+        login and sends the request again.
+        """
+        home = gluesync_sdk_client.home_loop
+        if home is not None and home.is_running():
+            logger.info("Not logged in to CoreHub: asking for a login")
+            asyncio.run_coroutine_threadsafe(gluesync_sdk_client.initialize(), home)
 
     @staticmethod
     def _log_debug_request(url, method, headers, body, params):
